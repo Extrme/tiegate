@@ -1,0 +1,36 @@
+# Partner data: bilateral table, point lists, addresses, certificates, captures
+/local/
+*.pcap
+*.pcapng
+
+# Secrets and certificates
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.cer
+*.der
+*.p12
+*.pfx
+
+# Rust (Cargo.lock is committed: this workspace ships a binary)
+target/
+*.rs.bk
+
+# MQTT buffer
+*.redb
+
+# Logs
+*.log
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Claude Code, personal settings
+.claude/settings.local.json

@@ -2,7 +2,8 @@
 //! decode (`scripts/check-pcap.sh`).
 //!
 //! With `TIEGATE_PCAP_DIR` set, the files are left there: the clean ones in the
-//! directory itself, the deliberately damaged one in `damaged/`.
+//! directory itself, the deliberately damaged ones in `damaged/`. What `tshark`
+//! has to see in each clean one, frame by frame, is in `captures/`.
 
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -13,16 +14,19 @@ use tase2_osi::capture::{Direction, PcapWriter, Tap};
 use tokio::io::DuplexStream;
 
 // Small but complete MMS messages, so that the analyser has something real to
-// decode. Initiate request and response, then an identify exchange.
+// decode. Initiate request and response, then an identify exchange. The list
+// of supported services names those TieGate uses: getNameList, identify, read,
+// write, getVariableAccessAttributes, the three named variable list services,
+// informationReport and conclude.
 const INITIATE_REQUEST: &[u8] = &[
-    0xa8, 0x26, 0x80, 0x03, 0x00, 0xfd, 0xe8, 0x81, 0x01, 0x05, 0x82, 0x01, 0x05, 0x83, 0x01, 0x05,
-    0xa4, 0x16, 0x80, 0x01, 0x01, 0x81, 0x03, 0x05, 0xf1, 0x00, 0x82, 0x0c, 0x03, 0xee, 0x1c, 0x00,
-    0x00, 0x04, 0x08, 0x00, 0x00, 0x79, 0xef, 0x18,
+    0xa8, 0x26, 0x80, 0x03, 0x01, 0x00, 0x00, 0x81, 0x01, 0x05, 0x82, 0x01, 0x05, 0x83, 0x01, 0x08,
+    0xa4, 0x16, 0x80, 0x01, 0x01, 0x81, 0x03, 0x05, 0xf1, 0x00, 0x82, 0x0c, 0x03, 0x6e, 0x1c, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x10,
 ];
 const INITIATE_RESPONSE: &[u8] = &[
-    0xa9, 0x26, 0x80, 0x03, 0x00, 0xfd, 0xe8, 0x81, 0x01, 0x05, 0x82, 0x01, 0x05, 0x83, 0x01, 0x05,
-    0xa4, 0x16, 0x80, 0x01, 0x01, 0x81, 0x03, 0x05, 0xf1, 0x00, 0x82, 0x0c, 0x03, 0xee, 0x1c, 0x00,
-    0x00, 0x04, 0x08, 0x00, 0x00, 0x79, 0xef, 0x18,
+    0xa9, 0x26, 0x80, 0x03, 0x01, 0x00, 0x00, 0x81, 0x01, 0x05, 0x82, 0x01, 0x05, 0x83, 0x01, 0x08,
+    0xa4, 0x16, 0x80, 0x01, 0x01, 0x81, 0x03, 0x05, 0xf1, 0x00, 0x82, 0x0c, 0x03, 0x6e, 0x1c, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x10,
 ];
 const IDENTIFY_REQUEST: &[u8] = &[0xa0, 0x05, 0x02, 0x01, 0x01, 0x82, 0x00];
 const IDENTIFY_RESPONSE: &[u8] = &[
@@ -66,8 +70,10 @@ fn tapped() -> (Tapped, DuplexStream, Capture) {
 
 /// Checks that something was recorded and leaves the file if asked to.
 fn save(name: &str, capture: &Capture) {
-    let capture = capture.lock().unwrap();
-    let bytes = capture.get_ref();
+    write(name, capture.lock().unwrap().get_ref());
+}
+
+fn write(name: &str, bytes: &[u8]) {
     // More than the file header.
     assert!(bytes.len() > 24, "{name} is empty");
     let Some(directory) = std::env::var_os("TIEGATE_PCAP_DIR") else {
@@ -178,19 +184,57 @@ async fn a_message_split_into_several_packets() {
     save("segmented.pcap", &capture);
 }
 
+/// A copy of `pcap` with one payload byte of one packet changed by `step`.
+fn damaged_copy(pcap: &[u8], packet: usize, offset: usize, step: i8) -> Vec<u8> {
+    /// The file header, the header of a record, and the IP and TCP headers.
+    const FILE: usize = 24;
+    const RECORD: usize = 16;
+    const HEADERS: usize = 40;
+
+    let mut copy = pcap.to_vec();
+    let mut at = FILE;
+    for _ in 0..packet {
+        let length = u32::from_le_bytes(copy[at + 8..at + 12].try_into().unwrap());
+        at += RECORD + length as usize;
+    }
+    let byte = &mut copy[at + RECORD + HEADERS + offset];
+    *byte = byte.wrapping_add_signed(step);
+    copy
+}
+
+/// The same exchange as in `association.pcap`, damaged in one place each. The
+/// check has to object to every one of them.
 #[tokio::test]
-async fn a_damaged_message_for_the_check_to_find() {
+async fn damaged_messages_for_the_check_to_find() {
     let (caller_config, called_config) = configs();
     let (mut caller, mut called, capture) = establish(&caller_config, &called_config).await;
     identify(&mut caller, &mut called).await;
-    // A data message whose presentation part claims far more than is there.
-    let damaged = [
+    caller.release_request().await.unwrap();
+    assert_eq!(called.recv().await.unwrap(), Received::ReleaseRequest);
+    called.release_response().await.unwrap();
+    assert_eq!(caller.recv().await.unwrap(), Received::ReleaseResponse);
+    let clean = capture.lock().unwrap().get_ref().clone();
+
+    // Packet 3 is the accept: TPKT, COTP data, then the session PDU at 7.
+    // Packet 4 is the identify request, with its PDV encoding tag at 18.
+    for (name, packet, offset, step) in [
+        ("tpkt-version", 3, 0, 1),
+        ("tpkt-length", 3, 3, 1),
+        ("session-length", 3, 8, -1),
+        ("pdv-tag", 4, 18, 1),
+    ] {
+        let damaged = damaged_copy(&clean, packet, offset, step);
+        write(&format!("damaged/{name}.pcap"), &damaged);
+    }
+
+    // And a data message whose presentation part claims far more than is there.
+    let oversized = [
         3, 0, 0, 16, 2, 0xf0, 0x80, 0x01, 0x00, 0x01, 0x00, 0x61, 0x84, 0x7f, 0xff, 0xff,
     ];
     capture
         .lock()
         .unwrap()
-        .record(Direction::FromInitiator, &damaged, SystemTime::now())
+        .record(Direction::FromInitiator, &oversized, SystemTime::now())
         .unwrap();
-    save("damaged/damaged.pcap", &capture);
+    save("damaged/presentation-length.pcap", &capture);
 }

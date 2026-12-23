@@ -54,7 +54,7 @@ async fn the_load_target_does_not_grow_memory() {
         },
     );
 
-    let mut reading = image.subscribe(10_000);
+    let mut reading = image.subscribe("reading", 10_000);
     let changes = Arc::new(AtomicU64::new(0));
     let count = Arc::clone(&changes);
     let reader = tokio::spawn(async move {
@@ -65,9 +65,9 @@ async fn the_load_target_does_not_grow_memory() {
                 count.fetch_add(1, Ordering::Relaxed);
             }
         }
-        reading.lost()
+        reading.overload()
     });
-    let mut stuck = image.subscribe(10_000);
+    let mut stuck = image.subscribe("stuck", 10_000);
     let start = Instant::now();
     let running = tokio::spawn(source.run(Arc::clone(&image)));
 
@@ -94,15 +94,19 @@ async fn the_load_target_does_not_grow_memory() {
 
     // The reader is done once the image is gone.
     drop(image);
-    let lost = reader.await.unwrap();
+    let reader = reader.await.unwrap();
+    let held = stuck.overload();
     println!(
-        "{changes} changes read of {expected:.0} expected, {lost} lost by the reader, \
-         {} by the stuck subscriber; resident {early} kB early, {late} kB late, {} kB at most",
-        stuck.lost(),
+        "{changes} changes read of {expected:.0} expected; reader {reader:?}; \
+         stuck {held:?}; resident {early} kB early, {late} kB late, {} kB at most",
         samples.iter().max().copied().unwrap_or(0),
     );
-    assert!(changes as f64 > expected * 0.97, "{changes} of {expected}");
-    assert_eq!(lost, 0);
+    // A change that was replaced before the reader got to it has arrived too.
+    let arrived = changes + reader.replaced;
+    assert!(arrived as f64 > expected * 0.97, "{arrived} of {expected}");
+    assert_eq!(reader.lost, 0);
+    // What the stuck subscriber holds is bounded by points and limit.
+    assert!(held.waiting <= 15_000, "{held:?}");
     assert!(stuck.try_recv().is_some());
     assert!(late < early + 2_000, "{early} kB grew to {late} kB");
 }

@@ -1,12 +1,17 @@
 //! The process image: the latest of every point, and the subscriptions that
 //! follow it. Both outputs read from here.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
+use tracing::warn;
 
-use crate::point::{PointId, PointUpdate, Timestamp, Validity};
+use crate::point::{PointId, PointUpdate, Timestamp, Validity, Value};
+
+/// While changes are being lost, how often that is logged.
+const LOSS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Whether the last value of a point still stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,50 +67,146 @@ struct Inner {
 /// What waits for one subscriber.
 #[derive(Debug)]
 struct Queue {
+    /// Of the output, for the log.
+    name: String,
     waiting: Mutex<Waiting>,
     ready: Notify,
-    capacity: usize,
+    limit: usize,
 }
 
+/// The waiting changes in the order they happened; a value that replaces one
+/// takes its place in line.
+///
+/// Each point may have one without counting against anything, so that its
+/// latest state always arrives. Further ones are what the limit is on: the
+/// changes of state points, which must not be merged. So there are never more
+/// entries than points and the limit together.
 #[derive(Debug, Default)]
 struct Waiting {
-    /// The image as it was at the start of the subscription.
-    first: VecDeque<PointState>,
-    later: VecDeque<PointState>,
-    /// Where changes go once `later` is full: the latest of each point, so
-    /// that no subscriber is left with an outdated one. Never more entries
-    /// than there are points.
-    overflow: BTreeMap<PointId, PointState>,
-    /// The points of `overflow`, in the order they got there.
-    order: VecDeque<PointId>,
+    entries: BTreeMap<u64, PointState>,
+    next: u64,
+    points: HashMap<PointId, Pending>,
+    /// Entries beyond the first of their point.
+    further: usize,
+    replaced: u64,
     lost: u64,
+    /// How much of `lost` the log has been told.
+    reported: u64,
+    loss_logged: Option<Instant>,
     closed: bool,
 }
 
+/// The entries of one point.
+#[derive(Debug)]
+struct Pending {
+    newest: u64,
+    entries: usize,
+}
+
+/// What becomes of a waiting state when one of the same point follows it.
+enum Merge {
+    /// The newer takes its place: a measured value, or the first of a point.
+    Replace,
+    /// The newer says nothing new and is dropped, so that the change keeps its
+    /// cause and time of receipt.
+    Drop,
+    /// Both have to arrive.
+    Keep,
+}
+
+fn merge(older: &PointState, newer: &PointState) -> Merge {
+    // Without a value there is nothing that could be lost.
+    let (Some(a), Some(b)) = (&older.last, &newer.last) else {
+        return Merge::Replace;
+    };
+    // Also when the partner is lost or back: the newest says how it stands.
+    if !matches!(b.value, Value::State(_)) {
+        return Merge::Replace;
+    }
+    let same = older.availability == newer.availability
+        && a.value == b.value
+        && a.quality == b.quality
+        && a.source_time == b.source_time;
+    if same { Merge::Drop } else { Merge::Keep }
+}
+
 impl Waiting {
-    fn push(&mut self, state: &PointState, capacity: usize) {
-        if let Some(older) = self.overflow.get_mut(&state.point) {
-            *older = state.clone();
-            self.lost += 1;
-        } else if self.overflow.is_empty() && self.later.len() < capacity {
-            // While anything is in the overflow, nothing may get ahead of it.
-            self.later.push_back(state.clone());
+    fn push(&mut self, state: &PointState, limit: usize) {
+        let place = self.next;
+        if let Some(pending) = self.points.get_mut(&state.point) {
+            if let Some(newest) = self.entries.get_mut(&pending.newest) {
+                match merge(newest, state) {
+                    Merge::Replace => {
+                        *newest = state.clone();
+                        self.replaced += 1;
+                        return;
+                    }
+                    Merge::Drop => {
+                        self.replaced += 1;
+                        return;
+                    }
+                    Merge::Keep if self.further >= limit => {
+                        *newest = state.clone();
+                        self.lost += 1;
+                        return;
+                    }
+                    Merge::Keep => {}
+                }
+            }
+            self.further += 1;
+            pending.newest = place;
+            pending.entries += 1;
         } else {
-            self.order.push_back(state.point.clone());
-            self.overflow.insert(state.point.clone(), state.clone());
+            let pending = Pending {
+                newest: place,
+                entries: 1,
+            };
+            self.points.insert(state.point.clone(), pending);
         }
+        self.entries.insert(place, state.clone());
+        self.next += 1;
+    }
+
+    /// How many losses to log now, in all, if the log is due: at once for the
+    /// first, then every [`LOSS_LOG_INTERVAL`], and when the queue has been
+    /// read empty.
+    fn alarm(&mut self) -> Option<u64> {
+        let due = self.lost > self.reported
+            && (self.entries.is_empty()
+                || self
+                    .loss_logged
+                    .is_none_or(|logged| logged.elapsed() >= LOSS_LOG_INTERVAL));
+        due.then(|| {
+            self.reported = self.lost;
+            self.loss_logged = Some(Instant::now());
+            self.lost
+        })
     }
 
     fn pop(&mut self) -> Option<PointState> {
-        if let Some(state) = self.first.pop_front() {
-            return Some(state);
+        let (_, state) = self.entries.pop_first()?;
+        if let Some(pending) = self.points.get_mut(&state.point) {
+            pending.entries -= 1;
+            if pending.entries == 0 {
+                self.points.remove(&state.point);
+            } else {
+                self.further -= 1;
+            }
         }
-        if let Some(state) = self.later.pop_front() {
-            return Some(state);
-        }
-        let point = self.order.pop_front()?;
-        self.overflow.remove(&point)
+        Some(state)
     }
+}
+
+/// What overload has done to a subscription so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overload {
+    /// Values merged with a waiting one before they were read, which is normal
+    /// for measured values.
+    pub replaced: u64,
+    /// Changes that should have arrived and were overwritten: an alarm.
+    pub lost: u64,
+    /// How many entries wait right now.
+    pub waiting: usize,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -113,11 +214,30 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Losses to be logged once no lock is held: a log that is slow to take them
+/// must not hold up the partners or the other outputs.
+#[must_use]
+struct Alarm {
+    queue: Arc<Queue>,
+    lost: u64,
+}
+
+impl Alarm {
+    fn log(self) {
+        warn!(
+            output = self.queue.name,
+            lost = self.lost,
+            "too much waits for this output: state changes are being lost"
+        );
+    }
+}
+
 impl Inner {
     /// Hands `states` to every subscriber, each getting all of them at once.
-    fn publish(&mut self, states: &[PointState]) {
+    fn publish(&mut self, states: &[PointState]) -> Vec<Alarm> {
+        let mut alarms = Vec::new();
         if states.is_empty() {
-            return;
+            return alarms;
         }
         self.subscribers.retain(|subscriber| {
             let Some(queue) = subscriber.upgrade() else {
@@ -125,12 +245,18 @@ impl Inner {
             };
             let mut waiting = lock(&queue.waiting);
             for state in states {
-                waiting.push(state, queue.capacity);
+                waiting.push(state, queue.limit);
             }
+            let lost = waiting.alarm();
             drop(waiting);
             queue.ready.notify_one();
+            alarms.extend(lost.map(|lost| Alarm {
+                queue: Arc::clone(&queue),
+                lost,
+            }));
             true
         });
+        alarms
     }
 }
 
@@ -188,7 +314,9 @@ impl ProcessImage {
             state.last = Some(update);
             changed.push(state.clone());
         }
-        inner.publish(&changed);
+        let alarms = inner.publish(&changed);
+        drop(inner);
+        alarms.into_iter().for_each(Alarm::log);
         refused
     }
 
@@ -208,7 +336,9 @@ impl ProcessImage {
                 changed.push(state.clone());
             }
         }
-        inner.publish(&changed);
+        let alarms = inner.publish(&changed);
+        drop(inner);
+        alarms.into_iter().for_each(Alarm::log);
     }
 
     /// The connection to `partner` is there again. Its points stay as they are
@@ -232,7 +362,9 @@ impl ProcessImage {
             state.availability = Availability::NotAtPartner;
             state.since = since;
             let state = state.clone();
-            inner.publish(&[state]);
+            let alarms = inner.publish(&[state]);
+            drop(inner);
+            alarms.into_iter().for_each(Alarm::log);
         }
         true
     }
@@ -249,19 +381,26 @@ impl ProcessImage {
         self.len() == 0
     }
 
-    /// Follows the image: first every point as it is now, then every change
-    /// from that moment on. `capacity` is how many changes may wait one by
-    /// one. Beyond it only the latest of each point is kept, and what that
-    /// overwrites is counted.
-    pub fn subscribe(&self, capacity: usize) -> Subscription {
+    /// Follows the image for the output `name`: first every point as it is
+    /// now, then every change from that moment on. Publishing never waits for
+    /// a subscriber.
+    ///
+    /// While a change of a measured point waits to be read, what follows takes
+    /// its place, also when the partner is lost or back. The changes of a
+    /// state point, those of availability included, are each kept, `limit` of
+    /// them beyond one per point over all points; past that the latest is kept
+    /// and the loss counted.
+    pub fn subscribe(&self, name: &str, limit: usize) -> Subscription {
         let mut inner = lock(&self.inner);
+        let mut waiting = Waiting::default();
+        for state in inner.points.values() {
+            waiting.push(state, limit);
+        }
         let queue = Arc::new(Queue {
-            waiting: Mutex::new(Waiting {
-                first: inner.points.values().cloned().collect(),
-                ..Waiting::default()
-            }),
+            name: name.to_owned(),
+            waiting: Mutex::new(waiting),
             ready: Notify::new(),
-            capacity,
+            limit,
         });
         inner.subscribers.push(Arc::downgrade(&queue));
         Subscription { queue }
@@ -287,7 +426,15 @@ pub struct Subscription {
 impl Subscription {
     /// The next state, if one waits.
     pub fn try_recv(&mut self) -> Option<PointState> {
-        lock(&self.queue.waiting).pop()
+        let mut waiting = lock(&self.queue.waiting);
+        let state = waiting.pop();
+        let lost = waiting.alarm();
+        drop(waiting);
+        if let Some(lost) = lost {
+            let queue = Arc::clone(&self.queue);
+            Alarm { queue, lost }.log();
+        }
+        state
     }
 
     /// The next state. `None` once the image is gone and nothing waits.
@@ -305,8 +452,12 @@ impl Subscription {
         }
     }
 
-    /// Changes a later one has overwritten before they were read.
-    pub fn lost(&self) -> u64 {
-        lock(&self.queue.waiting).lost
+    pub fn overload(&self) -> Overload {
+        let waiting = lock(&self.queue.waiting);
+        Overload {
+            replaced: waiting.replaced,
+            lost: waiting.lost,
+            waiting: waiting.entries.len(),
+        }
     }
 }

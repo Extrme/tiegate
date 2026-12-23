@@ -14,7 +14,9 @@ use tase2_osi::association::OsiAddress;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
-use super::{Endpoint, Partner, PartnerLimits, Problems, Security, Tase2Version};
+use super::{
+    Endpoint, Partner, PartnerLimits, Problems, STATE_CHANGE_LIMIT, Security, Tase2Version,
+};
 
 /// What the file says, as far as it could be read.
 #[derive(Default)]
@@ -26,6 +28,7 @@ pub(super) struct File {
     /// no partner.
     pub all_named: bool,
     pub point_list: Option<PathBuf>,
+    pub state_change_limit: usize,
 }
 
 struct Document<'t, 'p> {
@@ -187,6 +190,7 @@ pub(super) fn read(text: &str, folder: &Path, problems: &mut Problems) -> File {
     file.point_list = document
         .required(&mut top, "points")
         .map(|(_, path)| PathBuf::from(path));
+    file.state_change_limit = queues(&mut document, &mut top);
 
     match top.take("partner") {
         None => document.missing(&top, "there is no [[partner]]"),
@@ -207,6 +211,20 @@ pub(super) fn read(text: &str, folder: &Path, problems: &mut Problems) -> File {
     }
     document.finish(top);
     file
+}
+
+/// The limit of the queues of the outputs.
+fn queues(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) -> usize {
+    let mut limit = STATE_CHANGE_LIMIT;
+    if let Some(value) = top.take("queues")
+        && let Some(mut table) = document.table(top, "queues", value)
+    {
+        let default = i64::try_from(limit).unwrap_or(i64::MAX);
+        let set = document.number(&mut table, "state_changes", 0..=10_000_000, default);
+        limit = usize::try_from(set).unwrap_or(limit);
+        document.finish(table);
+    }
+    limit
 }
 
 fn partner(

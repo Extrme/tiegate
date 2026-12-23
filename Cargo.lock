@@ -306,6 +306,7 @@ dependencies = [
  "tase2-osi",
  "tokio",
  "toml",
+ "tracing",
 ]
 
 [[package]]

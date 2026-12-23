@@ -84,6 +84,10 @@ changed.
 - **The namespace of the points must differ from the application URI.** The
   library keeps the application URI as a namespace of its own; nodes put there
   can be neither followed nor written (`Bad_ServiceUnsupported`).
+- **A status without a value is dropped.** The node then reads as good. A point
+  that has no value gets an empty one (`Variant::Empty`) beside its status.
+- **A certificate or key the server cannot read is only logged.** It would then
+  run with fewer users than configured, so `gw-opcua` checks them itself.
 - **A new source time alone is not reported.** This is OPC UA's default data
   change filter: value or status must change. A client that wants every time
   asks for it in its filter.

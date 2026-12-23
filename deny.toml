@@ -25,6 +25,22 @@ deny = [
     { crate = "libmosquitto-sys", reason = "C protocol stack" },
     { crate = "paho-mqtt-sys", reason = "C protocol stack" },
     { crate = "open62541-sys", reason = "C protocol stack" },
+
+    # Cryptography (docs/decisions.md, T-4): aws-lc-rs is the only exception to
+    # pure Rust. No other C or assembly crypto provider and no TLS library.
+    { crate = "ring", reason = "only aws-lc-rs is allowed (T-4)" },
+    { crate = "openssl", reason = "only aws-lc-rs is allowed (T-4)" },
+    { crate = "native-tls", reason = "uses the system TLS library" },
+    { crate = "boring-sys", reason = "only aws-lc-rs is allowed (T-4)" },
+    { crate = "mbedtls-sys-auto", reason = "only aws-lc-rs is allowed (T-4)" },
+    { crate = "aws-lc-fips-sys", reason = "only aws-lc-rs is allowed (T-4)" },
+    { crate = "rustls-rustcrypto", reason = "not audited (T-4)" },
+
+    # Building C code at all is reserved for that one exception. This also
+    # catches C bindings that are not listed by name above.
+    { crate = "cc", wrappers = ["aws-lc-sys", "cmake"], reason = "C build (T-4)" },
+    { crate = "cmake", wrappers = ["aws-lc-sys"], reason = "C build (T-4)" },
+    { crate = "bindgen", wrappers = ["aws-lc-sys"], reason = "C bindings (T-4)" },
 ]
 
 [sources]

@@ -112,7 +112,6 @@ Check AmperFlow for the current state:
 
 | Decision | Task |
 |---|---|
-| `aws-lc-rs` as the only exception to pure Rust (`rustls` needs a crypto provider) | T-4 |
 | Partner profile: TASE.2 version, who connects, TLS version | T-1, T-58 |
 | Buying the standards texts | T-5 |
 | Source of the independent TASE.2 peer | T-3 |

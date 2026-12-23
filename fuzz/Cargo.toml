@@ -70,3 +70,10 @@ path = "fuzz_targets/mms_pdu.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mms_data"
+path = "fuzz_targets/mms_data.rs"
+test = false
+doc = false
+bench = false

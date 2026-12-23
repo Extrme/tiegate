@@ -14,14 +14,21 @@ pub struct BitString<'a> {
 
 impl<'a> BitString<'a> {
     /// Wraps the bytes of a received bit string.
+    ///
+    /// BER lets the sender put anything into the unused bits of the last byte.
+    /// They are cleared here, so that equal strings compare equal.
     pub fn borrowed(unused: u8, bytes: &'a [u8]) -> Result<Self> {
         if unused > 7 || (bytes.is_empty() && unused != 0) {
             return Err(BerError::InvalidValue("bit string"));
         }
-        Ok(Self {
-            unused,
-            bytes: Cow::Borrowed(bytes),
-        })
+        let padding = !(0xff_u8 << unused);
+        let mut bytes = Cow::Borrowed(bytes);
+        if bytes.last().is_some_and(|last| last & padding != 0)
+            && let Some(last) = bytes.to_mut().last_mut()
+        {
+            *last &= !padding;
+        }
+        Ok(Self { unused, bytes })
     }
 
     /// A string of `len` cleared bits.

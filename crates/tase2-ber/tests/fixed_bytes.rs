@@ -203,3 +203,34 @@ fn indefinite_nesting_is_limited_too() {
         BerError::TooDeep(16)
     );
 }
+
+#[test]
+fn the_largest_limit_is_still_a_limit() {
+    let indefinite: Vec<u8> = [0x30, 0x80].repeat(100_000);
+    assert_eq!(
+        Reader::with_max_depth(&indefinite, u8::MAX)
+            .read()
+            .unwrap_err(),
+        BerError::TooDeep(u8::MAX)
+    );
+
+    let definite = nested(usize::from(u8::MAX) + 1);
+    let mut value = Reader::with_max_depth(&definite, u8::MAX).read().unwrap();
+    let mut levels = 0;
+    let error = loop {
+        match value.children() {
+            Ok(mut children) => value = children.read().unwrap(),
+            Err(error) => break error,
+        }
+        levels += 1;
+    };
+    assert_eq!((levels, error), (255, BerError::TooDeep(u8::MAX)));
+}
+
+#[test]
+fn unused_bits_do_not_change_a_bit_string() {
+    let clean = BitString::borrowed(3, &[0b0100_0000]).unwrap();
+    let padded = BitString::borrowed(3, &[0b0100_0111]).unwrap();
+    assert_eq!(clean, padded);
+    assert_eq!(padded.first_byte(), 0b0100_0000);
+}

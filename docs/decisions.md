@@ -54,11 +54,15 @@ configurable.
   only the tags it uses.
 - **Limits:** `rasn` stops at a nesting depth of 128 and has no public setting to
   lower it. We need a limit of 16 and every length checked before allocation.
-- **Tolerance:** unknown values from a partner are kept as raw bytes and reported
-  (T-19). A typed decoder rejects the whole message.
+- **Tolerance:** an unknown value from a partner is kept as raw bytes and
+  reported (T-19). With `rasn` that needs a raw-value field at every place a
+  partner might deviate.
 - **Size:** MMS and ACSE use a small part of ASN.1.
 
 The cost is that we maintain the codec and fuzz it ourselves (T-13).
 
 The reader also accepts the indefinite length form on constructed values, which
 BER allows. The writer always writes definite lengths.
+
+It rejects, with an error, two forms that BER also allows and that we have not
+seen: strings split into segments, and lengths written with more than four bytes.

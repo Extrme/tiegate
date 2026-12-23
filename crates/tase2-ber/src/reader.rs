@@ -115,13 +115,9 @@ impl<'a> Tlv<'a> {
         if !self.tag.constructed {
             return Err(BerError::InvalidValue("constructed value"));
         }
-        let depth = self.depth.saturating_add(1);
-        if depth > self.max_depth {
-            return Err(BerError::TooDeep(self.max_depth));
-        }
         Ok(Reader {
             input: self.value,
-            depth,
+            depth: deeper(self.depth, self.max_depth)?,
             max_depth: self.max_depth,
         })
     }
@@ -209,6 +205,15 @@ impl<'a> Tlv<'a> {
     }
 }
 
+/// The depth one level further in. Compares before adding, so that a limit of
+/// `u8::MAX` is still a limit.
+fn deeper(depth: u8, max_depth: u8) -> Result<u8> {
+    if depth >= max_depth {
+        return Err(BerError::TooDeep(max_depth));
+    }
+    Ok(depth.saturating_add(1))
+}
+
 struct Header<'a> {
     tag: Tag,
     value: &'a [u8],
@@ -238,10 +243,7 @@ fn split_first_value(input: &[u8], depth: u8, max_depth: u8) -> Result<(Header<'
             if !tag.constructed {
                 return Err(BerError::BadLength);
             }
-            let inner_depth = depth.saturating_add(1);
-            if inner_depth > max_depth {
-                return Err(BerError::TooDeep(max_depth));
-            }
+            let inner_depth = deeper(depth, max_depth)?;
             let mut rest = content;
             loop {
                 if let Some(after) = rest.strip_prefix(&[0, 0]) {

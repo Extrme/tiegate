@@ -96,6 +96,11 @@ pub enum MmsError {
     Service(ServiceError),
     #[error("layer=MMS request rejected: {0}")]
     Rejected(RejectReason),
+    #[error("layer=MMS no answer in time")]
+    Timeout,
+    /// The connection ended while, or before, something waited on it.
+    #[error("layer=MMS the connection ended: {0}")]
+    Ended(String),
 }
 
 impl From<BerError> for MmsError {

@@ -18,6 +18,7 @@ tase2-osi = { path = "crates/tase2-osi" }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 # Pure Rust is mandatory: no own crate may contain unsafe code.

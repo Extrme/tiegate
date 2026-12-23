@@ -5,10 +5,14 @@
 
 mod tpdu;
 
-use bytes::{Bytes, BytesMut};
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+
+use bytes::{Buf, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio_util::codec::Framed;
+use tokio_util::codec::{Encoder, Framed};
 
 use crate::advice::hex;
 use crate::tpkt::TpktCodec;
@@ -67,6 +71,10 @@ pub struct CotpConnection<S> {
     max_tsdu: usize,
     /// Segments of the message that is being received.
     partial: BytesMut,
+    /// Frames of queued messages that are not written yet.
+    outbox: BytesMut,
+    /// Written, but not flushed.
+    unflushed: bool,
     /// Message boundaries are lost in this direction: after a failed receive,
     /// or a send that did not finish. The other direction stays usable, so
     /// that a peer can still be told why.
@@ -94,6 +102,8 @@ where
             tpdu_size: MIN_TPDU_SIZE,
             max_tsdu: config.max_tsdu,
             partial: BytesMut::new(),
+            outbox: BytesMut::new(),
+            unflushed: false,
             receive_broken: false,
             send_broken: false,
         }
@@ -225,19 +235,35 @@ where
         self.tpdu_size
     }
 
-    /// Sends one message, split into as many data TPDUs as it needs.
+    /// Sends one message, split into as many data TPDUs as it needs, after any
+    /// that are queued.
     ///
     /// Not cancel safe: if the call is dropped or fails, part of the message
     /// may be on the wire, so the connection refuses to send anything more.
     pub async fn send(&mut self, message: &[u8]) -> Result<(), OsiError> {
         check_usable(self.send_broken)?;
         self.send_broken = true;
-        self.send_segments(message).await?;
+        self.encode_segments(message)?;
+        poll_fn(|context| self.poll_outbox(context)).await?;
         self.send_broken = false;
         Ok(())
     }
 
-    async fn send_segments(&mut self, message: &[u8]) -> Result<(), OsiError> {
+    /// Puts one message in line without waiting. It is written while
+    /// [`recv`](Self::recv) waits, or by the next [`send`](Self::send), so a
+    /// peer that is slow to read does not stop us from reading. The caller
+    /// bounds what piles up, see [`unsent`](Self::unsent).
+    pub fn queue(&mut self, message: &[u8]) -> Result<(), OsiError> {
+        check_usable(self.send_broken)?;
+        self.encode_segments(message)
+    }
+
+    /// Bytes of queued messages that are not written yet.
+    pub fn unsent(&self) -> usize {
+        self.outbox.len()
+    }
+
+    fn encode_segments(&mut self, message: &[u8]) -> Result<(), OsiError> {
         let chunk = self.tpdu_size.saturating_sub(DATA_HEADER_LEN).max(1);
         let mut rest = message;
         loop {
@@ -248,17 +274,37 @@ where
                 data,
             };
             let packet = tpdu.encode();
-            self.framed.feed(&packet[..]).await?;
+            self.framed
+                .codec_mut()
+                .encode(&packet[..], &mut self.outbox)?;
             if rest.is_empty() {
                 break;
             }
         }
-        SinkExt::<&[u8]>::flush(&mut self.framed).await?;
         Ok(())
     }
 
+    /// Writes as much of the queue as the stream takes; ready once all of it is
+    /// written and flushed.
+    fn poll_outbox(&mut self, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        while !self.outbox.is_empty() {
+            let stream = Pin::new(self.framed.get_mut());
+            let written = ready!(stream.poll_write(context, &self.outbox))?;
+            if written == 0 {
+                return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+            }
+            self.outbox.advance(written);
+            self.unflushed = true;
+        }
+        if self.unflushed {
+            ready!(Pin::new(self.framed.get_mut()).poll_flush(context))?;
+            self.unflushed = false;
+        }
+        Poll::Ready(Ok(()))
+    }
+
     /// Receives the next message. `None` means the peer closed the connection
-    /// between two messages.
+    /// between two messages. Queued messages are written while it waits.
     ///
     /// Cancel safe: segments received so far are kept for the next call. After
     /// an error the connection refuses to receive anything more.
@@ -317,6 +363,7 @@ where
 
     /// Closes the underlying stream. Class 0 has no disconnect exchange.
     pub async fn close(mut self) {
+        let _ = poll_fn(|context| self.poll_outbox(context)).await;
         let _ = self.framed.get_mut().shutdown().await;
     }
 
@@ -337,7 +384,19 @@ where
     }
 
     async fn next_packet(&mut self) -> Result<Option<Bytes>, OsiError> {
-        self.framed.next().await.transpose().map_err(OsiError::from)
+        poll_fn(|context| {
+            // A failed write is reported by the next send; what the peer said
+            // before is still worth reading.
+            if let Poll::Ready(Err(_)) = self.poll_outbox(context) {
+                self.send_broken = true;
+                self.outbox.clear();
+                self.unflushed = false;
+            }
+            self.framed
+                .poll_next_unpin(context)
+                .map(|next| next.transpose().map_err(OsiError::from))
+        })
+        .await
     }
 }
 

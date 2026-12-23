@@ -430,14 +430,32 @@ where
     /// Not cancel safe: see [`CotpConnection::send`]. Fails once we have asked
     /// for or confirmed a release, or the association has ended.
     pub async fn send(&mut self, message: &[u8]) -> Result<(), OsiError> {
+        let spdu = self.data_spdu(message)?;
+        self.send_spdu(&spdu).await
+    }
+
+    /// Puts one MMS message in line without waiting. It is written while
+    /// [`recv`](Self::recv) waits, or by the next [`send`](Self::send): a peer
+    /// that is slow to read does not stop us from reading. The caller bounds
+    /// what piles up, see [`unsent`](Self::unsent).
+    pub fn queue(&mut self, message: &[u8]) -> Result<(), OsiError> {
+        let spdu = self.data_spdu(message)?;
+        self.cotp.queue(&spdu.encode()?)
+    }
+
+    /// Bytes of queued messages that are not written yet.
+    pub fn unsent(&self) -> usize {
+        self.cotp.unsent()
+    }
+
+    fn data_spdu(&self, message: &[u8]) -> Result<Spdu, OsiError> {
         if self.closing {
             return Err(OsiError::protocol(
                 Layer::Session,
                 "the association is being released or has ended",
             ));
         }
-        let data = envelope(self.mms_context, message);
-        self.send_spdu(&Spdu::Data(data)).await
+        Ok(Spdu::Data(envelope(self.mms_context, message)))
     }
 
     /// Receives the next message or event. A closed connection is

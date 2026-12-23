@@ -13,6 +13,7 @@
     )
 )]
 
+pub mod connection;
 pub mod data;
 mod error;
 pub mod identify;

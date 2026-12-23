@@ -33,6 +33,23 @@ jobs:
       # Fuzzing runs at night, but the targets must keep compiling.
       - run: cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
 
+  tshark:
+    name: tshark decodes our messages
+    runs-on: ubuntu-24.04
+    env:
+      TIEGATE_PCAP_DIR: ${{ github.workspace }}/target/pcap
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
+      - run: cargo test --locked -p tase2-osi --test capture
+      - run: scripts/check-pcap.sh "$TIEGATE_PCAP_DIR" crates/tase2-osi/tests/captures
+      - name: the check objects to damaged messages
+        run: >-
+          scripts/check-pcap.sh --damaged "$TIEGATE_PCAP_DIR/damaged"
+          crates/tase2-osi/tests/captures/association.layers
+
   deny:
     name: licences and forbidden crates
     runs-on: ubuntu-24.04

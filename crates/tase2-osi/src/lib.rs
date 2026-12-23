@@ -16,6 +16,7 @@
 pub mod acse;
 mod advice;
 pub mod association;
+pub mod capture;
 pub mod cotp;
 mod error;
 pub mod presentation;

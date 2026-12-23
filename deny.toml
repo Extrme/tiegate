@@ -35,12 +35,20 @@ deny = [
     { crate = "mbedtls-sys-auto", reason = "only aws-lc-rs is allowed (T-4)" },
     { crate = "aws-lc-fips-sys", reason = "only aws-lc-rs is allowed (T-4)" },
     { crate = "rustls-rustcrypto", reason = "not audited (T-4)" },
+    # Bind a C library or carry assembly without any C build tool.
+    { crate = "symcrypt-sys", reason = "only aws-lc-rs is allowed (T-4)" },
+    { crate = "graviola", reason = "only aws-lc-rs is allowed (T-4)" },
 
-    # Building C code at all is reserved for that one exception. This also
-    # catches C bindings that are not listed by name above.
+    # Building or locating C code is reserved for that one exception. This also
+    # catches unlisted bindings that use these tools. A crate that only asks the
+    # linker for a library, or loads one at run time, is caught by name or in
+    # review.
     { crate = "cc", wrappers = ["aws-lc-sys", "cmake"], reason = "C build (T-4)" },
+    { crate = "gcc", reason = "C build (T-4)" },
     { crate = "cmake", wrappers = ["aws-lc-sys"], reason = "C build (T-4)" },
     { crate = "bindgen", wrappers = ["aws-lc-sys"], reason = "C bindings (T-4)" },
+    { crate = "pkg-config", wrappers = ["aws-lc-sys"], reason = "C bindings (T-4)" },
+    { crate = "vcpkg", reason = "C bindings (T-4)" },
 ]
 
 [sources]

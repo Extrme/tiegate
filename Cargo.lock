@@ -441,6 +441,13 @@ version = "0.1.0"
 [[package]]
 name = "tase2-mms"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "tase2-ber",
+ "tase2-osi",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "tase2-osi"

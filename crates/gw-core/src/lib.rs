@@ -5,3 +5,4 @@
 pub mod config;
 pub mod image;
 pub mod point;
+pub mod synthetic;

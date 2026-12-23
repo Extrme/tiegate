@@ -35,6 +35,25 @@ fn the_same_seed_gives_the_same_values() {
 }
 
 #[test]
+fn sending_everything_again_does_not_shift_the_changes() {
+    let start = || {
+        let mut source = Synthetic::new(synthetic::points("a", 30), settings(1));
+        source.everything(UNIX_EPOCH);
+        source
+    };
+    let mut steady = start();
+    let mut interrupted = start();
+    let mut changes = interrupted.changes(10, UNIX_EPOCH);
+    let again = interrupted.everything(UNIX_EPOCH);
+    // What is sent again is what the points stand at.
+    let last = changes.last().unwrap();
+    let repeated = again.iter().find(|u| u.point == last.point).unwrap();
+    assert_eq!(repeated.value, last.value);
+    changes.extend(interrupted.changes(10, UNIX_EPOCH));
+    assert_eq!(values(&changes), values(&steady.changes(20, UNIX_EPOCH)));
+}
+
+#[test]
 fn every_kind_of_point_and_every_quality_turns_up() {
     let points = synthetic::points("a", 100);
     let mut source = Synthetic::new(points.clone(), settings(1));
@@ -98,8 +117,8 @@ async fn it_keeps_to_its_rate_and_loses_a_partner_now_and_then() {
     assert_eq!(availability("b"), Availability::Current);
     pause(2).await;
     assert_eq!(availability("a"), Availability::Current);
-    // The next one is the other partner.
-    pause(8).await;
+    // The next one is the other partner, ten seconds after the first is back.
+    pause(10).await;
     assert_eq!(availability("b"), Availability::Disconnected);
     assert_eq!(availability("a"), Availability::Current);
     running.abort();

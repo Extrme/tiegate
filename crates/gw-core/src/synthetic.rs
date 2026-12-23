@@ -1,6 +1,7 @@
 //! A source of invented values for the configured points, so that the outputs
 //! can be built and put under load without a partner. The same seed gives the
-//! same values in the same order.
+//! same changes in the same order. Which of them fall into the time a partner
+//! is lost, and are refused, depends on the clock.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -24,12 +25,13 @@ pub const QUALITIES: usize = 64;
 pub struct Settings {
     pub seed: u64,
     pub changes_per_second: u32,
-    /// Lose one partner after another, this often and for this long.
+    /// Lose one partner after another now and then.
     pub disconnect: Option<Disconnect>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Disconnect {
+    /// How long everyone is connected before the next partner is lost.
     pub every: Duration,
     pub lasting: Duration,
 }
@@ -52,6 +54,8 @@ pub fn points(partner: &str, count: usize) -> Vec<Point> {
 #[derive(Debug)]
 pub struct Synthetic {
     points: Vec<Point>,
+    /// What each point stands at, once it has a value.
+    current: Vec<Option<(Value, Quality)>>,
     settings: Settings,
     random: u64,
     /// Values made so far, which also chooses the next quality.
@@ -84,6 +88,7 @@ impl Synthetic {
     pub fn new(points: Vec<Point>, settings: Settings) -> Self {
         let random = settings.seed;
         Self {
+            current: vec![None; points.len()],
             points,
             settings,
             random,
@@ -100,12 +105,12 @@ impl Synthetic {
         z ^ (z >> 31)
     }
 
-    fn update(&mut self, at: usize, cause: Cause, now: Timestamp) -> Option<PointUpdate> {
+    /// Gives the point at `at` a new value and quality.
+    fn advance(&mut self, at: usize) -> Option<()> {
         let random = self.random();
-        let point = self.points.get(at)?;
         // Small numbers, so that they are easy to recognise.
         let small = u16::try_from(random % 10_000).unwrap_or(0);
-        let value = match point.kind {
+        let value = match self.points.get(at)?.kind {
             PointKind::Real => Value::Real(f32::from(small) / 10.0),
             PointKind::Discrete => Value::Discrete(i32::from(small % 100)),
             PointKind::State => {
@@ -114,8 +119,14 @@ impl Synthetic {
         };
         let quality = quality(self.made);
         self.made += 1;
+        *self.current.get_mut(at)? = Some((value, quality));
+        Some(())
+    }
+
+    fn update(&self, at: usize, cause: Cause, now: Timestamp) -> Option<PointUpdate> {
+        let (value, quality) = (*self.current.get(at)?)?;
         Some(PointUpdate {
-            point: point.id.clone(),
+            point: self.points.get(at)?.id.clone(),
             value,
             quality,
             source_time: quality.time_valid.then_some(now),
@@ -124,10 +135,17 @@ impl Synthetic {
         })
     }
 
-    /// A first value of every point, as after connecting.
+    /// The current value of every point, as after connecting. A point gets its
+    /// first one here; later calls make nothing new, so that the sequence of
+    /// changes does not depend on when a partner happens to come back.
     pub fn everything(&mut self, now: Timestamp) -> Vec<PointUpdate> {
         (0..self.points.len())
-            .filter_map(|at| self.update(at, Cause::Read, now))
+            .filter_map(|at| {
+                if self.current.get(at)?.is_none() {
+                    self.advance(at)?;
+                }
+                self.update(at, Cause::Read, now)
+            })
             .collect()
     }
 
@@ -140,6 +158,7 @@ impl Synthetic {
         (0..count)
             .filter_map(|_| {
                 let at = usize::try_from(self.random() % points).ok()?;
+                self.advance(at)?;
                 self.update(at, Cause::Change, now)
             })
             .collect()
@@ -172,6 +191,8 @@ impl Synthetic {
                 // As after a new connection, everything arrives again.
                 let again = self.everything(Timestamp::now());
                 image.apply(again.into_iter().filter(|u| u.point.partner() == partner));
+                // Counted from here, so that everyone is connected in between.
+                next_loss = self.settings.disconnect.map(|d| now + d.every);
             }
             if let Some(disconnect) = self.settings.disconnect
                 && next_loss.is_some_and(|when| now >= when)
@@ -181,7 +202,6 @@ impl Synthetic {
                 lost += 1;
                 image.disconnected(partner);
                 back = Some((now + disconnect.lasting, partner));
-                next_loss = Some(now + disconnect.every);
             }
 
             let due = now.duration_since(start).as_millis() * rate / 1000;

@@ -449,6 +449,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "proptest",
+ "tase2-ber",
  "thiserror",
  "tokio",
  "tokio-util",

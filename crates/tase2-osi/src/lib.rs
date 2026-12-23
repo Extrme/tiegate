@@ -15,6 +15,7 @@
 
 pub mod cotp;
 mod error;
+pub mod presentation;
 pub mod session;
 pub mod tpkt;
 

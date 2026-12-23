@@ -131,3 +131,25 @@ proptest! {
         while let Ok(Some(_)) = codec.decode(&mut buffer) {}
     }
 }
+
+#[test]
+fn a_reused_buffer_is_not_grown_past_the_announced_frame() {
+    // An 8 KiB buffer whose earlier frame is still held, as in a running
+    // connection: rounding up or reclaiming would overshoot here.
+    for announced in [9_000_usize, 8_193, 100] {
+        let mut codec = TpktCodec::default();
+        let mut buffer = BytesMut::with_capacity(8192);
+        buffer.extend_from_slice(&encode(&vec![0; 8000]));
+        let held = codec.decode(&mut buffer).unwrap().unwrap();
+        let [high, low] = (announced as u16).to_be_bytes();
+        buffer.extend_from_slice(&[3, 0, high, low]);
+        let before = buffer.capacity();
+        assert!(codec.decode(&mut buffer).unwrap().is_none());
+        assert!(
+            buffer.capacity() == announced || buffer.capacity() == before,
+            "announced {announced}, capacity {}",
+            buffer.capacity()
+        );
+        assert_eq!(held.len(), 8000);
+    }
+}

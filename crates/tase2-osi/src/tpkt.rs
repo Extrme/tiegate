@@ -70,8 +70,13 @@ impl Decoder for TpktCodec {
             });
         }
         if src.len() < length {
-            // Reserve what the header announces and not more.
-            src.reserve(length.saturating_sub(src.len()));
+            // `BytesMut::reserve` may round up to far more than asked for, so
+            // the buffer for the announced frame is allocated here, exactly.
+            if src.capacity() < length {
+                let mut exact = BytesMut::with_capacity(length);
+                exact.extend_from_slice(src);
+                *src = exact;
+            }
             return Ok(None);
         }
         let mut frame = src.split_to(length);

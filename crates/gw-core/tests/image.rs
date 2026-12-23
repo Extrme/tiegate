@@ -217,32 +217,148 @@ fn state_changes_are_all_kept_up_to_the_limit_and_counted_beyond_it() {
 }
 
 #[test]
-fn a_change_of_availability_is_not_merged_away() {
+fn a_state_point_keeps_every_change_of_availability() {
     let image = ProcessImage::new([point("a", 1)]);
-    image.apply([update(point("a", 1), 1)]);
+    image.apply([switch(point("a", 1), 1)]);
     let mut subscription = image.subscribe("test", 100);
     image.disconnected("a");
     image.connected("a");
-    image.apply([update(point("a", 1), 2)]);
-    image.apply([update(point("a", 1), 3)]);
+    image.apply([switch(point("a", 1), 1)]);
 
     let seen: Vec<_> = drain(&mut subscription)
         .iter()
-        .map(|state| (state.availability, value(state)))
+        .map(|state| state.availability)
         .collect();
     let expected = [
-        (Availability::Current, Some(1)),
-        (Availability::Disconnected, Some(1)),
-        (Availability::Current, Some(3)),
+        Availability::Current,
+        Availability::Disconnected,
+        Availability::Current,
     ];
     assert_eq!(seen, expected);
+}
+
+#[test]
+fn a_lost_partner_takes_no_room_for_measured_points() {
+    let points = [point("a", 0), point("a", 1), point("a", 2)];
+    let image = ProcessImage::new(points.clone());
+    let [state, one, two] = points;
+    image.apply([
+        switch(state.clone(), 0),
+        update(one.clone(), 1),
+        update(two.clone(), 1),
+    ]);
+    let mut subscription = image.subscribe("test", 4);
+    image.disconnected("a");
+    image.connected("a");
+    image.apply([
+        switch(state.clone(), 0),
+        update(one.clone(), 2),
+        update(two.clone(), 2),
+    ]);
+    // The state point was lost and came back; two more changes still fit.
+    image.apply([switch(state.clone(), 1), switch(state.clone(), 2)]);
+    let overload = subscription.overload();
+    assert_eq!((overload.waiting, overload.lost), (7, 0));
+    let states = drain(&mut subscription);
+    let measured: Vec<_> = states
+        .iter()
+        .filter(|s| s.point != state)
+        .map(|s| (s.availability, value(s)))
+        .collect();
+    assert_eq!(measured, [(Availability::Current, Some(2)); 2]);
+}
+
+#[test]
+fn a_repeated_state_leaves_the_waiting_change_as_it_was() {
+    let image = ProcessImage::new([point("a", 1)]);
+    let mut subscription = image.subscribe("test", 100);
+    drain(&mut subscription);
+    let change = PointUpdate {
+        received_at: UNIX_EPOCH + Duration::from_secs(100),
+        source_time: None,
+        ..switch(point("a", 1), 1)
+    };
+    let again = PointUpdate {
+        cause: Cause::Integrity,
+        received_at: UNIX_EPOCH + Duration::from_secs(1900),
+        ..change.clone()
+    };
+    image.apply([change.clone()]);
+    image.apply([again]);
+    let states = drain(&mut subscription);
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].last.as_ref(), Some(&change));
+    assert_eq!(subscription.overload().replaced, 1);
+}
+
+#[test]
+fn a_blocked_output_does_not_hold_the_others_back() {
+    let points: Vec<_> = (0..100).map(|number| point("a", number)).collect();
+    let image = ProcessImage::new(points.clone());
+    let blocked = image.subscribe("blocked", 1_000);
+    let mut working = image.subscribe("working", 1_000);
+    drain(&mut working);
+    let started = std::time::Instant::now();
+    for (round, point) in (0..5_000).zip(points.iter().cycle()) {
+        image.apply([switch(point.clone(), round)]);
+        let got = working.try_recv().unwrap();
+        assert_eq!(number(&got), Some(u64::from(round)));
+    }
+    // Many times what this takes; waiting for the blocked one would not fit.
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(blocked.overload().lost > 0);
+}
+
+/// Notes the number of losses every warning names.
+struct Losses(Arc<std::sync::Mutex<Vec<u64>>>);
+
+impl tracing::Subscriber for Losses {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut Noting(&self.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+struct Noting<'a>(&'a std::sync::Mutex<Vec<u64>>);
+
+impl tracing::field::Visit for Noting<'_> {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "lost" {
+            self.0.lock().unwrap().push(value);
+        }
+    }
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+#[test]
+fn losses_are_logged_at_once_and_summed_up_later() {
+    let noted = Arc::default();
+    tracing::subscriber::with_default(Losses(Arc::clone(&noted)), || {
+        let image = ProcessImage::new([point("a", 1)]);
+        let mut blocked = image.subscribe("blocked", 0);
+        for round in 0..100 {
+            image.apply([switch(point("a", 1), round)]);
+        }
+        assert_eq!(*noted.lock().unwrap(), [1]);
+        drain(&mut blocked);
+    });
+    assert_eq!(*noted.lock().unwrap(), [1, 99]);
 }
 
 #[test]
 fn without_room_for_further_changes_the_latest_still_arrives() {
     let points = [point("a", 1), point("a", 2), point("a", 3)];
     let image = ProcessImage::new(points.clone());
-    image.apply(points.clone().map(|point| update(point, 1)));
+    image.apply(points.clone().map(|point| switch(point, 1)));
     let mut subscription = image.subscribe("test", 0);
     image.disconnected("a");
 

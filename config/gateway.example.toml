@@ -10,8 +10,9 @@
 points = "points.example.csv"
 
 # Each output has its own queue. A newer measured value replaces the waiting
-# one; this many state changes may wait beyond one per point, then they are
-# lost, counted and logged.
+# one. Changes of state points are kept, a lost partner and its return
+# included: this many may wait beyond one per point, then they are lost,
+# counted and logged.
 [queues]
 state_changes = 10000
 

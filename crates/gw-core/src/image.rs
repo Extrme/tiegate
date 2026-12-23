@@ -78,9 +78,9 @@ struct Queue {
 /// takes its place in line.
 ///
 /// Each point may have one without counting against anything, so that its
-/// latest state always arrives. Further ones are what the limit is on; they
-/// are changes that must not be merged, such as those of state points. So
-/// there are never more entries than points and the limit together.
+/// latest state always arrives. Further ones are what the limit is on: the
+/// changes of state points, which must not be merged. So there are never more
+/// entries than points and the limit together.
 #[derive(Debug, Default)]
 struct Waiting {
     entries: BTreeMap<u64, PointState>,
@@ -90,6 +90,8 @@ struct Waiting {
     further: usize,
     replaced: u64,
     lost: u64,
+    /// How much of `lost` the log has been told.
+    reported: u64,
     loss_logged: Option<Instant>,
     closed: bool,
 }
@@ -101,42 +103,54 @@ struct Pending {
     entries: usize,
 }
 
-/// Whether `newer` may take the place of `older` with nothing lost that has to
-/// arrive: it is a newer measured value, or says nothing new.
-fn supersedes(older: &PointState, newer: &PointState) -> bool {
-    if older.availability == Availability::Waiting {
-        return true;
+/// What becomes of a waiting state when one of the same point follows it.
+enum Merge {
+    /// The newer takes its place: a measured value, or the first of a point.
+    Replace,
+    /// The newer says nothing new and is dropped, so that the change keeps its
+    /// cause and time of receipt.
+    Drop,
+    /// Both have to arrive.
+    Keep,
+}
+
+fn merge(older: &PointState, newer: &PointState) -> Merge {
+    // Without a value there is nothing that could be lost.
+    let (Some(a), Some(b)) = (&older.last, &newer.last) else {
+        return Merge::Replace;
+    };
+    // Also when the partner is lost or back: the newest says how it stands.
+    if !matches!(b.value, Value::State(_)) {
+        return Merge::Replace;
     }
-    if older.availability != newer.availability {
-        return false;
-    }
-    match (&older.last, &newer.last) {
-        (Some(a), Some(b)) => match (a.value, b.value) {
-            (Value::Real(_), Value::Real(_)) | (Value::Discrete(_), Value::Discrete(_)) => true,
-            (Value::State(_), Value::State(_)) => {
-                a.value == b.value && a.quality == b.quality && a.source_time == b.source_time
-            }
-            _ => false,
-        },
-        (None, None) => true,
-        _ => false,
-    }
+    let same = older.availability == newer.availability
+        && a.value == b.value
+        && a.quality == b.quality
+        && a.source_time == b.source_time;
+    if same { Merge::Drop } else { Merge::Keep }
 }
 
 impl Waiting {
-    fn push(&mut self, state: &PointState, queue: &str, limit: usize) {
+    fn push(&mut self, state: &PointState, limit: usize) {
         let place = self.next;
         if let Some(pending) = self.points.get_mut(&state.point) {
             if let Some(newest) = self.entries.get_mut(&pending.newest) {
-                if supersedes(newest, state) {
-                    *newest = state.clone();
-                    self.replaced += 1;
-                    return;
-                }
-                if self.further >= limit {
-                    *newest = state.clone();
-                    self.lose(queue);
-                    return;
+                match merge(newest, state) {
+                    Merge::Replace => {
+                        *newest = state.clone();
+                        self.replaced += 1;
+                        return;
+                    }
+                    Merge::Drop => {
+                        self.replaced += 1;
+                        return;
+                    }
+                    Merge::Keep if self.further >= limit => {
+                        *newest = state.clone();
+                        self.lost += 1;
+                        return;
+                    }
+                    Merge::Keep => {}
                 }
             }
             self.further += 1;
@@ -153,20 +167,20 @@ impl Waiting {
         self.next += 1;
     }
 
-    /// Counts a change that had to be overwritten.
-    fn lose(&mut self, queue: &str) {
-        self.lost += 1;
-        if self
-            .loss_logged
-            .is_none_or(|logged| logged.elapsed() >= LOSS_LOG_INTERVAL)
-        {
+    /// How many losses to log now, in all, if the log is due: at once for the
+    /// first, then every [`LOSS_LOG_INTERVAL`], and when the queue has been
+    /// read empty.
+    fn alarm(&mut self) -> Option<u64> {
+        let due = self.lost > self.reported
+            && (self.entries.is_empty()
+                || self
+                    .loss_logged
+                    .is_none_or(|logged| logged.elapsed() >= LOSS_LOG_INTERVAL));
+        due.then(|| {
+            self.reported = self.lost;
             self.loss_logged = Some(Instant::now());
-            warn!(
-                output = queue,
-                lost = self.lost,
-                "too much waits for this output: state changes are being lost"
-            );
-        }
+            self.lost
+        })
     }
 
     fn pop(&mut self) -> Option<PointState> {
@@ -186,8 +200,8 @@ impl Waiting {
 /// What overload has done to a subscription so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Overload {
-    /// Values a newer one took the place of before they were read, which is
-    /// normal for measured values.
+    /// Values merged with a waiting one before they were read, which is normal
+    /// for measured values.
     pub replaced: u64,
     /// Changes that should have arrived and were overwritten: an alarm.
     pub lost: u64,
@@ -200,11 +214,30 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Losses to be logged once no lock is held: a log that is slow to take them
+/// must not hold up the partners or the other outputs.
+#[must_use]
+struct Alarm {
+    queue: Arc<Queue>,
+    lost: u64,
+}
+
+impl Alarm {
+    fn log(self) {
+        warn!(
+            output = self.queue.name,
+            lost = self.lost,
+            "too much waits for this output: state changes are being lost"
+        );
+    }
+}
+
 impl Inner {
     /// Hands `states` to every subscriber, each getting all of them at once.
-    fn publish(&mut self, states: &[PointState]) {
+    fn publish(&mut self, states: &[PointState]) -> Vec<Alarm> {
+        let mut alarms = Vec::new();
         if states.is_empty() {
-            return;
+            return alarms;
         }
         self.subscribers.retain(|subscriber| {
             let Some(queue) = subscriber.upgrade() else {
@@ -212,12 +245,18 @@ impl Inner {
             };
             let mut waiting = lock(&queue.waiting);
             for state in states {
-                waiting.push(state, &queue.name, queue.limit);
+                waiting.push(state, queue.limit);
             }
+            let lost = waiting.alarm();
             drop(waiting);
             queue.ready.notify_one();
+            alarms.extend(lost.map(|lost| Alarm {
+                queue: Arc::clone(&queue),
+                lost,
+            }));
             true
         });
+        alarms
     }
 }
 
@@ -275,7 +314,9 @@ impl ProcessImage {
             state.last = Some(update);
             changed.push(state.clone());
         }
-        inner.publish(&changed);
+        let alarms = inner.publish(&changed);
+        drop(inner);
+        alarms.into_iter().for_each(Alarm::log);
         refused
     }
 
@@ -295,7 +336,9 @@ impl ProcessImage {
                 changed.push(state.clone());
             }
         }
-        inner.publish(&changed);
+        let alarms = inner.publish(&changed);
+        drop(inner);
+        alarms.into_iter().for_each(Alarm::log);
     }
 
     /// The connection to `partner` is there again. Its points stay as they are
@@ -319,7 +362,9 @@ impl ProcessImage {
             state.availability = Availability::NotAtPartner;
             state.since = since;
             let state = state.clone();
-            inner.publish(&[state]);
+            let alarms = inner.publish(&[state]);
+            drop(inner);
+            alarms.into_iter().for_each(Alarm::log);
         }
         true
     }
@@ -340,15 +385,16 @@ impl ProcessImage {
     /// now, then every change from that moment on. Publishing never waits for
     /// a subscriber.
     ///
-    /// While a change waits to be read, a newer measured value of the point
-    /// takes its place. Changes of state points and of availability are each
-    /// kept, `limit` of them beyond one per point; past that the latest is
-    /// kept and the loss counted.
+    /// While a change of a measured point waits to be read, what follows takes
+    /// its place, also when the partner is lost or back. The changes of a
+    /// state point, those of availability included, are each kept, `limit` of
+    /// them beyond one per point over all points; past that the latest is kept
+    /// and the loss counted.
     pub fn subscribe(&self, name: &str, limit: usize) -> Subscription {
         let mut inner = lock(&self.inner);
         let mut waiting = Waiting::default();
         for state in inner.points.values() {
-            waiting.push(state, name, limit);
+            waiting.push(state, limit);
         }
         let queue = Arc::new(Queue {
             name: name.to_owned(),
@@ -380,7 +426,15 @@ pub struct Subscription {
 impl Subscription {
     /// The next state, if one waits.
     pub fn try_recv(&mut self) -> Option<PointState> {
-        lock(&self.queue.waiting).pop()
+        let mut waiting = lock(&self.queue.waiting);
+        let state = waiting.pop();
+        let lost = waiting.alarm();
+        drop(waiting);
+        if let Some(lost) = lost {
+            let queue = Arc::clone(&self.queue);
+            Alarm { queue, lost }.log();
+        }
+        state
     }
 
     /// The next state. `None` once the image is gone and nothing waits.

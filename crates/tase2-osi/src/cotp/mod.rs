@@ -14,12 +14,14 @@ use crate::tpkt::TpktCodec;
 use crate::{Layer, OsiError};
 
 pub use tpdu::{ConnectTpdu, Tpdu};
-use tpdu::{DATA_HEADER_LEN, MAX_TPDU_SIZE, MIN_TPDU_SIZE};
+use tpdu::{DATA_HEADER_LEN, MAX_TPDU_SIZE, MAX_TSAP_LEN, MIN_TPDU_SIZE, usable_size};
 
 /// Reason "address unknown" of a disconnect request.
 const REASON_ADDRESS_UNKNOWN: u8 = 3;
 /// Reason "not specified" of a disconnect request.
 const REASON_NOT_SPECIFIED: u8 = 0;
+/// Reason "connection negotiation failed" of a disconnect request.
+const REASON_NEGOTIATION_FAILED: u8 = 130;
 /// Our reference for the only connection on a TCP stream.
 const LOCAL_REF: u16 = 1;
 
@@ -28,9 +30,10 @@ const LOCAL_REF: u16 = 1;
 pub struct CotpConfig {
     /// Our T selector.
     pub local_tsap: Vec<u8>,
-    /// The T selector of the peer.
+    /// The T selector we call. [`CotpConnection::accept`] does not check who
+    /// calls; the names are checked when the association is set up.
     pub remote_tsap: Vec<u8>,
-    /// Largest TPDU we propose or accept.
+    /// Largest TPDU we propose or accept, rounded down to a power of two.
     pub tpdu_size: usize,
     /// Largest reassembled message (TSDU) we accept.
     pub max_tsdu: usize,
@@ -54,6 +57,9 @@ pub struct CotpConnection<S> {
     max_tsdu: usize,
     /// Segments of the message that is being received.
     partial: BytesMut,
+    /// Message boundaries are lost: after a failed receive, or a send that did
+    /// not finish.
+    broken: bool,
 }
 
 impl<S> std::fmt::Debug for CotpConnection<S> {
@@ -76,13 +82,15 @@ where
             tpdu_size: MIN_TPDU_SIZE,
             max_tsdu: config.max_tsdu,
             partial: BytesMut::new(),
+            broken: false,
         }
     }
 
     /// Sends a connection request and waits for the confirmation.
     pub async fn connect(stream: S, config: &CotpConfig) -> Result<Self, OsiError> {
+        check_selectors(config)?;
         let mut connection = Self::new(stream, config);
-        let proposed = config.tpdu_size.clamp(MIN_TPDU_SIZE, MAX_TPDU_SIZE);
+        let proposed = usable_size(config.tpdu_size);
         let request = Tpdu::ConnectRequest(ConnectTpdu {
             source_ref: LOCAL_REF,
             tpdu_size: Some(proposed),
@@ -104,9 +112,13 @@ where
                 connection.tpdu_size = confirm.tpdu_size.unwrap_or(MIN_TPDU_SIZE).min(proposed);
                 Ok(connection)
             }
-            Tpdu::DisconnectRequest { reason } => Err(OsiError::Refused {
+            Tpdu::DisconnectRequest { reason, .. } => Err(OsiError::Refused {
                 layer: Layer::Cotp,
-                reason: disconnect_reason(reason).to_owned(),
+                reason: disconnect_reason(reason),
+            }),
+            Tpdu::Error { cause } => Err(OsiError::Refused {
+                layer: Layer::Cotp,
+                reason: format!("the peer rejected our connection request, cause {cause}"),
             }),
             _ => Err(OsiError::protocol(
                 Layer::Cotp,
@@ -117,33 +129,52 @@ where
 
     /// Waits for a connection request and confirms it.
     ///
-    /// The request is refused if it calls another T selector than ours.
+    /// Every request that is not confirmed is answered with a refusal: one that
+    /// is invalid, calls another T selector than ours, or does not allow
+    /// class 0.
     pub async fn accept(stream: S, config: &CotpConfig) -> Result<Self, OsiError> {
+        check_selectors(config)?;
         let mut connection = Self::new(stream, config);
         let packet = connection.next_packet().await?.ok_or(OsiError::Closed)?;
-        let Tpdu::ConnectRequest(request) = Tpdu::decode(&packet)? else {
-            return Err(OsiError::protocol(
-                Layer::Cotp,
-                "expected a connection request",
-            ));
+        // The caller's reference, so that it can match a refusal to its
+        // request even if the rest of the request cannot be read.
+        let caller_ref = match packet.get(4..6) {
+            Some(&[high, low]) => u16::from_be_bytes([high, low]),
+            _ => 0,
+        };
+        let request = match Tpdu::decode(&packet) {
+            Ok(Tpdu::ConnectRequest(request)) => request,
+            other => {
+                connection.refuse(caller_ref, REASON_NOT_SPECIFIED).await;
+                return Err(other.err().unwrap_or_else(|| {
+                    OsiError::protocol(Layer::Cotp, "expected a connection request")
+                }));
+            }
         };
         if let Some(called) = &request.called_tsap
             && *called != config.local_tsap
         {
-            let refusal = Tpdu::DisconnectRequest {
-                reason: REASON_ADDRESS_UNKNOWN,
-            };
-            connection.send_tpdu(&refusal).await?;
+            connection.refuse(caller_ref, REASON_ADDRESS_UNKNOWN).await;
             return Err(OsiError::Refused {
                 layer: Layer::Cotp,
                 reason: "the peer called a T selector we do not have".to_owned(),
             });
         }
-        let size = request
-            .tpdu_size
-            .unwrap_or(MIN_TPDU_SIZE)
-            .min(config.tpdu_size)
-            .clamp(MIN_TPDU_SIZE, MAX_TPDU_SIZE);
+        if !allows_class_0(&request) {
+            connection
+                .refuse(caller_ref, REASON_NEGOTIATION_FAILED)
+                .await;
+            return Err(OsiError::Refused {
+                layer: Layer::Cotp,
+                reason: "the peer does not allow class 0".to_owned(),
+            });
+        }
+        let size = usable_size(
+            request
+                .tpdu_size
+                .unwrap_or(MIN_TPDU_SIZE)
+                .min(config.tpdu_size),
+        );
         let confirm = Tpdu::ConnectConfirm(ConnectTpdu {
             destination_ref: request.source_ref,
             source_ref: LOCAL_REF,
@@ -163,7 +194,18 @@ where
     }
 
     /// Sends one message, split into as many data TPDUs as it needs.
+    ///
+    /// Not cancel safe: if the call is dropped or fails, part of the message
+    /// may be on the wire, so the connection refuses all further use.
     pub async fn send(&mut self, message: &[u8]) -> Result<(), OsiError> {
+        self.check_usable()?;
+        self.broken = true;
+        self.send_segments(message).await?;
+        self.broken = false;
+        Ok(())
+    }
+
+    async fn send_segments(&mut self, message: &[u8]) -> Result<(), OsiError> {
         let chunk = self.tpdu_size.saturating_sub(DATA_HEADER_LEN).max(1);
         let mut rest = message;
         loop {
@@ -186,8 +228,18 @@ where
     /// Receives the next message. `None` means the peer closed the connection
     /// between two messages.
     ///
-    /// Cancel safe: segments received so far are kept for the next call.
+    /// Cancel safe: segments received so far are kept for the next call. After
+    /// an error the connection refuses all further use.
     pub async fn recv(&mut self) -> Result<Option<Bytes>, OsiError> {
+        self.check_usable()?;
+        let received = self.receive_message().await;
+        if received.is_err() {
+            self.broken = true;
+        }
+        received
+    }
+
+    async fn receive_message(&mut self) -> Result<Option<Bytes>, OsiError> {
         loop {
             let Some(packet) = self.next_packet().await? else {
                 return if self.partial.is_empty() {
@@ -209,10 +261,10 @@ where
                         return Ok(Some(self.partial.split().freeze()));
                     }
                 }
-                Tpdu::DisconnectRequest { reason } => {
+                Tpdu::DisconnectRequest { reason, .. } => {
                     return Err(OsiError::Aborted {
                         layer: Layer::Cotp,
-                        detail: disconnect_reason(reason).to_owned(),
+                        detail: disconnect_reason(reason),
                     });
                 }
                 Tpdu::Error { cause } => {
@@ -236,13 +288,24 @@ where
         let _ = self.framed.get_mut().shutdown().await;
     }
 
-    /// Refuses a connection that was opened but is not wanted.
-    pub async fn disconnect(mut self) {
+    fn check_usable(&self) -> Result<(), OsiError> {
+        if self.broken {
+            return Err(OsiError::protocol(
+                Layer::Cotp,
+                "connection is unusable after an earlier failure",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Answers a connection request with a refusal. The reason for refusing is
+    /// what the caller reports, so a failure to send it is not.
+    async fn refuse(&mut self, destination_ref: u16, reason: u8) {
         let refusal = Tpdu::DisconnectRequest {
-            reason: REASON_NOT_SPECIFIED,
+            destination_ref,
+            reason,
         };
         let _ = self.send_tpdu(&refusal).await;
-        self.close().await;
     }
 
     async fn send_tpdu(&mut self, tpdu: &Tpdu<'_>) -> Result<(), OsiError> {
@@ -256,12 +319,34 @@ where
     }
 }
 
-fn disconnect_reason(reason: u8) -> &'static str {
-    match reason {
+/// What the reason of a disconnect request means, with its number.
+fn disconnect_reason(reason: u8) -> String {
+    let meaning = match reason {
         0 => "reason not specified",
         1 => "congestion at the called TSAP",
         2 => "no session entity attached to the called TSAP",
         3 => "called address unknown",
+        130 => "connection negotiation failed",
         _ => "other reason",
+    };
+    format!("{meaning} (reason {reason})")
+}
+
+/// Whether the request prefers class 0 or 1, or names one of them as an
+/// alternative. Either allows us to answer with class 0.
+fn allows_class_0(request: &ConnectTpdu) -> bool {
+    std::iter::once(&request.class_option)
+        .chain(&request.alternative_classes)
+        .any(|class| class >> 4 <= 1)
+}
+
+/// A selector that is too long would otherwise be cut off on the wire.
+fn check_selectors(config: &CotpConfig) -> Result<(), OsiError> {
+    if config.local_tsap.len() > MAX_TSAP_LEN || config.remote_tsap.len() > MAX_TSAP_LEN {
+        return Err(OsiError::protocol(
+            Layer::Cotp,
+            "configured T selector is too long",
+        ));
     }
+    Ok(())
 }

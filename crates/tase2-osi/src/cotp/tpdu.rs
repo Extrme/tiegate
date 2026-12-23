@@ -15,14 +15,24 @@ const END_OF_TSDU: u8 = 0x80;
 const PARAM_TPDU_SIZE: u8 = 0xc0;
 const PARAM_CALLING_TSAP: u8 = 0xc1;
 const PARAM_CALLED_TSAP: u8 = 0xc2;
+const PARAM_ALTERNATIVE_CLASSES: u8 = 0xc7;
 
 /// Bytes a data unit needs in front of its data.
 pub(crate) const DATA_HEADER_LEN: usize = 3;
-/// The sizes class 0 can negotiate are powers of two in this range.
+/// TPDU sizes are powers of two. X.224 allows class 0 up to 2048; stacks that
+/// run over RFC 1006 commonly propose more, so we go up to 8192. A partner
+/// profile can lower it.
 pub(crate) const MIN_TPDU_SIZE: usize = 128;
 pub(crate) const MAX_TPDU_SIZE: usize = 8192;
 /// Longest TSAP identifier we accept or send.
 pub(crate) const MAX_TSAP_LEN: usize = 32;
+/// There are only five classes.
+const MAX_ALTERNATIVE_CLASSES: usize = 5;
+
+/// The largest size we can negotiate that does not exceed `size`.
+pub(crate) fn usable_size(size: usize) -> usize {
+    1 << size.clamp(MIN_TPDU_SIZE, MAX_TPDU_SIZE).ilog2()
+}
 
 /// Connection request or confirm.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -34,15 +44,26 @@ pub struct ConnectTpdu {
     pub tpdu_size: Option<usize>,
     pub calling_tsap: Option<Vec<u8>>,
     pub called_tsap: Option<Vec<u8>>,
+    /// Further classes the caller would accept, encoded like `class_option`.
+    pub alternative_classes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tpdu<'a> {
     ConnectRequest(ConnectTpdu),
     ConnectConfirm(ConnectTpdu),
-    DisconnectRequest { reason: u8 },
-    Data { last: bool, data: &'a [u8] },
-    Error { cause: u8 },
+    /// `destination_ref` is the reference the peer chose for the connection.
+    DisconnectRequest {
+        destination_ref: u16,
+        reason: u8,
+    },
+    Data {
+        last: bool,
+        data: &'a [u8],
+    },
+    Error {
+        cause: u8,
+    },
 }
 
 fn invalid(detail: &str) -> OsiError {
@@ -62,7 +83,10 @@ impl<'a> Tpdu<'a> {
             CONNECT_REQUEST => ConnectTpdu::decode(header).map(Tpdu::ConnectRequest),
             CONNECT_CONFIRM => ConnectTpdu::decode(header).map(Tpdu::ConnectConfirm),
             DISCONNECT_REQUEST => match header {
-                [_, _, _, _, reason, ..] => Ok(Tpdu::DisconnectRequest { reason: *reason }),
+                [d0, d1, _, _, reason, ..] => Ok(Tpdu::DisconnectRequest {
+                    destination_ref: u16::from_be_bytes([*d0, *d1]),
+                    reason: *reason,
+                }),
                 _ => Err(invalid("short disconnect request")),
             },
             DATA if code == DATA => match header {
@@ -84,8 +108,13 @@ impl<'a> Tpdu<'a> {
         match self {
             Tpdu::ConnectRequest(connect) => connect.encode(CONNECT_REQUEST),
             Tpdu::ConnectConfirm(connect) => connect.encode(CONNECT_CONFIRM),
-            Tpdu::DisconnectRequest { reason } => {
-                vec![6, DISCONNECT_REQUEST, 0, 0, 0, 0, *reason]
+            Tpdu::DisconnectRequest {
+                destination_ref,
+                reason,
+            } => {
+                let [high, low] = destination_ref.to_be_bytes();
+                // The source reference of a refusal is zero.
+                vec![6, DISCONNECT_REQUEST, high, low, 0, 0, *reason]
             }
             Tpdu::Data { last, data } => {
                 let mut out = Vec::with_capacity(data.len().saturating_add(DATA_HEADER_LEN));
@@ -124,6 +153,12 @@ impl ConnectTpdu {
                 }
                 PARAM_CALLING_TSAP => connect.calling_tsap = Some(tsap(value)?),
                 PARAM_CALLED_TSAP => connect.called_tsap = Some(tsap(value)?),
+                PARAM_ALTERNATIVE_CLASSES => {
+                    if value.len() > MAX_ALTERNATIVE_CLASSES {
+                        return Err(invalid("too many alternative classes"));
+                    }
+                    connect.alternative_classes = value.to_vec();
+                }
                 // Other options do not matter for class 0.
                 _ => {}
             }
@@ -153,7 +188,15 @@ impl ConnectTpdu {
                 header.extend_from_slice(value);
             }
         }
-        // At most 7 + 3 + 2 * 34 bytes, so it fits the length indicator.
+        if !self.alternative_classes.is_empty() {
+            let classes = self
+                .alternative_classes
+                .get(..MAX_ALTERNATIVE_CLASSES)
+                .unwrap_or(&self.alternative_classes);
+            header.extend_from_slice(&[PARAM_ALTERNATIVE_CLASSES, classes.len() as u8]);
+            header.extend_from_slice(classes);
+        }
+        // At most 6 + 3 + 2 * 34 + 7 bytes, so it fits the length indicator.
         let mut out = vec![header.len() as u8];
         out.append(&mut header);
         out

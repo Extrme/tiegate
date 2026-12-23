@@ -167,6 +167,101 @@ async fn a_message_split_over_segments_survives_a_cancelled_receive() {
     assert_eq!(&connection.recv().await.unwrap().unwrap()[..], [0x11, 0x22]);
 }
 
+/// Sends `request` to a called side and returns its answer and its result.
+async fn answer_to(request: &[u8]) -> (Vec<u8>, OsiError) {
+    let (mut peer, stream) = tokio::io::duplex(1024);
+    let (_, called) = configs();
+    let length = u8::try_from(request.len() + 4).unwrap();
+    peer.write_all(&[3, 0, 0, length]).await.unwrap();
+    peer.write_all(request).await.unwrap();
+    let error = CotpConnection::accept(stream, &called).await.unwrap_err();
+    let mut answer = Vec::new();
+    peer.read_to_end(&mut answer).await.unwrap();
+    (answer, error)
+}
+
+#[tokio::test]
+async fn a_refusal_carries_the_callers_reference() {
+    // Calls the T selector 0909.
+    let request = [0x0a, 0xe0, 0, 0, 0x12, 0x34, 0, 0xc2, 0x02, 9, 9];
+    let (answer, _) = answer_to(&request).await;
+    assert_eq!(answer, [3, 0, 0, 11, 6, 0x80, 0x12, 0x34, 0, 0, 3]);
+}
+
+#[tokio::test]
+async fn an_invalid_request_is_answered() {
+    // A TPDU size exponent that does not exist.
+    let request = [0x09, 0xe0, 0, 0, 0x12, 0x34, 0, 0xc0, 0x01, 0x1f];
+    let (answer, error) = answer_to(&request).await;
+    assert_eq!(answer, [3, 0, 0, 11, 6, 0x80, 0x12, 0x34, 0, 0, 0]);
+    assert!(matches!(error, OsiError::Protocol { .. }));
+}
+
+#[tokio::test]
+async fn a_request_that_only_allows_class_4_is_refused() {
+    let request = [0x06, 0xe0, 0, 0, 0x12, 0x34, 0x40];
+    let (answer, _) = answer_to(&request).await;
+    assert_eq!(answer, [3, 0, 0, 11, 6, 0x80, 0x12, 0x34, 0, 0, 130]);
+}
+
+#[tokio::test]
+async fn a_size_that_is_no_power_of_two_is_rounded_down_on_both_sides() {
+    for (caller_size, called_size) in [(8192, 1000), (1000, 8192)] {
+        let (mut caller, mut called) = configs();
+        caller.tpdu_size = caller_size;
+        called.tpdu_size = called_size;
+        let (left, right) = pair(caller, called).await;
+        assert_eq!((left.tpdu_size(), right.tpdu_size()), (512, 512));
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_received_after_an_oversized_message() {
+    let (mut peer, stream) = tokio::io::duplex(1024);
+    let (_, mut called) = configs();
+    called.max_tsdu = 4;
+    let accept = tokio::spawn(async move { CotpConnection::accept(stream, &called).await });
+    peer.write_all(&[3, 0, 0, 22]).await.unwrap();
+    peer.write_all(CONNECT_REQUEST).await.unwrap();
+    let mut connection = accept.await.unwrap().unwrap();
+
+    for segment in [
+        &[3, 0, 0, 10, 2, 0xf0, 0x00, 1, 2, 3][..],
+        &[3, 0, 0, 9, 2, 0xf0, 0x00, 4, 5],
+        &[3, 0, 0, 8, 2, 0xf0, 0x80, 6],
+    ] {
+        peer.write_all(segment).await.unwrap();
+    }
+    assert!(matches!(
+        connection.recv().await,
+        Err(OsiError::TooLarge { .. })
+    ));
+    assert!(connection.recv().await.is_err());
+}
+
+#[tokio::test]
+async fn nothing_is_sent_after_a_cancelled_send() {
+    let (caller, called) = configs();
+    let (mut left, _right) = pair(caller, called).await;
+    // Nobody reads, so the small pipe fills up and the send cannot finish.
+    let message = vec![0; 60_000];
+    let wait = std::time::Duration::from_millis(20);
+    assert!(
+        tokio::time::timeout(wait, left.send(&message))
+            .await
+            .is_err()
+    );
+    assert!(left.send(b"next").await.is_err());
+}
+
+#[tokio::test]
+async fn an_overlong_selector_of_our_own_is_an_error() {
+    let (mut caller, _) = configs();
+    caller.remote_tsap = vec![0; 33];
+    let (stream, _peer) = tokio::io::duplex(1024);
+    assert!(CotpConnection::connect(stream, &caller).await.is_err());
+}
+
 proptest! {
     #[test]
     fn random_bytes_never_panic(packet in proptest::collection::vec(any::<u8>(), 0..200)) {
@@ -180,6 +275,7 @@ proptest! {
         exponent in proptest::option::of(7_u32..=13),
         calling in proptest::option::of(proptest::collection::vec(any::<u8>(), 0..=32)),
         called in proptest::option::of(proptest::collection::vec(any::<u8>(), 0..=32)),
+        alternative_classes in proptest::collection::vec(any::<u8>(), 0..=5),
     ) {
         let tpdu = Tpdu::ConnectConfirm(ConnectTpdu {
             destination_ref,
@@ -188,6 +284,7 @@ proptest! {
             tpdu_size: exponent.map(|e| 1 << e),
             calling_tsap: calling,
             called_tsap: called,
+            alternative_classes,
         });
         let bytes = tpdu.encode();
         prop_assert_eq!(Tpdu::decode(&bytes).unwrap(), tpdu);

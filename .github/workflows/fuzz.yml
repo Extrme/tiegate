@@ -22,18 +22,30 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: fuzz-corpus-
       - name: run all targets
         run: |
+          # In a variable, so that a failing list fails the job.
+          targets=$(cargo +nightly fuzz list)
+          test -n "$targets"
           failed=0
-          for target in $(cargo +nightly fuzz list); do
-            cargo +nightly fuzz run "$target" -- -max_total_time="$SECONDS_PER_TARGET" || failed=1
+          for target in $targets; do
+            # The prebuilt cargo-fuzz is a musl binary and would build for musl.
+            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" \
+              -- -max_total_time="$SECONDS_PER_TARGET" || failed=1
           done
           exit "$failed"
+      # Also after a finding, or one broken target loses the night's corpus of
+      # all of them.
+      - if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
       - if: failure()
         uses: actions/upload-artifact@v7
         with:

@@ -9,7 +9,9 @@ publish.workspace = true
 
 [dependencies]
 bytes.workspace = true
+futures-util.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]

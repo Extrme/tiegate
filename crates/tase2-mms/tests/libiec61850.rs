@@ -7,6 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use tase2_ber::Oid;
+use tase2_mms::connection::{self, Options};
 use tase2_mms::identify::{self, Identity};
 use tase2_mms::initiate::{Limits, service};
 use tase2_mms::link::{self, Link};
@@ -107,6 +108,29 @@ async fn exchange(link: &mut Link<TcpStream>, request: Pdu) -> Pdu {
         panic!("{received:?}");
     };
     Pdu::decode(&answer).unwrap()
+}
+
+/// The association stays up while no data flows, kept by identify, and then
+/// concludes. `TIEGATE_SOAK_SECONDS` sets how long; an hour is the aim of the
+/// task, the default covers two signs of life.
+#[tokio::test]
+#[ignore = "needs libIEC61850"]
+async fn an_idle_association_stays_up_and_concludes() {
+    let seconds = std::env::var("TIEGATE_SOAK_SECONDS")
+        .map_or(70, |value| value.parse().expect("a number of seconds"));
+    let server = Server::start().await;
+    let running = connection::spawn(server.associate().await, Options::default());
+
+    sleep(Duration::from_secs(seconds)).await;
+    assert!(!running.task.is_finished(), "the association ended");
+    let identity = running.handle.request(identify::request()).await.unwrap();
+    assert!(Identity::from_response(&identity).is_ok());
+
+    timeout(PATIENCE, running.handle.conclude())
+        .await
+        .expect("no conclude")
+        .unwrap();
+    running.task.await.unwrap().unwrap();
 }
 
 /// The other direction: their asynchronous example client connects to us, asks

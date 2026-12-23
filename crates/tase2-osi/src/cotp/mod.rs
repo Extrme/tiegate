@@ -10,6 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_util::codec::Framed;
 
+use crate::advice::hex;
 use crate::tpkt::TpktCodec;
 use crate::{Layer, OsiError};
 
@@ -160,7 +161,11 @@ where
             connection.refuse(caller_ref, REASON_ADDRESS_UNKNOWN).await;
             return Err(OsiError::Refused {
                 layer: Layer::Cotp,
-                reason: "the peer called a T selector we do not have".to_owned(),
+                reason: format!(
+                    "the peer called a T selector we do not have (it sent {}, local.t_selector={})",
+                    hex(called),
+                    hex(&config.local_tsap)
+                ),
             });
         }
         if !allows_class_0(&request) {

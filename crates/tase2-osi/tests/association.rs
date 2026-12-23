@@ -331,6 +331,47 @@ async fn an_unknown_selector_is_refused_on_its_layer() {
 }
 
 #[tokio::test]
+async fn every_refusal_names_the_setting_and_the_value_sent() {
+    type Change = fn(&mut AssociationConfig);
+    let changes: [(Change, &str, &str); 5] = [
+        (
+            |c| c.remote.t_selector = vec![9],
+            "remote.t_selector=09",
+            "it sent 09, local.t_selector=0002",
+        ),
+        (
+            |c| c.remote.s_selector = vec![9],
+            "remote.s_selector=09",
+            "it sent 09, local.s_selector=0002",
+        ),
+        (
+            |c| c.remote.p_selector = vec![9],
+            "remote.p_selector=09",
+            "it sent 09, local.p_selector=00000002",
+        ),
+        (
+            |c| c.remote.ap_title = Some(Oid::new(&[1, 1, 999, 9]).unwrap()),
+            "remote.ap_title=1.1.999.9",
+            "it sent 1.1.999.9, local.ap_title=1.1.999.2",
+        ),
+        (
+            |c| c.local.ae_qualifier = None,
+            "local.ae_qualifier=none",
+            "it sent none, remote.ae_qualifier=1",
+        ),
+    ];
+    for (change, ours, theirs) in changes {
+        let (mut caller, called) = configs();
+        change(&mut caller);
+        let (caller, called) = failure(caller, called).await;
+        let caller = caller.to_string();
+        let called = called.to_string();
+        assert!(caller.contains(ours), "{caller}");
+        assert!(called.contains(theirs), "{called}");
+    }
+}
+
+#[tokio::test]
 async fn a_setup_that_cannot_be_read_is_aborted() {
     let (mut peer, stream) = tokio::io::duplex(1024);
     let (_, called) = configs();

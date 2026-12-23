@@ -13,6 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
 
 use crate::acse::{Aare, Aarq, Apdu, Diagnostic, Naming, UserInformation, mms_application_context};
+use crate::advice::{self, hex, value};
 use crate::cotp::{CotpConfig, CotpConnection};
 use crate::presentation::{
     self, ContextProposal, Pdv, RESULT_ACCEPTANCE, RESULT_PROVIDER_REJECTION,
@@ -26,7 +27,6 @@ use crate::{Layer, OsiError};
 const REFUSED_BY_USER: u8 = 2;
 /// Session refusal "session selector unknown".
 const REFUSED_SELECTOR: u8 = 129;
-const SELECTOR_UNKNOWN: &str = "the peer called a session selector we do not have";
 /// Presentation provider reason "called presentation address unknown".
 const ADDRESS_UNKNOWN: i64 = 3;
 /// ACSE result "rejected permanently".
@@ -150,8 +150,8 @@ struct Request {
 enum Rejection {
     Unreadable(OsiError),
     /// The session refusal reason to answer with, and why.
-    Session(u8, &'static str),
-    Presentation(presentation::Reject, &'static str),
+    Session(u8, String),
+    Presentation(presentation::Reject, String),
 }
 
 impl From<OsiError> for Rejection {
@@ -194,7 +194,14 @@ where
                 "acse_context and mms_context have to differ",
             ));
         }
-        let cotp = CotpConnection::connect(stream, &config.cotp()).await?;
+        let cotp = CotpConnection::connect(stream, &config.cotp())
+            .await
+            .map_err(|error| match error {
+                OsiError::Refused { layer, reason } => {
+                    advice::refused(layer, &reason, advice::for_transport(), config)
+                }
+                other => other,
+            })?;
         let mut association = Self::new(cotp, config.acse_context, config.mms_context);
 
         let aarq = Apdu::Associate(Aarq {
@@ -244,11 +251,7 @@ where
             Spdu::Accept(accept) => {
                 let answer = match accept.unsupported() {
                     Some(code) => Err(refused(Layer::Session, refusal_reason(Some(code)))),
-                    None => association.read_accept(
-                        &config.remote,
-                        &connect.contexts,
-                        &accept.user_data,
-                    ),
+                    None => association.read_accept(config, &connect.contexts, &accept.user_data),
                 };
                 match answer {
                     Ok(answer) => Ok((association, answer)),
@@ -264,7 +267,7 @@ where
                 }
             }
             Spdu::Refuse { reason, user_data } => {
-                Err(refusal(&connect.contexts, reason, &user_data))
+                Err(refusal(config, &connect.contexts, reason, &user_data))
             }
             Spdu::Abort { flags, user_data } => Err(OsiError::Aborted {
                 layer: Layer::Session,
@@ -283,12 +286,12 @@ where
     /// The MMS answer inside an accepting response.
     fn read_accept(
         &self,
-        remote: &OsiAddress,
+        config: &AssociationConfig,
         proposed: &[ContextProposal],
         user_data: &[u8],
     ) -> Result<Vec<u8>, OsiError> {
         let accept = presentation::Accept::decode(user_data)?;
-        presentation::check_results(proposed, &accept.results)?;
+        check_contexts(config, proposed, &accept.results)?;
         let pdv = accept
             .user_data
             .iter()
@@ -301,7 +304,7 @@ where
             ));
         };
         if result.result != 0 {
-            return Err(acse_refusal(result));
+            return Err(acse_refusal(config, result));
         }
         if result.application_context != mms_application_context() {
             return Err(OsiError::protocol(
@@ -309,7 +312,7 @@ where
                 "response with another application context",
             ));
         }
-        if let Some(mismatch) = responder_mismatch(remote, &result.responding) {
+        if let Some(mismatch) = responder_mismatch(&config.remote, &result.responding) {
             return Err(refused(Layer::Acse, mismatch));
         }
         result
@@ -335,8 +338,11 @@ where
         association.acse_context = request.acse_context;
         association.mms_context = request.mms_context;
 
-        let diagnostic = if request.aarq.application_context != mms_application_context() {
-            Some(Diagnostic::CONTEXT_NOT_SUPPORTED)
+        let mismatch = if request.aarq.application_context != mms_application_context() {
+            Some((
+                Diagnostic::CONTEXT_NOT_SUPPORTED,
+                format!("it sent {}", request.aarq.application_context),
+            ))
         } else {
             naming_mismatch(
                 &config.local,
@@ -352,12 +358,14 @@ where
             request: request.mms,
             caller: request.aarq.calling,
         };
-        match diagnostic {
-            Some(diagnostic) => {
-                let reason = diagnostic.describe();
+        match mismatch {
+            Some((diagnostic, detail)) => {
                 // The peer may be gone already; the reason still counts.
                 let _ = incoming.refuse(diagnostic, None).await;
-                Err(refused(Layer::Acse, reason))
+                Err(refused(
+                    Layer::Acse,
+                    format!("{} ({detail})", diagnostic.describe()),
+                ))
             }
             None => Ok(incoming),
         }
@@ -628,10 +636,21 @@ fn read_request(spdu: Spdu, local: &OsiAddress) -> Result<Request, Rejection> {
         .as_ref()
         .is_some_and(|called| *called != local.s_selector)
     {
-        return Err(Rejection::Session(REFUSED_SELECTOR, SELECTOR_UNKNOWN));
+        let called = session.called_selector.unwrap_or_default();
+        return Err(Rejection::Session(
+            REFUSED_SELECTOR,
+            format!(
+                "the peer called a session selector we do not have (it sent {}, local.s_selector={})",
+                hex(&called),
+                hex(&local.s_selector)
+            ),
+        ));
     }
     if let Some(code) = session.unsupported() {
-        return Err(Rejection::Session(code, refusal_reason(Some(code))));
+        return Err(Rejection::Session(
+            code,
+            refusal_reason(Some(code)).to_owned(),
+        ));
     }
 
     let connect = presentation::Connect::decode(&session.user_data)?;
@@ -644,9 +663,14 @@ fn read_request(spdu: Spdu, local: &OsiAddress) -> Result<Request, Rejection> {
             provider_reason: Some(ADDRESS_UNKNOWN),
             ..presentation::Reject::default()
         };
+        let called = connect.called_selector.unwrap_or_default();
         return Err(Rejection::Presentation(
             reject,
-            "the peer called a presentation selector we do not have",
+            format!(
+                "the peer called a presentation selector we do not have (it sent {}, local.p_selector={})",
+                hex(&called),
+                hex(&local.p_selector)
+            ),
         ));
     }
 
@@ -681,7 +705,7 @@ fn read_request(spdu: Spdu, local: &OsiAddress) -> Result<Request, Rejection> {
         };
         return Err(Rejection::Presentation(
             reject,
-            "the peer did not propose both ACSE and MMS with BER",
+            "the peer did not propose both ACSE and MMS with BER".to_owned(),
         ));
     };
 
@@ -710,7 +734,12 @@ fn read_request(spdu: Spdu, local: &OsiAddress) -> Result<Request, Rejection> {
 }
 
 /// Finds the most specific reason inside a session refusal.
-fn refusal(proposed: &[ContextProposal], reason: Option<u8>, user_data: &[u8]) -> OsiError {
+fn refusal(
+    config: &AssociationConfig,
+    proposed: &[ContextProposal],
+    reason: Option<u8>,
+    user_data: &[u8],
+) -> OsiError {
     if let Ok(reject) = presentation::Reject::decode(user_data) {
         let answer = reject
             .user_data
@@ -720,34 +749,64 @@ fn refusal(proposed: &[ContextProposal], reason: Option<u8>, user_data: &[u8]) -
                 _ => None,
             });
         if let Some(result) = answer {
-            return acse_refusal(result);
+            return acse_refusal(config, result);
         }
         if !reject.results.is_empty()
-            && let Err(error) = presentation::check_results(proposed, &reject.results)
+            && let Err(error) = check_contexts(config, proposed, &reject.results)
         {
             return error;
         }
         if let Some(reason) = reject.provider_reason {
-            return refused(Layer::Presentation, presentation::provider_reason(reason));
+            return advice::refused(
+                Layer::Presentation,
+                presentation::provider_reason(reason),
+                advice::for_presentation(reason),
+                config,
+            );
         }
     }
-    refused(Layer::Session, refusal_reason(reason))
+    advice::refused(
+        Layer::Session,
+        refusal_reason(reason),
+        advice::for_session(reason),
+        config,
+    )
+}
+
+/// A refusal by ACSE, keeping the MMS answer if the peer sent one along.
+fn acse_refusal(config: &AssociationConfig, result: Aare) -> OsiError {
+    let error = advice::refused(
+        Layer::Acse,
+        result.diagnostic.describe(),
+        advice::for_acse(result.diagnostic),
+        config,
+    );
+    match (result.user_information, error) {
+        (Some(information), OsiError::Refused { reason, .. }) => OsiError::Rejected {
+            reason,
+            response: information.data,
+        },
+        (_, error) => error,
+    }
+}
+
+/// Every context we proposed has to be accepted.
+fn check_contexts(
+    config: &AssociationConfig,
+    proposed: &[ContextProposal],
+    results: &[i64],
+) -> Result<(), OsiError> {
+    presentation::check_results(proposed, results).map_err(|error| match error {
+        OsiError::Refused { layer, reason } => {
+            advice::refused(layer, &reason, advice::for_context(), config)
+        }
+        other => other,
+    })
 }
 
 /// An error that means the peer's message could not be taken.
 fn is_unreadable(error: &OsiError) -> bool {
     matches!(error, OsiError::Protocol { .. } | OsiError::TooLarge { .. })
-}
-
-fn acse_refusal(result: Aare) -> OsiError {
-    let reason = result.diagnostic.describe();
-    match result.user_information {
-        Some(information) => OsiError::Rejected {
-            reason: reason.to_owned(),
-            response: information.data,
-        },
-        None => refused(Layer::Acse, reason),
-    }
 }
 
 /// What an abort says: the session flags, and who ACSE names as its source.
@@ -786,25 +845,47 @@ fn responder_mismatch(remote: &OsiAddress, responding: &Naming) -> Option<String
 }
 
 /// Checks the names against the bilateral table. A name we do not have
-/// configured is not checked.
+/// configured is not checked. The text says what was sent and what is set.
 fn naming_mismatch(
     local: &OsiAddress,
     remote: &OsiAddress,
     called: &Naming,
     calling: &Naming,
-) -> Option<Diagnostic> {
-    fn differs<T: PartialEq>(expected: Option<&T>, got: Option<&T>) -> bool {
-        expected.is_some() && expected != got
+) -> Option<(Diagnostic, String)> {
+    fn differs<T: PartialEq + std::fmt::Display>(
+        setting: &str,
+        expected: Option<&T>,
+        got: Option<&T>,
+    ) -> Option<String> {
+        (expected.is_some() && expected != got)
+            .then(|| format!("it sent {}, {setting}={}", value(got), value(expected)))
     }
-    if differs(local.ap_title.as_ref(), called.ap_title.as_ref()) {
-        Some(Diagnostic::CALLED_AP_TITLE_NOT_RECOGNIZED)
-    } else if differs(local.ae_qualifier.as_ref(), called.ae_qualifier.as_ref()) {
-        Some(Diagnostic::CALLED_AE_QUALIFIER_NOT_RECOGNIZED)
-    } else if differs(remote.ap_title.as_ref(), calling.ap_title.as_ref()) {
-        Some(Diagnostic::CALLING_AP_TITLE_NOT_RECOGNIZED)
-    } else if differs(remote.ae_qualifier.as_ref(), calling.ae_qualifier.as_ref()) {
-        Some(Diagnostic::CALLING_AE_QUALIFIER_NOT_RECOGNIZED)
-    } else {
-        None
-    }
+    let title = |setting, expected: &Option<Oid>, got: &Option<Oid>| {
+        differs(setting, expected.as_ref(), got.as_ref())
+    };
+    let qualifier = |setting, expected: Option<i64>, got: Option<i64>| {
+        differs(setting, expected.as_ref(), got.as_ref())
+    };
+    title("local.ap_title", &local.ap_title, &called.ap_title)
+        .map(|text| (Diagnostic::CALLED_AP_TITLE_NOT_RECOGNIZED, text))
+        .or_else(|| {
+            qualifier(
+                "local.ae_qualifier",
+                local.ae_qualifier,
+                called.ae_qualifier,
+            )
+            .map(|text| (Diagnostic::CALLED_AE_QUALIFIER_NOT_RECOGNIZED, text))
+        })
+        .or_else(|| {
+            title("remote.ap_title", &remote.ap_title, &calling.ap_title)
+                .map(|text| (Diagnostic::CALLING_AP_TITLE_NOT_RECOGNIZED, text))
+        })
+        .or_else(|| {
+            qualifier(
+                "remote.ae_qualifier",
+                remote.ae_qualifier,
+                calling.ae_qualifier,
+            )
+            .map(|text| (Diagnostic::CALLING_AE_QUALIFIER_NOT_RECOGNIZED, text))
+        })
 }

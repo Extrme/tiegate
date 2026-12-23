@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
 
 use crate::acse::{Aare, Aarq, Apdu, Diagnostic, Naming, UserInformation, mms_application_context};
-use crate::advice::{self, hex, value};
+use crate::advice::{self, Advice, hex, value};
 use crate::cotp::{CotpConfig, CotpConnection};
 use crate::presentation::{
     self, ContextProposal, Pdv, RESULT_ACCEPTANCE, RESULT_PROVIDER_REJECTION,
@@ -21,6 +21,7 @@ use crate::presentation::{
 use crate::session::{
     ABORT_BY_USER, ABORT_PROTOCOL_ERROR, SessionConnect, Spdu, abort_reason, refusal_reason,
 };
+use crate::tpkt::TpktError;
 use crate::{Layer, OsiError};
 
 /// Session refusal "rejected by the called user, with data".
@@ -194,13 +195,14 @@ where
                 "acse_context and mms_context have to differ",
             ));
         }
-        let cotp = CotpConnection::connect(stream, &config.cotp())
+        let mut transport = None;
+        let cotp = CotpConnection::connect_noting(stream, &config.cotp(), &mut transport)
             .await
             .map_err(|error| match error {
                 OsiError::Refused { layer, reason } => {
-                    advice::refused(layer, &reason, advice::for_transport(), config)
+                    advice::refused(layer, &reason, advice::for_transport(transport), config)
                 }
-                other => other,
+                other => cut_off(other, Layer::Cotp, advice::for_transport(None), config),
             })?;
         let mut association = Self::new(cotp, config.acse_context, config.mms_context);
 
@@ -236,7 +238,10 @@ where
             user_data: connect.encode(),
             ..SessionConnect::default()
         });
-        association.send_spdu(&spdu).await?;
+        // From here on the peer has accepted our T selector. If it breaks off
+        // without a reason, anything above that may be the cause.
+        let broken_off = |error| cut_off(error, Layer::Session, advice::after_transport(), config);
+        association.send_spdu(&spdu).await.map_err(broken_off)?;
 
         let reply = match association.recv_spdu().await {
             Ok(reply) => reply,
@@ -244,13 +249,19 @@ where
                 if is_unreadable(&error) {
                     association.give_up(ABORT_PROTOCOL_ERROR).await;
                 }
-                return Err(error);
+                return Err(broken_off(error));
             }
         };
         match reply {
             Spdu::Accept(accept) => {
                 let answer = match accept.unsupported() {
-                    Some(code) => Err(refused(Layer::Session, refusal_reason(Some(code)))),
+                    Some(code) => Err(refused(
+                        Layer::Session,
+                        format!(
+                            "we cannot use the session the peer accepted: {} (no setting to change)",
+                            refusal_reason(Some(code))
+                        ),
+                    )),
                     None => association.read_accept(config, &connect.contexts, &accept.user_data),
                 };
                 match answer {
@@ -269,10 +280,10 @@ where
             Spdu::Refuse { reason, user_data } => {
                 Err(refusal(config, &connect.contexts, reason, &user_data))
             }
-            Spdu::Abort { flags, user_data } => Err(OsiError::Aborted {
+            Spdu::Abort { flags, user_data } => Err(broken_off(OsiError::Aborted {
                 layer: Layer::Session,
-                detail: format!("connection setup: {}", abort_detail(flags, &user_data)),
-            }),
+                detail: abort_detail(flags, &user_data),
+            })),
             _ => {
                 association.give_up(ABORT_PROTOCOL_ERROR).await;
                 Err(OsiError::protocol(
@@ -341,7 +352,10 @@ where
         let mismatch = if request.aarq.application_context != mms_application_context() {
             Some((
                 Diagnostic::CONTEXT_NOT_SUPPORTED,
-                format!("it sent {}", request.aarq.application_context),
+                format!(
+                    "it sent {}; no setting to change",
+                    request.aarq.application_context
+                ),
             ))
         } else {
             naming_mismatch(
@@ -649,7 +663,10 @@ fn read_request(spdu: Spdu, local: &OsiAddress) -> Result<Request, Rejection> {
     if let Some(code) = session.unsupported() {
         return Err(Rejection::Session(
             code,
-            refusal_reason(Some(code)).to_owned(),
+            format!(
+                "we turned down the peer's session request: {} (no setting to change)",
+                refusal_reason(Some(code))
+            ),
         ));
     }
 
@@ -705,7 +722,7 @@ fn read_request(spdu: Spdu, local: &OsiAddress) -> Result<Request, Rejection> {
         };
         return Err(Rejection::Presentation(
             reject,
-            "the peer did not propose both ACSE and MMS with BER".to_owned(),
+            "the peer did not propose both ACSE and MMS with BER (no setting to change)".to_owned(),
         ));
     };
 
@@ -751,11 +768,6 @@ fn refusal(
         if let Some(result) = answer {
             return acse_refusal(config, result);
         }
-        if !reject.results.is_empty()
-            && let Err(error) = check_contexts(config, proposed, &reject.results)
-        {
-            return error;
-        }
         if let Some(reason) = reject.provider_reason {
             return advice::refused(
                 Layer::Presentation,
@@ -763,6 +775,13 @@ fn refusal(
                 advice::for_presentation(reason),
                 config,
             );
+        }
+        // Only a rejected context counts. A result list that does not fit the
+        // request must not hide that this is a refusal.
+        if let Err(error @ OsiError::Refused { .. }) =
+            check_contexts(config, proposed, &reject.results)
+        {
+            return error;
         }
     }
     advice::refused(
@@ -775,18 +794,37 @@ fn refusal(
 
 /// A refusal by ACSE, keeping the MMS answer if the peer sent one along.
 fn acse_refusal(config: &AssociationConfig, result: Aare) -> OsiError {
-    let error = advice::refused(
-        Layer::Acse,
-        result.diagnostic.describe(),
-        advice::for_acse(result.diagnostic),
-        config,
-    );
-    match (result.user_information, error) {
-        (Some(information), OsiError::Refused { reason, .. }) => OsiError::Rejected {
+    let advice = match result.diagnostic {
+        // Without a reason of its own, ACSE only passes on what MMS answered.
+        Diagnostic::User(0 | 1) if result.user_information.is_some() => {
+            Advice::Nothing("the MMS answer sent along says more")
+        }
+        diagnostic => advice::for_acse(diagnostic),
+    };
+    let reason = advice::explain(result.diagnostic.describe(), advice, config);
+    match result.user_information {
+        Some(information) => OsiError::Rejected {
             reason,
             response: information.data,
         },
-        (_, error) => error,
+        None => refused(Layer::Acse, reason),
+    }
+}
+
+/// A setup the peer broke off without a reason code: everything it has not
+/// confirmed yet may be the cause, so all of it is named.
+fn cut_off(error: OsiError, layer: Layer, advice: Advice, config: &AssociationConfig) -> OsiError {
+    let (layer, what) = match error {
+        OsiError::Closed => (layer, "the peer closed the connection".to_owned()),
+        OsiError::Tpkt(error @ (TpktError::Io(_) | TpktError::Truncated)) => {
+            (layer, error.to_string())
+        }
+        OsiError::Aborted { layer, detail } => (layer, detail),
+        other => return other,
+    };
+    OsiError::Aborted {
+        layer,
+        detail: advice::explain(&format!("connection setup: {what}"), advice, config),
     }
 }
 
@@ -857,8 +895,11 @@ fn naming_mismatch(
         expected: Option<&T>,
         got: Option<&T>,
     ) -> Option<String> {
-        (expected.is_some() && expected != got)
-            .then(|| format!("it sent {}, {setting}={}", value(got), value(expected)))
+        (expected.is_some() && expected != got).then(|| {
+            // A name in a form we do not decode counts as absent.
+            let sent = got.map_or_else(|| "none we can read".to_owned(), ToString::to_string);
+            format!("it sent {sent}, {setting}={}", value(expected))
+        })
     }
     let title = |setting, expected: &Option<Oid>, got: &Option<Oid>| {
         differs(setting, expected.as_ref(), got.as_ref())

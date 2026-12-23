@@ -50,6 +50,23 @@ jobs:
           scripts/check-pcap.sh --damaged "$TIEGATE_PCAP_DIR/damaged"
           crates/tase2-osi/tests/captures/association.layers
 
+  interop:
+    name: libIEC61850 as external peer
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
+      # GPLv3: built and run outside the repository, never packaged.
+      - run: scripts/build-libiec61850.sh "$RUNNER_TEMP/libiec61850"
+      - name: interop tests, and tshark on what both sides sent
+        run: |
+          export LIBIEC61850_DIR="$RUNNER_TEMP/libiec61850"
+          export TIEGATE_PCAP_DIR="$GITHUB_WORKSPACE/target/interop-pcap"
+          cargo test --locked -p tase2-osi --test libiec61850 -- --ignored
+          scripts/check-pcap.sh "$TIEGATE_PCAP_DIR"
+
   deny:
     name: licences and forbidden crates
     runs-on: ubuntu-24.04

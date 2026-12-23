@@ -11,11 +11,26 @@ use crate::pdu::Service;
 
 pub(crate) const GET_NAME_LIST: u32 = 1;
 
-/// More names than any peer of ours will have. A list that goes on beyond this
-/// is not believed.
-const MOST_NAMES: usize = 100_000;
-/// The same for the space the names take together.
-const MOST_NAME_BYTES: usize = 8 * 1024 * 1024;
+/// How far a list may go before it is not believed. The defaults are more than
+/// any peer of ours will need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameListLimits {
+    pub names: usize,
+    /// The space the names take together.
+    pub bytes: usize,
+    /// Parts one list may come in, which also bounds how long it takes.
+    pub parts: usize,
+}
+
+impl Default for NameListLimits {
+    fn default() -> Self {
+        Self {
+            names: 100_000,
+            bytes: 8 * 1024 * 1024,
+            parts: 2_000,
+        }
+    }
+}
 
 /// What kind of object to list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +118,8 @@ pub fn parse_name_list_request(service: &Service) -> Result<NameListRequest, Mms
         .optional(Tag::context(2))?
         .map(|name| name.as_str().map(str::to_owned))
         .transpose()?;
+    // A field we would read over could change what is asked for.
+    fields.finish()?;
     Ok(NameListRequest {
         class,
         scope,
@@ -126,13 +143,18 @@ pub fn parse_name_list_response(service: &Service) -> Result<NameListPart, MmsEr
     let mut list = fields.expect(Tag::context(0).constructed())?.children()?;
     let mut names = Vec::new();
     while !list.is_empty() {
-        names.push(list.expect(Tag::VISIBLE_STRING)?.as_str()?.to_owned());
+        let name = list.expect(Tag::VISIBLE_STRING)?;
+        let name = name.as_str().map_err(|error| {
+            MmsError::Protocol(format!("name {} of a list: {error}", names.len() + 1))
+        })?;
+        names.push(name.to_owned());
     }
     // Left out, it means that more follows.
     let more_follows = match fields.optional(Tag::context(1))? {
         Some(value) => value.as_bool()?,
         None => true,
     };
+    fields.finish()?;
     Ok(NameListPart {
         names,
         more_follows,
@@ -150,7 +172,8 @@ impl Handle {
         let mut names = Vec::new();
         let mut seen = HashSet::new();
         let mut bytes = 0_usize;
-        loop {
+        let limits = self.name_list_limits();
+        for _ in 0..limits.parts {
             let answer = self.request(name_list_request(&request)).await?;
             let part = parse_name_list_response(&answer)?;
             let before = names.len();
@@ -169,12 +192,17 @@ impl Handle {
                     "the peer says more names follow, but sends no new ones".to_owned(),
                 ));
             }
-            if names.len() > MOST_NAMES || bytes > MOST_NAME_BYTES {
+            if names.len() > limits.names || bytes > limits.bytes {
                 return Err(MmsError::Protocol(format!(
-                    "a list of more than {MOST_NAMES} names or {MOST_NAME_BYTES} bytes"
+                    "a list of more than {} names or {} bytes",
+                    limits.names, limits.bytes
                 )));
             }
             request.continue_after = names.last().cloned();
         }
+        Err(MmsError::Protocol(format!(
+            "a list in more than {} parts",
+            limits.parts
+        )))
     }
 }

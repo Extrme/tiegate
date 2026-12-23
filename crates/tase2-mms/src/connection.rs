@@ -26,6 +26,7 @@ use crate::MmsError;
 use crate::identify::{self, Identity};
 use crate::initiate::Negotiated;
 use crate::link::Link;
+use crate::name_list::NameListLimits;
 use crate::partner;
 use crate::pdu::{Pdu, Service};
 
@@ -49,6 +50,8 @@ pub struct Options {
     /// Unconfirmed messages that may wait to be read. Further ones are lost,
     /// and counted.
     pub report_queue: usize,
+    /// How far a list of names may go.
+    pub name_list_limits: NameListLimits,
 }
 
 impl Default for Options {
@@ -63,6 +66,7 @@ impl Default for Options {
             },
             request_queue: 32,
             report_queue: 256,
+            name_list_limits: NameListLimits::default(),
         }
     }
 }
@@ -83,6 +87,7 @@ pub struct Handle {
     conclusions: mpsc::Sender<Done>,
     lost_reports: Arc<AtomicU64>,
     max_message: usize,
+    name_list_limits: NameListLimits,
 }
 
 fn over() -> MmsError {
@@ -121,6 +126,10 @@ impl Handle {
         self.max_message
     }
 
+    pub(crate) fn name_list_limits(&self) -> NameListLimits {
+        self.name_list_limits
+    }
+
     /// Unconfirmed messages that did not reach a reader.
     pub fn lost_reports(&self) -> u64 {
         self.lost_reports.load(Ordering::Relaxed)
@@ -150,6 +159,7 @@ where
     let (report_sender, reports) = mpsc::channel(options.report_queue.max(1));
     let lost_reports = Arc::new(AtomicU64::new(0));
     let max_message = link.negotiated.max_message;
+    let name_list_limits = options.name_list_limits;
     let actor = Actor {
         association: link.association,
         negotiated: link.negotiated,
@@ -170,6 +180,7 @@ where
             conclusions: conclusion_sender,
             lost_reports,
             max_message,
+            name_list_limits,
         },
         reports,
         task: tokio::spawn(actor.run()),

@@ -4,8 +4,8 @@ use tase2_mms::connection::{self, Options};
 use tase2_mms::initiate::Limits;
 use tase2_mms::link;
 use tase2_mms::name_list::{
-    NameClass, NameListPart, NameListRequest, Scope, name_list_request, name_list_response,
-    parse_name_list_request, parse_name_list_response,
+    NameClass, NameListLimits, NameListPart, NameListRequest, Scope, name_list_request,
+    name_list_response, parse_name_list_request, parse_name_list_response,
 };
 use tase2_mms::pdu::{Pdu, Service};
 use tase2_osi::association::{Association, AssociationConfig, Received};
@@ -64,6 +64,13 @@ fn the_messages_have_the_expected_bytes() {
 /// Asks a scripted peer for a list; it answers each request with what `parts`
 /// makes of it.
 async fn list_from(
+    parts: impl FnMut(NameListRequest) -> NameListPart + Send + 'static,
+) -> Result<Vec<String>, MmsError> {
+    list_within(NameListLimits::default(), parts).await
+}
+
+async fn list_within(
+    name_list_limits: NameListLimits,
     mut parts: impl FnMut(NameListRequest) -> NameListPart + Send + 'static,
 ) -> Result<Vec<String>, MmsError> {
     let (left, right) = tokio::io::duplex(1 << 20);
@@ -74,7 +81,11 @@ async fn list_from(
         link::accept(incoming, &limits).await.unwrap()
     };
     let (ours, mut peer) = tokio::join!(link::connect(left, &config, &limits), answer);
-    let connection = connection::spawn(ours.unwrap(), Options::default());
+    let options = Options {
+        name_list_limits,
+        ..Options::default()
+    };
+    let connection = connection::spawn(ours.unwrap(), options);
     tokio::spawn(async move {
         while let Ok(Received::Data(message)) = peer.association.recv().await {
             let Ok(Pdu::ConfirmedRequest {
@@ -149,6 +160,70 @@ async fn a_list_without_an_end_is_not_believed() {
     })
     .await;
     assert!(matches!(result, Err(MmsError::Protocol(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn the_limits_of_a_list_are_those_set() {
+    // A new name of eight bytes in every part, without end.
+    let endless = || {
+        let mut next = 0;
+        move |_| {
+            next += 1;
+            NameListPart {
+                names: vec![format!("name{next:04}")],
+                more_follows: true,
+            }
+        }
+    };
+    let cases = [
+        (
+            NameListLimits {
+                names: 3,
+                bytes: 1000,
+                parts: 1000,
+            },
+            "3 names",
+        ),
+        (
+            NameListLimits {
+                names: 1000,
+                bytes: 20,
+                parts: 1000,
+            },
+            "20 bytes",
+        ),
+        (
+            NameListLimits {
+                names: 1000,
+                bytes: 1000,
+                parts: 5,
+            },
+            "5 parts",
+        ),
+    ];
+    for (limits, expected) in cases {
+        let error = list_within(limits, endless()).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn a_field_that_cannot_be_read_over_is_an_error() {
+    // moreFollows with a tag of its own: read over, it would mean yes.
+    let response = Service {
+        number: 1,
+        constructed: true,
+        content: vec![0xa0, 0x00, 0x01, 0x01, 0x00],
+    };
+    assert!(parse_name_list_response(&response).is_err());
+    // A name that is no text says which one it is.
+    let response = Service {
+        number: 1,
+        constructed: true,
+        content: vec![0xa0, 0x06, 0x1a, 0x01, b'a', 0x1a, 0x01, 0xe4],
+    };
+    let error = parse_name_list_response(&response).unwrap_err();
+    assert!(error.to_string().contains("name 2"), "{error}");
 }
 
 fn request() -> impl Strategy<Value = NameListRequest> {

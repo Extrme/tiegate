@@ -30,6 +30,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      # Fuzzing runs at night, but the targets must keep compiling.
+      - run: cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
 
   deny:
     name: licences and forbidden crates

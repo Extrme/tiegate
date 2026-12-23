@@ -15,7 +15,6 @@ use tase2_mms::link::{self, Link};
 use tase2_mms::name_list::{NameClass, Scope};
 use tase2_mms::partner;
 use tase2_mms::pdu::Pdu;
-use tase2_mms::report::parse_report;
 use tase2_mms::variable::{DataAccessError, ObjectName, TypeSpec, Variables};
 use tase2_mms::variable_list::Deletion;
 use tase2_mms::{MmsError, ServiceError};
@@ -266,11 +265,10 @@ async fn their_report_is_received() {
         let written = handle.write(&name, Data::Boolean(true)).await.unwrap();
         assert_eq!(written, Ok(()), "{name}");
     }
-    let service = timeout(Duration::from_secs(10), running.reports.recv())
+    let report = timeout(Duration::from_secs(10), running.reports.recv())
         .await
         .expect("no report")
         .unwrap();
-    let report = parse_report(&service).unwrap();
     assert!(matches!(report.variables, Variables::List(_)), "{report:?}");
     assert!(!report.results.is_empty());
     handle.conclude().await.unwrap();

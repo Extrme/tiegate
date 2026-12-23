@@ -21,7 +21,7 @@ const CONCLUDE_ERROR: u32 = 13;
 
 /// How deeply a whole message may be nested. The services keep tighter limits
 /// for what is inside them.
-const MESSAGE_DEPTH: u8 = 64;
+pub(crate) const MESSAGE_DEPTH: u8 = 64;
 
 /// A service and its parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,11 +162,9 @@ fn read_service_error(mut reader: Reader<'_>) -> Result<ServiceError, MmsError> 
 
 impl Pdu {
     /// Whether `message`, readable or not, is an unconfirmed message such as a
-    /// report.
+    /// report. Only its tag is looked at, so damage further in does not matter.
     pub(crate) fn is_unconfirmed(message: &[u8]) -> bool {
-        Reader::with_max_depth(message, MESSAGE_DEPTH)
-            .read()
-            .is_ok_and(|pdu| pdu.tag == outer(UNCONFIRMED))
+        Reader::new(message).peek_tag().ok().flatten() == Some(outer(UNCONFIRMED))
     }
 
     /// The invoke id of a response or error whose rest cannot be read.

@@ -1,7 +1,7 @@
 //! Information reports: values a peer sends without being asked. TASE.2 sends
 //! the reports of its transfer sets this way.
 //!
-//! A running association hands them out through
+//! A running association decodes them and hands them out through
 //! [`Connection::reports`](crate::connection::Connection::reports), a bounded
 //! channel apart from the answers to requests.
 

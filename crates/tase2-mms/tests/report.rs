@@ -121,8 +121,8 @@ async fn a_flood_of_reports_does_not_hold_up_a_read() {
     assert_eq!(read, [Ok(Data::Integer(7))]);
     assert_eq!(connection.handle.lost_reports(), REPORTS - QUEUE as u64);
     for _ in 0..QUEUE {
-        let service = connection.reports.try_recv().unwrap();
-        assert_eq!(parse_report(&service).unwrap().results.len(), 1);
+        let report = connection.reports.try_recv().unwrap();
+        assert_eq!(report.results, [Ok(Data::Integer(1))]);
     }
     assert!(connection.reports.try_recv().is_err());
     drop(flooding.await.unwrap());

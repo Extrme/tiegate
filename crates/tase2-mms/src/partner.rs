@@ -5,7 +5,7 @@ use tase2_ber::{Class, Reader, Tag};
 
 use crate::RejectReason;
 use crate::identify::{self, Identity};
-use crate::pdu::{CONFIRMED_REQUEST, Pdu, REJECT};
+use crate::pdu::{CONFIRMED_REQUEST, MESSAGE_DEPTH, Pdu, REJECT};
 
 /// The answer to a PDU of the partner, or `None` if it needs none. Responses to
 /// our own requests are not for this function.
@@ -60,20 +60,20 @@ pub fn answer(pdu: &Pdu, identity: &Identity) -> Option<Pdu> {
 /// request that still shows its invoke id is rejected by that id, so the peer
 /// does not wait for it.
 pub fn invalid(message: &[u8]) -> Option<Pdu> {
+    // The tag alone says whether it is a reject, however damaged the rest is.
+    let tag = Reader::new(message).peek_tag().ok().flatten();
+    if tag.is_some_and(|tag| tag.class == Class::Context && tag.number == REJECT) {
+        return None;
+    }
     let mut invoke_id = None;
-    if let Ok(pdu) = Reader::new(message).read()
+    if let Ok(pdu) = Reader::with_max_depth(message, MESSAGE_DEPTH).read()
         && pdu.tag.class == Class::Context
+        && pdu.tag.number == CONFIRMED_REQUEST
     {
-        match pdu.tag.number {
-            REJECT => return None,
-            CONFIRMED_REQUEST => {
-                invoke_id = pdu
-                    .children()
-                    .ok()
-                    .and_then(|mut fields| fields.expect(Tag::INTEGER).ok()?.as_u32().ok());
-            }
-            _ => {}
-        }
+        invoke_id = pdu
+            .children()
+            .ok()
+            .and_then(|mut fields| fields.expect(Tag::INTEGER).ok()?.as_u32().ok());
     }
     Some(Pdu::Reject {
         invoke_id,

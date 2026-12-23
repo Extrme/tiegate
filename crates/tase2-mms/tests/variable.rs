@@ -1,4 +1,5 @@
 use proptest::prelude::*;
+use tase2_ber::Reader;
 use tase2_mms::connection::{self, Options};
 use tase2_mms::data::Data;
 use tase2_mms::initiate::Limits;
@@ -10,6 +11,7 @@ use tase2_mms::variable::{
     parse_write_response, read_request, read_response, type_request, type_response, write_request,
     write_response,
 };
+use tase2_mms::{MmsError, ServiceError};
 use tase2_osi::association::{Association, AssociationConfig, Received};
 use tokio::io::DuplexStream;
 
@@ -99,6 +101,11 @@ fn write_has_the_expected_bytes() {
         parse_write_response(&service_of(&response)).unwrap(),
         results
     );
+    let written = Pdu::ConfirmedResponse {
+        invoke_id: 1,
+        service: write_response(&results),
+    };
+    assert_eq!(written.encode(), response);
 }
 
 #[test]
@@ -113,14 +120,13 @@ fn the_type_query_has_the_expected_bytes() {
 
     // A structure of a float and a two-bit state.
     let response = [
-        0xa1, 0x29, 0x02, 0x01, 0x01, 0xa6, 0x24, //
+        0xa1, 0x27, 0x02, 0x01, 0x01, 0xa6, 0x22, //
         0x80, 0x01, 0x00, // not deletable
-        0xa2, 0x1f, 0xa2, 0x1d, 0xa1, 0x1b, // type: a structure with components
-        0x30, 0x0f, 0x80, 0x01, b'v', 0xa1, 0x0a, // "v"
-        0xa7, 0x08, 0x02, 0x01, 0x20, 0x02, 0x01, 0x08, 0x05, 0x00, // float 32/8
+        0xa2, 0x1d, 0xa2, 0x1b, 0xa1, 0x19, // type: a structure with components
+        0x30, 0x0d, 0x80, 0x01, b'v', 0xa1, 0x08, // "v"
+        0xa7, 0x06, 0x02, 0x01, 0x20, 0x02, 0x01, 0x08, // float 32/8
         0x30, 0x08, 0x80, 0x01, b'q', 0xa1, 0x03, 0x84, 0x01, 0x02, // "q", 2 bits
     ];
-    // The float is written without the two bytes of padding above.
     let attributes = VariableAttributes {
         deletable: false,
         type_spec: TypeSpec::Structure(vec![
@@ -139,11 +145,145 @@ fn the_type_query_has_the_expected_bytes() {
         service: type_response(&attributes),
     }
     .encode();
+    assert_eq!(written, response);
     assert_eq!(
-        parse_type_response(&service_of(&written)).unwrap(),
+        parse_type_response(&service_of(&response)).unwrap(),
         attributes
     );
-    assert_eq!(written.len(), response.len() - 2);
+}
+
+/// The same value with every constructed length left open, as some peers send
+/// it.
+fn open_lengths(bytes: &[u8]) -> Vec<u8> {
+    let mut open = Vec::new();
+    let mut reader = Reader::with_max_depth(bytes, 64);
+    while !reader.is_empty() {
+        let value = reader.read().unwrap();
+        if value.tag.constructed {
+            // All tags here fit in one byte.
+            open.push(value.raw()[0]);
+            open.push(0x80);
+            open.extend(open_lengths(value.value()));
+            open.extend([0, 0]);
+        } else {
+            open.extend_from_slice(value.raw());
+        }
+    }
+    open
+}
+
+#[tokio::test]
+async fn a_deep_type_with_open_lengths_arrives() {
+    let (connection, mut peer) = open(65536).await;
+    let attributes = VariableAttributes {
+        deletable: false,
+        type_spec: nested(8),
+    };
+    let service = type_response(&attributes);
+    let answering = tokio::spawn(async move {
+        let Received::Data(message) = peer.association.recv().await.unwrap() else {
+            panic!("no request");
+        };
+        let Pdu::ConfirmedRequest { invoke_id, .. } = Pdu::decode(&message).unwrap() else {
+            panic!("no request");
+        };
+        let answer = Pdu::ConfirmedResponse { invoke_id, service }.encode();
+        peer.association.send(&open_lengths(&answer)).await.unwrap();
+        peer
+    });
+    let answer = connection.handle.variable_type(&name()).await.unwrap();
+    assert_eq!(answer, attributes);
+    drop(answering.await.unwrap());
+}
+
+/// A peer that gives at most `most` variables per request, and never the one
+/// called "big".
+async fn read_from_a_limited_peer(
+    most: usize,
+    names: &[ObjectName],
+) -> (Result<Vec<Result<Data, DataAccessError>>, MmsError>, usize) {
+    let (connection, mut peer) = open(65536).await;
+    let answering = tokio::spawn(async move {
+        let mut requests = 0;
+        while let Ok(Received::Data(message)) = peer.association.recv().await {
+            let Ok(Pdu::ConfirmedRequest {
+                invoke_id, service, ..
+            }) = Pdu::decode(&message)
+            else {
+                break;
+            };
+            requests += 1;
+            let Variables::Each(asked) = parse_read_request(&service).unwrap() else {
+                panic!("not by name");
+            };
+            let big = ObjectName::domain("D", "big");
+            let answer = if asked.len() > most || asked.contains(&big) {
+                let error = ServiceError { class: 3, code: 0 };
+                Pdu::ConfirmedError { invoke_id, error }
+            } else {
+                let results: Vec<_> = asked
+                    .iter()
+                    .map(|name| Ok(Data::VisibleString(name.to_string())))
+                    .collect();
+                let service = read_response(&results);
+                Pdu::ConfirmedResponse { invoke_id, service }
+            };
+            peer.association.send(&answer.encode()).await.unwrap();
+        }
+        requests
+    });
+    let results = connection.handle.read(names).await;
+    drop(connection.handle);
+    (results, answering.await.unwrap())
+}
+
+#[tokio::test]
+async fn a_refused_read_is_asked_again_in_smaller_parts() {
+    let mut names: Vec<_> = (0..20)
+        .map(|number| ObjectName::domain("D", format!("v{number}")))
+        .collect();
+    names[7] = ObjectName::domain("D", "big");
+    let (results, _) = read_from_a_limited_peer(3, &names).await;
+    let results = results.unwrap();
+    assert_eq!(results.len(), 20);
+    for (name, result) in names.iter().zip(results) {
+        let expected = if *name == names[7] {
+            Err(DataAccessError::REFUSED)
+        } else {
+            Ok(Data::VisibleString(name.to_string()))
+        };
+        assert_eq!(result, expected, "{name}");
+    }
+
+    // A peer that gives nothing is not asked for each variable in turn.
+    let many: Vec<_> = (0..500)
+        .map(|number| ObjectName::domain("D", format!("v{number}")))
+        .collect();
+    let (results, requests) = read_from_a_limited_peer(0, &many).await;
+    assert!(matches!(results, Err(MmsError::Service(_))), "{results:?}");
+    assert!(requests < 20, "{requests}");
+}
+
+#[tokio::test]
+async fn an_answer_of_another_service_is_not_taken() {
+    let (connection, mut peer) = open(65536).await;
+    let answering = tokio::spawn(async move {
+        let Received::Data(message) = peer.association.recv().await.unwrap() else {
+            panic!("no request");
+        };
+        let Pdu::ConfirmedRequest { invoke_id, .. } = Pdu::decode(&message).unwrap() else {
+            panic!("no request");
+        };
+        // What would read as a successful write, but of another service.
+        let mut service = write_response(&[Ok(())]);
+        service.number = 13;
+        let answer = Pdu::ConfirmedResponse { invoke_id, service }.encode();
+        peer.association.send(&answer).await.unwrap();
+        peer
+    });
+    let written = connection.handle.write(&name(), Data::Boolean(true)).await;
+    assert!(matches!(written, Err(MmsError::Protocol(_))), "{written:?}");
+    drop(answering.await.unwrap());
 }
 
 /// A type nested `depth` structures deep.

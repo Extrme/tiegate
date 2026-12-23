@@ -4,10 +4,10 @@ use std::fmt;
 
 use tase2_ber::{Class, Reader, Tag, Tlv, Writer};
 
-use crate::MmsError;
 use crate::connection::Handle;
 use crate::data::Data;
 use crate::pdu::Service;
+use crate::{MmsError, RejectReason};
 
 pub(crate) const READ: u32 = 4;
 pub(crate) const WRITE: u32 = 5;
@@ -15,6 +15,10 @@ pub(crate) const GET_VARIABLE_ACCESS_ATTRIBUTES: u32 = 6;
 
 /// Room a request needs besides its variables.
 const REQUEST_OVERHEAD: usize = 32;
+
+/// After this many variables refused one by one, with nothing read, a read
+/// fails as a whole.
+const GIVE_UP_AFTER: usize = 3;
 
 /// How deeply the encoding of a type may be nested. One level of structure
 /// takes several levels of encoding.
@@ -157,6 +161,8 @@ impl DataAccessError {
     pub const ACCESS_DENIED: DataAccessError = DataAccessError(3);
     pub const UNDEFINED: DataAccessError = DataAccessError(4);
     pub const NON_EXISTENT: DataAccessError = DataAccessError(10);
+    /// Our own, never sent: the peer refused the request for this variable.
+    pub const REFUSED: DataAccessError = DataAccessError(-1);
 
     fn describe(self) -> &'static str {
         match self.0 {
@@ -172,6 +178,7 @@ impl DataAccessError {
             9 => "access unsupported",
             10 => "object does not exist",
             11 => "value invalid",
+            -1 => "request refused",
             _ => "unknown error",
         }
     }
@@ -501,6 +508,16 @@ fn split(names: &[ObjectName], room: usize) -> Vec<&[ObjectName]> {
     groups
 }
 
+/// Whether a smaller request may succeed where this one was refused, such as
+/// one whose answer did not fit into a message.
+fn halving_may_help(error: &MmsError) -> bool {
+    match error {
+        MmsError::Service(_) => true,
+        MmsError::Rejected(reason) => *reason != RejectReason::UNRECOGNIZED_SERVICE,
+        _ => false,
+    }
+}
+
 /// One result for each variable asked about, or the answer cannot be trusted.
 fn matched<T>(results: Vec<T>, wanted: usize) -> Result<Vec<T>, MmsError> {
     if results.len() == wanted {
@@ -517,15 +534,40 @@ impl Handle {
     /// Reads variables, in as many requests as the agreed message size asks
     /// for. There is one result for each name, in order.
     ///
-    /// The split goes by the size of the requests. How large the answers will
-    /// be is not known beforehand.
+    /// The split goes by the size of the requests; how large an answer will be
+    /// is not known beforehand. A request the peer refuses as a whole is halved
+    /// and asked again. A single variable it still refuses gets
+    /// [`DataAccessError::REFUSED`], so that the others are not lost.
     pub async fn read(&self, names: &[ObjectName]) -> Result<Vec<AccessResult>, MmsError> {
         let room = self.max_message().saturating_sub(REQUEST_OVERHEAD);
         let mut results = Vec::with_capacity(names.len());
-        for group in split(names, room) {
+        // The next group to ask for is at the end.
+        let mut groups = split(names, room);
+        groups.reverse();
+        let (mut answered, mut refused) = (false, 0);
+        while let Some(group) = groups.pop() {
             let request = read_request(&Variables::Each(group.to_vec()));
-            let answer = self.request(request).await?;
-            results.extend(matched(parse_read_response(&answer)?, group.len())?);
+            match self.request(request).await {
+                Ok(answer) => {
+                    results.extend(matched(parse_read_response(&answer)?, group.len())?);
+                    answered = true;
+                }
+                Err(error) if halving_may_help(&error) => {
+                    if group.len() > 1 {
+                        let (first, second) = group.split_at(group.len() / 2);
+                        groups.extend([second, first]);
+                        continue;
+                    }
+                    refused += 1;
+                    // A peer that gives nothing at all is not asked for every
+                    // single variable.
+                    if !answered && (refused == GIVE_UP_AFTER || groups.is_empty()) {
+                        return Err(error);
+                    }
+                    results.push(Err(DataAccessError::REFUSED));
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(results)
     }

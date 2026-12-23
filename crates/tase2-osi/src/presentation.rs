@@ -151,8 +151,13 @@ pub fn encode_data(pdvs: &[Pdv]) -> Vec<u8> {
     writer.into_bytes()
 }
 
+const DATA_DEPTH: u8 = 64;
+
 pub fn decode_data(message: &[u8]) -> Result<Vec<Pdv>, OsiError> {
-    let mut reader = Reader::new(message);
+    // The message of the application is inside. With lengths left open it is
+    // walked through here, so its own nesting counts too, such as that of the
+    // description of a type.
+    let mut reader = Reader::with_max_depth(message, DATA_DEPTH);
     let data = reader.expect(FULLY_ENCODED_DATA).map_err(error)?;
     reader.finish().map_err(error)?;
     read_data(&data).map_err(error)

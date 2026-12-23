@@ -13,4 +13,8 @@
     )
 )]
 
+pub mod cotp;
+mod error;
 pub mod tpkt;
+
+pub use error::{Layer, OsiError};

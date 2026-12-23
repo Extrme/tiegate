@@ -331,6 +331,141 @@ async fn an_unknown_selector_is_refused_on_its_layer() {
 }
 
 #[tokio::test]
+async fn every_refusal_names_the_setting_and_the_value_sent() {
+    type Change = fn(&mut AssociationConfig);
+    let changes: [(Change, &str, &str); 5] = [
+        (
+            |c| c.remote.t_selector = vec![9],
+            "remote.t_selector=09",
+            "it sent 09, local.t_selector=0002",
+        ),
+        (
+            |c| c.remote.s_selector = vec![9],
+            "remote.s_selector=09",
+            "it sent 09, local.s_selector=0002",
+        ),
+        (
+            |c| c.remote.p_selector = vec![9],
+            "remote.p_selector=09",
+            "it sent 09, local.p_selector=00000002",
+        ),
+        (
+            |c| c.remote.ap_title = Some(Oid::new(&[1, 1, 999, 9]).unwrap()),
+            "remote.ap_title=1.1.999.9",
+            "it sent 1.1.999.9, local.ap_title=1.1.999.2",
+        ),
+        (
+            |c| c.local.ae_qualifier = None,
+            "local.ae_qualifier=none",
+            "it sent none we can read, remote.ae_qualifier=1",
+        ),
+    ];
+    for (change, ours, theirs) in changes {
+        let (mut caller, called) = configs();
+        change(&mut caller);
+        let (caller, called) = failure(caller, called).await;
+        let caller = caller.to_string();
+        let called = called.to_string();
+        assert!(caller.contains(ours), "{caller}");
+        assert!(called.contains(theirs), "{called}");
+    }
+}
+
+#[tokio::test]
+async fn an_abort_as_the_answer_names_what_was_not_confirmed() {
+    let abort = Spdu::Abort {
+        flags: 0x03,
+        user_data: Vec::new(),
+    };
+    let (result, _) = answered_by(abort).await;
+    let error = result.unwrap_err();
+    assert!(matches!(error, OsiError::Aborted { .. }), "{error:?}");
+    let text = error.to_string();
+    for setting in [
+        "remote.s_selector=0002",
+        "remote.p_selector=00000002",
+        "remote.ap_title=1.1.999.2",
+        "local.ae_qualifier=1",
+    ] {
+        assert!(text.contains(setting), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_close_during_the_setup_names_what_was_not_confirmed() {
+    let (caller, called) = configs();
+
+    // Closed before the connection confirm: only the T selector was used.
+    let (left, mut right) = tokio::io::duplex(1024);
+    let peer = async {
+        assert!(right.read(&mut [0; 64]).await.unwrap() > 0);
+        drop(right);
+    };
+    let (result, ()) = tokio::join!(Association::connect(left, &caller, REQUEST), peer);
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("remote.t_selector=0002"), "{text}");
+    assert!(!text.contains("s_selector"), "{text}");
+
+    // Closed after it: everything above the transport layer.
+    let (left, right) = tokio::io::duplex(4096);
+    let peer = async {
+        let config = CotpConfig {
+            local_tsap: called.local.t_selector.clone(),
+            ..CotpConfig::default()
+        };
+        let mut cotp = CotpConnection::accept(right, &config).await.unwrap();
+        cotp.recv().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(Association::connect(left, &caller, REQUEST), peer);
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("remote.p_selector=00000002"), "{text}");
+    assert!(!text.contains("t_selector"), "{text}");
+}
+
+#[tokio::test]
+async fn a_congested_peer_is_not_blamed_on_a_setting() {
+    let (caller, _) = configs();
+    let (left, mut right) = tokio::io::duplex(1024);
+    let peer = async {
+        assert!(right.read(&mut [0; 64]).await.unwrap() > 0);
+        // A disconnect request with reason 1.
+        right
+            .write_all(&[3, 0, 0, 11, 6, 0x80, 0, 1, 0, 0, 1])
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(Association::connect(left, &caller, REQUEST), peer);
+    assert_refused(&result.unwrap_err(), Layer::Cotp, "no setting to change");
+}
+
+#[tokio::test]
+async fn a_session_refusal_without_detail_does_not_blame_the_s_selector() {
+    let (result, _) = answered_by(Spdu::Refuse {
+        reason: Some(2),
+        user_data: Vec::new(),
+    })
+    .await;
+    let error = result.unwrap_err();
+    assert_refused(&error, Layer::Session, "remote.p_selector=00000002");
+    assert!(!error.to_string().contains("s_selector"), "{error}");
+}
+
+#[tokio::test]
+async fn a_provider_reason_wins_over_a_result_list_that_does_not_fit() {
+    let reject = presentation::Reject {
+        results: vec![0],
+        provider_reason: Some(3),
+        ..presentation::Reject::default()
+    };
+    let (result, _) = answered_by(Spdu::Refuse {
+        reason: Some(2),
+        user_data: reject.encode(),
+    })
+    .await;
+    assert_refused(&result.unwrap_err(), Layer::Presentation, "address unknown");
+}
+
+#[tokio::test]
 async fn a_setup_that_cannot_be_read_is_aborted() {
     let (mut peer, stream) = tokio::io::duplex(1024);
     let (_, called) = configs();

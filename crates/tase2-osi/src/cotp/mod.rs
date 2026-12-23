@@ -10,6 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_util::codec::Framed;
 
+use crate::advice::hex;
 use crate::tpkt::TpktCodec;
 use crate::{Layer, OsiError};
 
@@ -48,6 +49,15 @@ impl Default for CotpConfig {
             max_tsdu: 64 * 1024,
         }
     }
+}
+
+/// How the peer turned a connection request down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// With a disconnect request and this reason.
+    Disconnect(u8),
+    /// With an error TPDU: something in the request is not valid for it.
+    Invalid,
 }
 
 /// An open transport connection that carries whole messages.
@@ -91,6 +101,15 @@ where
 
     /// Sends a connection request and waits for the confirmation.
     pub async fn connect(stream: S, config: &CotpConfig) -> Result<Self, OsiError> {
+        Self::connect_noting(stream, config, &mut None).await
+    }
+
+    /// Like [`connect`](Self::connect), also noting how the peer refused.
+    pub(crate) async fn connect_noting(
+        stream: S,
+        config: &CotpConfig,
+        refusal: &mut Option<Refusal>,
+    ) -> Result<Self, OsiError> {
         check_selectors(config)?;
         let mut connection = Self::new(stream, config);
         let proposed = usable_size(config.tpdu_size);
@@ -115,14 +134,20 @@ where
                 connection.tpdu_size = confirm.tpdu_size.unwrap_or(MIN_TPDU_SIZE).min(proposed);
                 Ok(connection)
             }
-            Tpdu::DisconnectRequest { reason, .. } => Err(OsiError::Refused {
-                layer: Layer::Cotp,
-                reason: disconnect_reason(reason),
-            }),
-            Tpdu::Error { cause } => Err(OsiError::Refused {
-                layer: Layer::Cotp,
-                reason: format!("the peer rejected our connection request, cause {cause}"),
-            }),
+            Tpdu::DisconnectRequest { reason, .. } => {
+                *refusal = Some(Refusal::Disconnect(reason));
+                Err(OsiError::Refused {
+                    layer: Layer::Cotp,
+                    reason: disconnect_reason(reason),
+                })
+            }
+            Tpdu::Error { cause } => {
+                *refusal = Some(Refusal::Invalid);
+                Err(OsiError::Refused {
+                    layer: Layer::Cotp,
+                    reason: format!("the peer rejected our connection request, cause {cause}"),
+                })
+            }
             _ => Err(OsiError::protocol(
                 Layer::Cotp,
                 "expected a connection confirm",
@@ -160,7 +185,11 @@ where
             connection.refuse(caller_ref, REASON_ADDRESS_UNKNOWN).await;
             return Err(OsiError::Refused {
                 layer: Layer::Cotp,
-                reason: "the peer called a T selector we do not have".to_owned(),
+                reason: format!(
+                    "the peer called a T selector we do not have (it sent {}, local.t_selector={})",
+                    hex(called),
+                    hex(&config.local_tsap)
+                ),
             });
         }
         if !allows_class_0(&request) {
@@ -169,7 +198,7 @@ where
                 .await;
             return Err(OsiError::Refused {
                 layer: Layer::Cotp,
-                reason: "the peer does not allow class 0".to_owned(),
+                reason: "the peer does not allow class 0 (no setting to change)".to_owned(),
             });
         }
         let size = usable_size(
@@ -329,6 +358,7 @@ fn disconnect_reason(reason: u8) -> String {
         1 => "congestion at the called TSAP",
         2 => "no session entity attached to the called TSAP",
         3 => "called address unknown",
+        129 => "the peer is congested",
         130 => "connection negotiation failed",
         _ => "other reason",
     };

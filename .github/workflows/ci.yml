@@ -21,6 +21,12 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
+      - name: every crate takes the workspace lints
+        run: |
+          for manifest in crates/*/Cargo.toml; do
+            grep -A1 '^\[lints\]' "$manifest" | grep -q '^workspace = true' \
+              || { echo "$manifest lacks [lints] workspace = true"; exit 1; }
+          done
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked

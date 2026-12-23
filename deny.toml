@@ -8,13 +8,21 @@ allow = ["MIT", "Apache-2.0", "ISC", "BSD-3-Clause", "Unicode-3.0"]
 multiple-versions = "warn"
 # Pure Rust: no bindings to C protocol stacks and no C database.
 deny = [
+    # A list of names cannot be complete: review every new "-sys" crate.
     { crate = "libiec61850-sys", reason = "C protocol stack (GPL)" },
     { crate = "libsqlite3-sys", reason = "C database" },
+    { crate = "sqlite3-sys", reason = "C database" },
+    { crate = "sqlite3-src", reason = "C database" },
     { crate = "librocksdb-sys", reason = "C database" },
+    { crate = "leveldb-sys", reason = "C database" },
+    { crate = "libduckdb-sys", reason = "C database" },
     { crate = "lmdb-sys", reason = "C database" },
+    { crate = "lmdb-rkv-sys", reason = "C database" },
     { crate = "lmdb-master-sys", reason = "C database" },
-    { crate = "libmdbx-sys", reason = "C database" },
+    { crate = "mdbx-sys", reason = "C database" },
     { crate = "openssl-sys", reason = "C library" },
+    { crate = "mosquitto-sys", reason = "C protocol stack" },
+    { crate = "libmosquitto-sys", reason = "C protocol stack" },
     { crate = "paho-mqtt-sys", reason = "C protocol stack" },
     { crate = "open62541-sys", reason = "C protocol stack" },
 ]

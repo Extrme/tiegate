@@ -23,5 +23,6 @@ pub mod name_list;
 pub mod partner;
 pub mod pdu;
 pub mod variable;
+pub mod variable_list;
 
 pub use error::{MmsError, RejectReason, ServiceError};

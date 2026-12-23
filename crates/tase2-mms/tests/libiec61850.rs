@@ -16,6 +16,8 @@ use tase2_mms::name_list::{NameClass, Scope};
 use tase2_mms::partner;
 use tase2_mms::pdu::Pdu;
 use tase2_mms::variable::{DataAccessError, ObjectName, TypeSpec};
+use tase2_mms::variable_list::Deletion;
+use tase2_mms::{MmsError, ServiceError};
 use tase2_osi::association::{Association, AssociationConfig, OsiAddress, Received};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
@@ -172,6 +174,71 @@ async fn their_server_is_read_written_and_asked_for_types() {
         .unwrap();
     assert_eq!(refused, Err(DataAccessError::ACCESS_DENIED));
 
+    handle.conclude().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs libIEC61850"]
+async fn a_list_is_defined_read_and_deleted_on_their_server() {
+    let server = Server::start().await;
+    let running = connection::spawn(server.associate().await, Options::default());
+    let handle = &running.handle;
+    let list = item("LLN0$TieGate_test");
+    let members = [
+        item("GGIO1$ST$Ind1$stVal"),
+        item("GGIO1$MX$AnIn1$mag$f"),
+        item("GGIO1$MX$AnIn2$mag$f"),
+    ];
+
+    handle.define_list(&list, &members).await.unwrap();
+    let attributes = handle.list_attributes(&list).await.unwrap();
+    assert!(attributes.deletable);
+    assert_eq!(attributes.members, members);
+    let values = handle.read_list(&list).await.unwrap();
+    assert!(
+        matches!(
+            values.as_slice(),
+            [Ok(Data::Boolean(_)), Ok(Data::Float(_)), Ok(Data::Float(_))]
+        ),
+        "{values:?}"
+    );
+
+    // The name is taken, and a member that does not exist is not accepted. The
+    // errors tell the two apart: of definitions, "object exists" and "object
+    // undefined".
+    let again = handle.define_list(&list, &members).await;
+    let exists = ServiceError { class: 2, code: 5 };
+    assert!(
+        matches!(&again, Err(MmsError::Service(error)) if *error == exists),
+        "{again:?}"
+    );
+    let missing = [item("GGIO1$ST$NoSuchThing$stVal")];
+    let refused = handle
+        .define_list(&item("LLN0$TieGate_other"), &missing)
+        .await;
+    let undefined = ServiceError { class: 2, code: 1 };
+    assert!(
+        matches!(&refused, Err(MmsError::Service(error)) if *error == undefined),
+        "{refused:?}"
+    );
+
+    assert_eq!(handle.delete_list(&list).await.unwrap(), Deletion::Deleted);
+    assert_eq!(handle.delete_list(&list).await.unwrap(), Deletion::NotFound);
+
+    // One the server came with stays.
+    let theirs = handle
+        .name_list(
+            NameClass::VariableLists,
+            Scope::Domain("simpleIOGenericIO".to_owned()),
+        )
+        .await
+        .unwrap();
+    let built_in = item(theirs.first().expect("no list of their own"));
+    assert!(!handle.list_attributes(&built_in).await.unwrap().deletable);
+    assert_eq!(
+        handle.delete_list(&built_in).await.unwrap(),
+        Deletion::NotDeletable
+    );
     handle.conclude().await.unwrap();
 }
 

@@ -133,6 +133,7 @@ insecure_without_tls = true
         ]
     );
     assert_eq!(config.warnings().len(), 1);
+    assert_eq!(config.state_change_limit, config::STATE_CHANGE_LIMIT);
 }
 
 #[test]
@@ -282,6 +283,18 @@ fn addresses_that_cannot_work_are_refused() {
 
     let toml = PLAIN_PARTNER.replace("\"T\"", "\"T \"");
     assert_eq!(problems("spaced-id", &toml, points).len(), 1);
+}
+
+#[test]
+fn the_limit_of_the_queues_is_a_setting() {
+    let points = "partner,domain,name,type\nnorth,D,a,real\n";
+    let toml = PLAIN_PARTNER.replace("[[partner]]", "[queues]\nstate_changes = 7\n[[partner]]");
+    let folder = folder("queues", &[("gateway.toml", &toml), ("points.csv", points)]);
+    let config = config::load(&folder.join("gateway.toml")).unwrap();
+    assert_eq!(config.state_change_limit, 7);
+
+    let toml = toml.replace("= 7", "= -1\nother = 1");
+    assert_eq!(problems("queues-bad", &toml, points).len(), 2);
 }
 
 #[test]

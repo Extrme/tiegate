@@ -22,7 +22,13 @@ use crate::point::PointId;
 pub struct Config {
     pub partners: Vec<Partner>,
     pub points: Vec<Point>,
+    /// How many state changes may wait for an output beyond one per point;
+    /// what goes past it is lost and counted.
+    pub state_change_limit: usize,
 }
+
+/// The limit of state changes if none is set.
+pub const STATE_CHANGE_LIMIT: usize = 10_000;
 
 /// One partner control centre and what we have agreed with it.
 #[derive(Debug, Clone)]
@@ -195,6 +201,7 @@ pub fn load(path: &Path) -> Result<Config, Vec<Problem>> {
         Ok(Config {
             partners: file.partners,
             points,
+            state_change_limit: file.state_change_limit,
         })
     } else {
         Err(found)

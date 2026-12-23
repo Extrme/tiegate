@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, UNIX_EPOCH};
 
 use gw_core::config::PointKind;
@@ -90,7 +90,7 @@ async fn it_keeps_to_its_rate_and_loses_a_partner_now_and_then() {
             ..settings(1)
         },
     );
-    let mut subscription = image.subscribe(100_000);
+    let mut subscription = image.subscribe("test", 100_000);
     let running = tokio::spawn(source.run(std::sync::Arc::clone(&image)));
 
     let availability = |partner: &str| {
@@ -98,18 +98,21 @@ async fn it_keeps_to_its_rate_and_loses_a_partner_now_and_then() {
         image.get(point).unwrap().availability
     };
     let pause = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
+    // Past the first values of all points.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    while subscription.try_recv().is_some() {}
+    let before = subscription.overload().replaced;
+
     pause(9).await;
     assert_eq!(availability("a"), Availability::Current);
-    let mut changes = HashMap::new();
+    // Every change since is waiting or has replaced one that was.
+    let replaced = subscription.overload().replaced - before;
+    let mut total = usize::try_from(replaced).unwrap();
     while let Some(state) = subscription.try_recv() {
-        if let Some(update) = state.last
-            && update.cause == Cause::Change
-        {
-            *changes.entry(state.point.partner().to_owned()).or_insert(0) += 1;
-        }
+        assert_eq!(state.last.unwrap().cause, Cause::Change);
+        total += 1;
     }
     // 500 a second for 9 seconds, give or take a tick.
-    let total: usize = changes.values().sum();
     assert!((4400..=4550).contains(&total), "{total}");
 
     pause(2).await;

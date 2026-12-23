@@ -13,6 +13,7 @@ tase2-ber.workspace = true
 tase2-osi.workspace = true
 tokio.workspace = true
 toml.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

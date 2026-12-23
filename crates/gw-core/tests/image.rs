@@ -39,31 +39,46 @@ fn drain(subscription: &mut Subscription) -> Vec<PointState> {
     std::iter::from_fn(|| subscription.try_recv()).collect()
 }
 
+/// The change of a state point, which is never merged with another. `number`
+/// tells the changes apart, as the time the partner gives.
+fn switch(point: PointId, number: u32) -> PointUpdate {
+    let bits = u8::try_from(number % 4).unwrap();
+    PointUpdate {
+        value: Value::State(State::new(bits).unwrap()),
+        source_time: Some(UNIX_EPOCH + Duration::from_secs(number.into())),
+        ..update(point, 0)
+    }
+}
+
+fn number(state: &PointState) -> Option<u64> {
+    let time = state.last.as_ref()?.source_time?;
+    Some(time.duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+fn numbers(states: &[PointState]) -> Vec<(&str, Option<u64>)> {
+    states
+        .iter()
+        .map(|state| (state.point.name(), number(state)))
+        .collect()
+}
+
 #[test]
 fn a_subscriber_gets_the_image_and_then_the_changes() {
     let image = ProcessImage::new([point("a", 1), point("a", 2)]);
-    image.apply([update(point("a", 1), 10)]);
+    image.apply([switch(point("a", 1), 10)]);
 
-    let mut subscription = image.subscribe(100);
-    image.apply([update(point("a", 2), 20), update(point("a", 1), 11)]);
+    let mut subscription = image.subscribe("test", 100);
+    let first = subscription.try_recv().unwrap();
+    let second = subscription.try_recv().unwrap();
+    assert_eq!((first.point.name(), number(&first)), ("p1", Some(10)));
+    assert_eq!(second.availability, Availability::Waiting);
+    assert_eq!(second.validity(), Validity::NotValid);
 
+    image.apply([switch(point("a", 2), 20), switch(point("a", 1), 11)]);
     let states = drain(&mut subscription);
-    let seen: Vec<_> = states
-        .iter()
-        .map(|state| (state.point.name().to_owned(), value(state)))
-        .collect();
-    let expected = [
-        ("p1", Some(10)),
-        ("p2", None),
-        ("p2", Some(20)),
-        ("p1", Some(11)),
-    ]
-    .map(|(name, value)| (name.to_owned(), value));
-    assert_eq!(seen, expected);
-    assert_eq!(states[1].availability, Availability::Waiting);
-    assert_eq!(states[1].validity(), Validity::NotValid);
-    assert_eq!(states[2].validity(), Validity::Valid);
-    assert_eq!(subscription.lost(), 0);
+    assert_eq!(numbers(&states), [("p2", Some(20)), ("p1", Some(11))]);
+    assert_eq!(states[0].validity(), Validity::Valid);
+    assert_eq!(subscription.overload().lost, 0);
 }
 
 #[test]
@@ -74,7 +89,7 @@ fn a_lost_partner_invalidates_all_its_points_and_keeps_their_values() {
         update(point("a", 2), 20),
         update(point("b", 1), 30),
     ]);
-    let mut subscription = image.subscribe(100);
+    let mut subscription = image.subscribe("test", 100);
     drain(&mut subscription);
 
     image.disconnected("a");
@@ -145,32 +160,96 @@ fn points_outside_the_image_are_counted_not_taken_in() {
 }
 
 #[test]
-fn beyond_the_capacity_the_latest_of_each_point_still_arrives() {
-    let image = ProcessImage::new([point("a", 1)]);
-    let mut subscription = image.subscribe(3);
-    for value in 0..10 {
-        image.apply([update(point("a", 1), value)]);
+fn a_newer_measured_value_takes_the_place_of_the_waiting_one() {
+    let image = ProcessImage::new([point("a", 1), point("a", 2)]);
+    let mut subscription = image.subscribe("test", 100);
+    drain(&mut subscription);
+    for round in 0..50 {
+        image.apply([update(point("a", 1), round), update(point("a", 2), -round)]);
     }
-    assert_eq!(subscription.lost(), 6);
+    let overload = subscription.overload();
+    assert_eq!(
+        (overload.waiting, overload.replaced, overload.lost),
+        (2, 98, 0)
+    );
     let values: Vec<_> = drain(&mut subscription).iter().map(value).collect();
-    // The image at the start, three changes, and the latest.
-    assert_eq!(values, [None, Some(0), Some(1), Some(2), Some(9)]);
+    assert_eq!(values, [Some(49), Some(-49)]);
 }
 
 #[test]
-fn a_subscriber_that_is_behind_still_learns_that_a_partner_is_lost() {
+fn state_changes_are_all_kept_up_to_the_limit_and_counted_beyond_it() {
+    let image = ProcessImage::new([point("a", 1), point("a", 2)]);
+    image.apply([switch(point("a", 1), 0), switch(point("a", 2), 0)]);
+    let mut blocked = image.subscribe("blocked", 100);
+    let mut working = image.subscribe("working", 100);
+    drain(&mut working);
+
+    // The other output gets every change as it happens.
+    for round in 1..=50 {
+        image.apply([switch(point("a", 1), round), switch(point("a", 2), round)]);
+        let states = drain(&mut working);
+        let expected = Some(u64::from(round));
+        assert_eq!(numbers(&states), [("p1", expected), ("p2", expected)]);
+    }
+    // 100 changes beyond the two of the image: all of them.
+    let overload = blocked.overload();
+    assert_eq!((overload.waiting, overload.lost), (102, 0));
+    // A state sent again as it was is no change.
+    image.apply([switch(point("a", 1), 50)]);
+    assert_eq!(blocked.overload().waiting, 102);
+
+    // Beyond the limit nothing grows, and every loss is counted.
+    for round in 51..=1000 {
+        image.apply([switch(point("a", 1), round)]);
+    }
+    let overload = blocked.overload();
+    assert_eq!((overload.waiting, overload.lost), (102, 950));
+    let states = drain(&mut blocked);
+    let of_first: Vec<_> = states
+        .iter()
+        .filter(|state| state.point == point("a", 1))
+        .filter_map(number)
+        .collect();
+    // Every change up to the limit, in order, and in the end the latest.
+    let mut expected: Vec<u64> = (0..50).collect();
+    expected.push(1000);
+    assert_eq!(of_first, expected);
+}
+
+#[test]
+fn a_change_of_availability_is_not_merged_away() {
+    let image = ProcessImage::new([point("a", 1)]);
+    image.apply([update(point("a", 1), 1)]);
+    let mut subscription = image.subscribe("test", 100);
+    image.disconnected("a");
+    image.connected("a");
+    image.apply([update(point("a", 1), 2)]);
+    image.apply([update(point("a", 1), 3)]);
+
+    let seen: Vec<_> = drain(&mut subscription)
+        .iter()
+        .map(|state| (state.availability, value(state)))
+        .collect();
+    let expected = [
+        (Availability::Current, Some(1)),
+        (Availability::Disconnected, Some(1)),
+        (Availability::Current, Some(3)),
+    ];
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn without_room_for_further_changes_the_latest_still_arrives() {
     let points = [point("a", 1), point("a", 2), point("a", 3)];
     let image = ProcessImage::new(points.clone());
-    let mut subscription = image.subscribe(2);
     image.apply(points.clone().map(|point| update(point, 1)));
+    let mut subscription = image.subscribe("test", 0);
     image.disconnected("a");
 
-    let mut last = std::collections::HashMap::new();
+    let overload = subscription.overload();
+    assert_eq!((overload.waiting, overload.lost), (3, 3));
     for state in drain(&mut subscription) {
-        last.insert(state.point.clone(), state.validity());
-    }
-    for point in points {
-        assert_eq!(last[&point], Validity::NotValid, "{point}");
+        assert_eq!(state.validity(), Validity::NotValid, "{}", state.point);
     }
 }
 
@@ -182,23 +261,23 @@ fn a_state_has_two_bits() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_subscription_in_the_middle_of_changes_has_no_gap() {
-    const LAST: i32 = 20_000;
+    const LAST: u32 = 20_000;
     let image = ProcessImage::new([point("a", 1)]);
     let writing = {
         let image = Arc::clone(&image);
         std::thread::spawn(move || {
-            for value in 0..=LAST {
-                image.apply([update(point("a", 1), value)]);
+            for round in 1..=LAST {
+                image.apply([switch(point("a", 1), round)]);
             }
         })
     };
     while image.get(&point("a", 1)).unwrap().last.is_none() {
         std::thread::yield_now();
     }
-    let mut subscription = image.subscribe(LAST as usize + 1);
-    let mut expected = value(&subscription.recv().await.unwrap()).unwrap();
-    while expected < LAST {
-        let next = value(&subscription.recv().await.unwrap()).unwrap();
+    let mut subscription = image.subscribe("test", LAST as usize);
+    let mut expected = number(&subscription.recv().await.unwrap()).unwrap();
+    while expected < u64::from(LAST) {
+        let next = number(&subscription.recv().await.unwrap()).unwrap();
         expected += 1;
         assert_eq!(next, expected);
     }
@@ -208,7 +287,7 @@ async fn a_subscription_in_the_middle_of_changes_has_no_gap() {
 #[tokio::test]
 async fn a_subscription_ends_with_the_image() {
     let image = ProcessImage::new([point("a", 1)]);
-    let mut subscription = image.subscribe(10);
+    let mut subscription = image.subscribe("test", 10);
     assert!(subscription.recv().await.is_some());
     let waiting = tokio::spawn(async move { subscription.recv().await });
     tokio::task::yield_now().await;

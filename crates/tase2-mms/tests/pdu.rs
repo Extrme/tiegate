@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 use tase2_ber::BitString;
 use tase2_mms::identify::{self, Identity};
-use tase2_mms::initiate::{Initiate, Limits, service};
+use tase2_mms::initiate::{Initiate, Limits, parameter, service};
 use tase2_mms::partner;
 use tase2_mms::pdu::{Pdu, Service};
 use tase2_mms::{MmsError, RejectReason, ServiceError};
@@ -75,7 +75,78 @@ fn the_other_pdus_have_the_expected_bytes() {
         },
         &[0xa4, 0x06, 0x80, 0x01, 0x07, 0x81, 0x01, 0x01],
     );
-    roundtrip(partner::invalid(), &[0xa4, 0x03, 0x85, 0x01, 0x01]);
+    roundtrip(Pdu::CancelRequest(7), &[0x85, 0x01, 0x07]);
+}
+
+#[test]
+fn what_cannot_be_read_is_rejected_unless_it_is_a_reject() {
+    let reject = |bytes: &[u8]| partner::invalid(bytes).map(|pdu| pdu.encode());
+    // Nothing to tell a request by.
+    let anonymous = Some(vec![0xa4, 0x03, 0x85, 0x01, 0x01]);
+    assert_eq!(reject(&[0x01, 0x00]), anonymous);
+    assert_eq!(reject(&[0xa0, 0x02, 0x82]), anonymous);
+    assert_eq!(reject(&[0xa1, 0x03, 0x02, 0x01, 0x07]), anonymous);
+    // A request whose service is missing still shows its invoke id.
+    assert_eq!(
+        reject(&[0xa0, 0x03, 0x02, 0x01, 0x07]),
+        Some(vec![0xa4, 0x06, 0x80, 0x01, 0x07, 0x85, 0x01, 0x01])
+    );
+    // A damaged reject gets no answer.
+    assert_eq!(reject(&[0xa4, 0x03, 0x80, 0x01, 0x07]), None);
+}
+
+#[test]
+fn a_cancel_is_answered_by_its_invoke_id_and_answers_to_one_are_not() {
+    let identity = Identity {
+        vendor: String::new(),
+        model: String::new(),
+        revision: String::new(),
+    };
+    assert_eq!(
+        partner::answer(&Pdu::CancelRequest(7), &identity),
+        Some(Pdu::Reject {
+            invoke_id: Some(7),
+            reason: RejectReason::NOTHING_TO_CANCEL,
+        })
+    );
+    assert_eq!(partner::answer(&Pdu::Other(6), &identity), None);
+    assert_eq!(partner::answer(&Pdu::Other(7), &identity), None);
+}
+
+#[test]
+fn we_never_answer_with_more_than_was_proposed() {
+    let ours = Limits::default();
+    let mut request = Initiate::propose(&ours);
+    // A peer that will ask us nothing, and knows no alternate access.
+    request.max_outstanding_calling = 0;
+    request.parameters.set(parameter::ALTERNATE_ACCESS, false);
+    let (response, negotiated) = request.answer(&ours).unwrap();
+    assert_eq!(response.max_outstanding_calling, 0);
+    assert_eq!(negotiated.max_outstanding_peer, 0);
+    assert_eq!(response.parameters, request.parameters);
+    assert_eq!(negotiated.parameters, request.parameters);
+
+    // The other way round, what the peer adds or leaves out is not used.
+    let mut response = Initiate::propose(&ours);
+    response.parameters.set(parameter::VARIABLE_LISTS, false);
+    response.parameters.set(4, true);
+    let agreed = Initiate::propose(&ours).agree(&response, &ours).unwrap();
+    assert!(agreed.parameters.get(parameter::NAMED_VARIABLES));
+    assert!(!agreed.parameters.get(parameter::VARIABLE_LISTS));
+    assert!(!agreed.parameters.get(4));
+}
+
+#[test]
+fn limits_beyond_what_we_work_with_are_brought_into_range() {
+    let wide = Limits {
+        max_message: 1 << 30,
+        max_outstanding: u16::MAX,
+        nesting: u8::MAX,
+    };
+    let proposal = Initiate::propose(&wide);
+    assert_eq!(proposal.max_message, Some(65536));
+    assert_eq!(proposal.max_outstanding_calling, 32767);
+    assert_eq!(proposal.nesting, Some(127));
 }
 
 #[test]

@@ -6,11 +6,12 @@ use tase2_ber::{Class, Reader, Tag, Tlv, Writer};
 use crate::initiate::Initiate;
 use crate::{MmsError, RejectReason, ServiceError};
 
-const CONFIRMED_REQUEST: u32 = 0;
+pub(crate) const CONFIRMED_REQUEST: u32 = 0;
 const CONFIRMED_RESPONSE: u32 = 1;
 const CONFIRMED_ERROR: u32 = 2;
 const UNCONFIRMED: u32 = 3;
-const REJECT: u32 = 4;
+pub(crate) const REJECT: u32 = 4;
+const CANCEL_REQUEST: u32 = 5;
 const INITIATE_REQUEST: u32 = 8;
 const INITIATE_RESPONSE: u32 = 9;
 const INITIATE_ERROR: u32 = 10;
@@ -104,13 +105,15 @@ pub enum Pdu {
         invoke_id: Option<u32>,
         reason: RejectReason,
     },
+    /// The wish to give up the request with this invoke id.
+    CancelRequest(u32),
     InitiateRequest(Initiate),
     InitiateResponse(Initiate),
     InitiateError(ServiceError),
     ConcludeRequest,
     ConcludeResponse,
     ConcludeError(ServiceError),
-    /// A kind of PDU we do not handle, such as a cancel.
+    /// A kind of PDU we do not handle.
     Other(u32),
 }
 
@@ -185,6 +188,9 @@ impl Pdu {
                     }
                     writer.integer(Tag::context(reason.kind), reason.code);
                 });
+            }
+            Pdu::CancelRequest(invoke_id) => {
+                writer.unsigned(Tag::context(CANCEL_REQUEST), (*invoke_id).into());
             }
             Pdu::InitiateRequest(initiate) => {
                 writer.constructed(outer(INITIATE_REQUEST), |writer| initiate.encode(writer));
@@ -261,6 +267,7 @@ impl Pdu {
                     },
                 }
             }
+            CANCEL_REQUEST => Pdu::CancelRequest(invoke_id(&pdu)?),
             INITIATE_REQUEST => Pdu::InitiateRequest(Initiate::decode(pdu.children()?)?),
             INITIATE_RESPONSE => Pdu::InitiateResponse(Initiate::decode(pdu.children()?)?),
             INITIATE_ERROR => Pdu::InitiateError(read_service_error(pdu.children()?)?),

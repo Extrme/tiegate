@@ -1,6 +1,6 @@
 use tase2_mms::initiate::Limits;
 use tase2_mms::link::{self, Link};
-use tase2_mms::pdu::Pdu;
+use tase2_mms::pdu::{Pdu, Service};
 use tase2_mms::{MmsError, ServiceError};
 use tase2_osi::acse::Diagnostic;
 use tase2_osi::association::{Association, AssociationConfig, Received};
@@ -42,6 +42,60 @@ async fn both_sides_agree_on_the_same_limits() {
     );
     sent.unwrap();
     assert_eq!(received.unwrap(), Received::Data(conclude));
+}
+
+/// A message of exactly `length` bytes.
+fn message(length: usize) -> Vec<u8> {
+    let report = |content| Pdu::Unconfirmed(Service::primitive(0, vec![0x55; content])).encode();
+    // Both lengths stay in the form of this first try.
+    let content = length - (report(length - 16).len() - (length - 16));
+    let message = report(content);
+    assert_eq!(message.len(), length);
+    message
+}
+
+#[tokio::test]
+async fn messages_of_the_agreed_size_arrive_in_both_directions() {
+    for size in [4000, 65536] {
+        let limits = Limits {
+            max_message: size,
+            ..Limits::default()
+        };
+        let (caller, called) = open(limits, limits).await;
+        let (mut caller, mut called) = (caller.unwrap(), called.unwrap());
+        assert_eq!(caller.negotiated.max_message, size);
+        let full = message(size);
+        for (from, to) in [(0, 1), (1, 0)] {
+            let mut ends = [&mut caller.association, &mut called.association];
+            let [first, second] = &mut ends;
+            let (sender, receiver) = if from < to {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let (sent, received) = tokio::join!(sender.send(&full), receiver.recv());
+            sent.unwrap();
+            assert_eq!(received.unwrap(), Received::Data(full.clone()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn we_do_not_promise_more_than_the_association_can_receive() {
+    let (left, right) = tokio::io::duplex(1024);
+    let caller_config = AssociationConfig::default();
+    let called_config = AssociationConfig {
+        max_message: 8000,
+        ..AssociationConfig::default()
+    };
+    let limits = Limits::default();
+    let answer = async {
+        let incoming = Association::accept(right, &called_config).await?;
+        link::accept(incoming, &limits).await
+    };
+    let (caller, called) = tokio::join!(link::connect(left, &caller_config, &limits), answer);
+    assert_eq!(called.unwrap().negotiated.max_message, 8000);
+    assert_eq!(caller.unwrap().negotiated.max_message, 8000);
 }
 
 #[tokio::test]

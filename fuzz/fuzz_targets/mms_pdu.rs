@@ -9,6 +9,7 @@ use tase2_mms::partner;
 use tase2_mms::pdu::Pdu;
 
 fuzz_target!(|data: &[u8]| {
+    let _ = partner::invalid(data);
     let Ok(pdu) = Pdu::decode(data) else {
         return;
     };

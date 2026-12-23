@@ -20,12 +20,29 @@ pub mod service {
     pub const COUNT: usize = 85;
 }
 
+/// Positions in the list of parameter support options, for those TieGate uses.
+pub mod parameter {
+    pub const ARRAYS: usize = 0;
+    pub const STRUCTURES: usize = 1;
+    pub const NAMED_VARIABLES: usize = 2;
+    pub const ALTERNATE_ACCESS: usize = 3;
+    pub const VARIABLE_LISTS: usize = 7;
+    /// How many positions the list has.
+    pub const COUNT: usize = 11;
+}
+
+/// TieGate never asks for, and never takes, messages larger than this.
+pub const LARGEST_MESSAGE: usize = 64 * 1024;
+
 /// The MMS protocol version.
 const VERSION: u16 = 1;
-/// Length of the list of parameter support options.
-const PARAMETER_BITS: usize = 11;
-/// Arrays, structures, named variables, alternate access and variable lists.
-const PARAMETERS: [usize; 5] = [0, 1, 2, 3, 7];
+const PARAMETERS: [usize; 5] = [
+    parameter::ARRAYS,
+    parameter::STRUCTURES,
+    parameter::NAMED_VARIABLES,
+    parameter::ALTERNATE_ACCESS,
+    parameter::VARIABLE_LISTS,
+];
 /// A peer that cannot take messages of this size is of no use to us.
 const SMALLEST_MESSAGE: i64 = 1024;
 
@@ -38,7 +55,8 @@ const VERSION_NUMBER: Tag = Tag::context(0);
 const PARAMETER_CBB: Tag = Tag::context(1);
 const SERVICES: Tag = Tag::context(2);
 
-/// The limits we want.
+/// The limits we want. Values outside what we work with are brought back into
+/// range: see [`LARGEST_MESSAGE`], and the numbers have to fit their fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Largest MMS message.
@@ -52,9 +70,19 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_message: 64 * 1024,
+            max_message: LARGEST_MESSAGE,
             max_outstanding: 5,
             nesting: 10,
+        }
+    }
+}
+
+impl Limits {
+    pub(crate) fn capped(&self) -> Limits {
+        Limits {
+            max_message: self.max_message.min(LARGEST_MESSAGE),
+            max_outstanding: self.max_outstanding.min(i16::MAX.unsigned_abs()),
+            nesting: self.nesting.min(i8::MAX.unsigned_abs()),
         }
     }
 }
@@ -68,6 +96,8 @@ pub struct Negotiated {
     /// The same for requests of the peer.
     pub max_outstanding_peer: u16,
     pub nesting: u8,
+    /// What both sides support, see [`parameter`].
+    pub parameters: BitString<'static>,
     /// The services the peer says it offers, see [`service`].
     pub peer_services: BitString<'static>,
 }
@@ -100,7 +130,7 @@ fn offered(max_message: i64, calling: u16, called: u16, nesting: u8) -> Initiate
         max_outstanding_called: called,
         nesting: Some(nesting),
         version: VERSION,
-        parameters: bits(PARAMETER_BITS, &PARAMETERS),
+        parameters: bits(parameter::COUNT, &PARAMETERS),
         services: bits(
             COUNT,
             &[
@@ -123,6 +153,15 @@ fn size(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+/// The parameter options both lists name.
+fn common(ours: &BitString<'_>, theirs: &BitString<'_>) -> BitString<'static> {
+    let mut common = BitString::zeros(parameter::COUNT);
+    for position in 0..parameter::COUNT {
+        common.set(position, ours.get(position) && theirs.get(position));
+    }
+    common
+}
+
 /// The message size to use when the peer names `theirs` and we allow `ours`.
 fn message_size(theirs: Option<i64>, ours: usize) -> Result<usize, MmsError> {
     let Some(theirs) = theirs else {
@@ -139,6 +178,7 @@ fn message_size(theirs: Option<i64>, ours: usize) -> Result<usize, MmsError> {
 impl Initiate {
     /// Our proposal as the side that starts the association.
     pub fn propose(limits: &Limits) -> Self {
+        let limits = limits.capped();
         offered(
             size(limits.max_message),
             limits.max_outstanding,
@@ -156,12 +196,11 @@ impl Initiate {
                 self.version
             )));
         }
+        let limits = limits.capped();
         let max_message = message_size(self.max_message, limits.max_message)?;
-        // Never zero: a peer that may not ask could not even identify us.
-        let theirs = self
-            .max_outstanding_calling
-            .min(limits.max_outstanding)
-            .max(1);
+        // We never answer with more than was proposed, even if that is nothing:
+        // the peer then only answers us.
+        let theirs = self.max_outstanding_calling.min(limits.max_outstanding);
         let ours = self.max_outstanding_called.min(limits.max_outstanding);
         if ours == 0 {
             return Err(MmsError::Protocol(
@@ -169,12 +208,14 @@ impl Initiate {
             ));
         }
         let nesting = self.nesting.unwrap_or(limits.nesting).min(limits.nesting);
-        let response = offered(size(max_message), theirs, ours, nesting);
+        let mut response = offered(size(max_message), theirs, ours, nesting);
+        response.parameters = common(&response.parameters, &self.parameters);
         let negotiated = Negotiated {
             max_message,
             max_outstanding: ours,
             max_outstanding_peer: theirs,
             nesting,
+            parameters: response.parameters.clone(),
             peer_services: self.services.clone(),
         };
         Ok((response, negotiated))
@@ -196,6 +237,7 @@ impl Initiate {
                 "the peer allows us no requests".to_owned(),
             ));
         }
+        let limits = limits.capped();
         Ok(Negotiated {
             max_message: message_size(response.max_message, limits.max_message)?,
             max_outstanding: ours,
@@ -206,6 +248,7 @@ impl Initiate {
                 .nesting
                 .unwrap_or(limits.nesting)
                 .min(limits.nesting),
+            parameters: common(&self.parameters, &response.parameters),
             peer_services: response.services.clone(),
         })
     }

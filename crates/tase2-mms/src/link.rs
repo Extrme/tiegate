@@ -27,7 +27,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let config = AssociationConfig {
-        max_message: limits.max_message,
+        max_message: limits.capped().max_message,
         ..config.clone()
     };
     let proposal = Initiate::propose(limits);
@@ -59,8 +59,13 @@ pub async fn accept<S>(incoming: Incoming<S>, limits: &Limits) -> Result<Link<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // We cannot promise more than the association was set up to receive.
+    let limits = Limits {
+        max_message: limits.max_message.min(incoming.max_message()),
+        ..*limits
+    };
     let answer = match Pdu::decode(incoming.request()) {
-        Ok(Pdu::InitiateRequest(request)) => request.answer(limits),
+        Ok(Pdu::InitiateRequest(request)) => request.answer(&limits),
         Ok(_) => Err(MmsError::Protocol(
             "asked for an association without an initiate request".to_owned(),
         )),

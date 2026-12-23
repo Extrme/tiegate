@@ -72,7 +72,8 @@ pub struct AssociationConfig {
     pub remote: OsiAddress,
     /// Largest transport packet we propose or accept.
     pub tpdu_size: usize,
-    /// Largest message we accept.
+    /// Largest message of the application we accept, not counting what the
+    /// layers around it add.
     pub max_message: usize,
     /// Context numbers we propose when we start the association. When the peer
     /// starts it, its numbers are used.
@@ -93,13 +94,17 @@ impl Default for AssociationConfig {
     }
 }
 
+/// Room in a transport message for what session, presentation and ACSE put
+/// around a message of the application.
+const ENVELOPE: usize = 512;
+
 impl AssociationConfig {
     fn cotp(&self) -> CotpConfig {
         CotpConfig {
             local_tsap: self.local.t_selector.clone(),
             remote_tsap: self.remote.t_selector.clone(),
             tpdu_size: self.tpdu_size,
-            max_tsdu: self.max_message,
+            max_tsdu: self.max_message.saturating_add(ENVELOPE),
         }
     }
 }
@@ -136,6 +141,7 @@ pub struct Incoming<S> {
     results: Vec<i64>,
     request: Vec<u8>,
     caller: Naming,
+    max_message: usize,
 }
 
 /// What a readable association request holds.
@@ -371,6 +377,7 @@ where
             results: request.results,
             request: request.mms,
             caller: request.aarq.calling,
+            max_message: config.max_message,
         };
         match mismatch {
             Some((diagnostic, detail)) => {
@@ -573,6 +580,11 @@ where
     /// The MMS initiate request of the peer.
     pub fn request(&self) -> &[u8] {
         &self.request
+    }
+
+    /// The largest message the association will be able to receive.
+    pub fn max_message(&self) -> usize {
+        self.max_message
     }
 
     /// The AP title and AE qualifier the peer named itself with.

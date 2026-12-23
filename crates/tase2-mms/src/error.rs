@@ -52,6 +52,8 @@ impl RejectReason {
     pub const UNRECOGNIZED_MODIFIER: RejectReason = RejectReason { kind: 1, code: 2 };
     pub const UNKNOWN_PDU_TYPE: RejectReason = RejectReason { kind: 5, code: 0 };
     pub const INVALID_PDU: RejectReason = RejectReason { kind: 5, code: 1 };
+    /// A cancel for an invoke id that has nothing running.
+    pub const NOTHING_TO_CANCEL: RejectReason = RejectReason { kind: 6, code: 1 };
 
     fn describe(self) -> &'static str {
         match (self.kind, self.code) {
@@ -64,6 +66,7 @@ impl RejectReason {
             (1, 8) => "request nested too deeply",
             (5, 0) => "unknown PDU type",
             (5, 1) => "invalid PDU",
+            (6, 1) => "nothing to cancel",
             _ => "other reason",
         }
     }

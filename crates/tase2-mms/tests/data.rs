@@ -22,6 +22,13 @@ fn unknown(number: u32, content: &[u8]) -> Data {
     }
 }
 
+fn two_bits(first: bool, second: bool) -> BitString<'static> {
+    let mut bits = BitString::zeros(2);
+    bits.set(0, first);
+    bits.set(1, second);
+    bits
+}
+
 #[test]
 fn every_type_has_the_expected_bytes() {
     let cases: Vec<(Data, &[u8])> = vec![
@@ -29,6 +36,15 @@ fn every_type_has_the_expected_bytes() {
         (
             Data::BitString(BitString::from_byte(0b1010_0000)),
             &[0x84, 0x02, 0x00, 0xa0],
+        ),
+        // Two bits, such as the state of a switch.
+        (
+            Data::BitString(two_bits(true, false)),
+            &[0x84, 0x02, 0x06, 0x80],
+        ),
+        (
+            Data::GeneralizedTime("2026".into()),
+            &[0x8b, 0x04, 0x32, 0x30, 0x32, 0x36],
         ),
         (Data::Integer(-2), &[0x85, 0x01, 0xfe]),
         (Data::Integer(200), &[0x85, 0x02, 0x00, 0xc8]),
@@ -79,6 +95,13 @@ fn integers_of_other_lengths_are_read() {
     // Longer than needed.
     assert_eq!(decode(&[0x85, 0x03, 0x00, 0x00, 0x07]), Data::Integer(7));
     assert_eq!(decode(&[0x85, 0x02, 0xff, 0xff]), Data::Integer(-1));
+    // Longer than 64 bits, but only by sign bytes.
+    let mut seven = vec![0x85, 0x0a];
+    seven.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
+    assert_eq!(decode(&seven), Data::Integer(7));
+    let mut minus_one = vec![0x85, 0x0a];
+    minus_one.extend_from_slice(&[0xff; 10]);
+    assert_eq!(decode(&minus_one), Data::Integer(-1));
     // An unsigned value without its leading zero, and with two of them.
     assert_eq!(decode(&[0x86, 0x01, 0xc8]), Data::Unsigned(200));
     assert_eq!(decode(&[0x86, 0x03, 0x00, 0x00, 0xc8]), Data::Unsigned(200));
@@ -95,6 +118,11 @@ fn what_cannot_be_interpreted_is_kept_and_reported() {
         (&[0x87, 0x03, 0x05, 0, 0], unknown(7, &[0x05, 0, 0])),
         (&[0x83, 0x00], unknown(3, &[])),
         (&[0x8c, 0x05, 0, 0, 0, 0, 0], unknown(12, &[0; 5])),
+        // A time of day after the day has ended.
+        (
+            &[0x8c, 0x04, 0xff, 0xff, 0xff, 0xff],
+            unknown(12, &[0xff; 4]),
+        ),
     ];
     for (bytes, expected) in cases {
         let data = decode(bytes);
@@ -139,7 +167,7 @@ fn data() -> impl Strategy<Value = Data> {
         proptest::collection::vec(any::<u8>(), 0..20).prop_map(Data::OctetString),
         ".{0,20}".prop_map(Data::VisibleString),
         ".{0,20}".prop_map(Data::GeneralizedTime),
-        (any::<u32>(), any::<Option<u16>>()).prop_map(|(milliseconds_of_day, day)| {
+        (0..86_400_000_u32, any::<Option<u16>>()).prop_map(|(milliseconds_of_day, day)| {
             Data::BinaryTime(BinaryTime {
                 milliseconds_of_day,
                 day,

@@ -24,6 +24,8 @@ const BINARY_TIME: u32 = 12;
 const SINGLE_EXPONENT: u8 = 8;
 const DOUBLE_EXPONENT: u8 = 11;
 
+const MILLISECONDS_PER_DAY: u32 = 24 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Float {
     Single(f32),
@@ -126,7 +128,7 @@ impl Data {
                 .as_bit_string()
                 .ok()
                 .map(|bits| Data::BitString(bits.into_owned())),
-            INTEGER => value.as_i64().ok().map(Data::Integer),
+            INTEGER => signed(content).map(Data::Integer),
             UNSIGNED => unsigned(content).map(Data::Unsigned),
             FLOATING_POINT => float(content).map(Data::Float),
             OCTET_STRING => Some(Data::OctetString(content.to_vec())),
@@ -176,6 +178,26 @@ fn encode_list(writer: &mut Writer, tag: Tag, items: &[Data]) {
     });
 }
 
+/// A signed integer of any length whose value fits: sign bytes that add nothing
+/// are passed over.
+fn signed(mut content: &[u8]) -> Option<i64> {
+    while let [first @ (0x00 | 0xff), rest @ ..] = content
+        && let Some(next) = rest.first()
+        && (next & 0x80 != 0) == (*first == 0xff)
+    {
+        content = rest;
+    }
+    if content.is_empty() || content.len() > 8 {
+        return None;
+    }
+    let sign = if content.first()? & 0x80 == 0 { 0 } else { -1 };
+    Some(
+        content
+            .iter()
+            .fold(sign, |number: i64, byte| (number << 8) | i64::from(*byte)),
+    )
+}
+
 /// An unsigned integer of any length whose value fits. Peers that leave out the
 /// leading zero are taken at their word: the type cannot be negative.
 fn unsigned(content: &[u8]) -> Option<u64> {
@@ -205,8 +227,9 @@ fn binary_time(content: &[u8]) -> Option<BinaryTime> {
         [] => None,
         _ => Some(u16::from_be_bytes(day.try_into().ok()?)),
     };
-    Some(BinaryTime {
-        milliseconds_of_day: u32::from_be_bytes(*milliseconds),
+    let milliseconds_of_day = u32::from_be_bytes(*milliseconds);
+    (milliseconds_of_day < MILLISECONDS_PER_DAY).then_some(BinaryTime {
+        milliseconds_of_day,
         day,
     })
 }

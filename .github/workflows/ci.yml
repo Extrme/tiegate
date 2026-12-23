@@ -53,6 +53,8 @@ jobs:
   interop:
     name: libIEC61850 as external peer
     runs-on: ubuntu-24.04
+    # A peer that stops talking must not hold the runner.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - run: rustup show
@@ -65,7 +67,7 @@ jobs:
           export LIBIEC61850_DIR="$RUNNER_TEMP/libiec61850"
           export TIEGATE_PCAP_DIR="$GITHUB_WORKSPACE/target/interop-pcap"
           cargo test --locked -p tase2-osi --test libiec61850 -- --ignored
-          scripts/check-pcap.sh "$TIEGATE_PCAP_DIR"
+          scripts/check-pcap.sh "$TIEGATE_PCAP_DIR" crates/tase2-osi/tests/captures/interop
 
   deny:
     name: licences and forbidden crates

@@ -13,6 +13,7 @@ fn connect_bytes() {
         calling_selector: Some(vec![0, 1]),
         called_selector: Some(vec![0, 2]),
         user_data: vec![0xaa, 0xbb],
+        ..SessionConnect::default()
     });
     check(
         connect,
@@ -59,12 +60,21 @@ fn release_abort_and_refuse_bytes() {
     );
     check(
         Spdu::Refuse {
-            reason: 129,
+            reason: Some(129),
             user_data: Vec::new(),
         },
         &[
-            0x0c, 0x0d, 0x11, 0x01, 0x01, 0x14, 0x02, 0x00, 0x02, 0x16, 0x01, 0x02, 0x32, 0x01,
-            0x81,
+            0x0c, 0x09, 0x11, 0x01, 0x01, 0x16, 0x01, 0x02, 0x32, 0x01, 0x81,
+        ],
+    );
+    check(
+        Spdu::Refuse {
+            reason: Some(2),
+            user_data: vec![0xaa],
+        },
+        &[
+            0x0c, 0x0e, 0x11, 0x01, 0x01, 0x14, 0x02, 0x00, 0x02, 0x16, 0x01, 0x02, 0x32, 0x02,
+            0x02, 0xaa,
         ],
     );
     check(Spdu::AbortAccept, &[0x1a, 0x00]);
@@ -72,9 +82,70 @@ fn release_abort_and_refuse_bytes() {
 
 #[test]
 fn reasons_are_readable() {
-    assert_eq!(refusal_reason(129), "session selector unknown");
+    assert_eq!(refusal_reason(Some(129)), "session selector unknown");
+    assert_eq!(refusal_reason(None), "refused without a reason");
+    assert_eq!(abort_reason(0x11), "implementation restriction");
     assert_eq!(abort_reason(3), "aborted by the user");
     assert_eq!(abort_reason(5), "protocol error");
+}
+
+#[test]
+fn what_we_cannot_work_with_is_named() {
+    let unsupported = |bytes: &[u8]| {
+        let Spdu::Connect(connect) = Spdu::decode(bytes).unwrap() else {
+            panic!("not a connect");
+        };
+        connect.unsupported()
+    };
+    // Version 2 and no statement about duplex, as some stacks send it.
+    assert_eq!(
+        unsupported(&[0x0d, 0x05, 0x05, 0x03, 0x16, 0x01, 0x02]),
+        None
+    );
+    // Only version 1, and no version at all.
+    assert_eq!(
+        unsupported(&[0x0d, 0x05, 0x05, 0x03, 0x16, 0x01, 0x01]),
+        Some(132)
+    );
+    assert_eq!(unsupported(&[0x0d, 0x00]), Some(132));
+    // Half duplex.
+    let half = [
+        0x0d, 0x09, 0x05, 0x03, 0x16, 0x01, 0x02, 0x14, 0x02, 0x00, 0x01,
+    ];
+    assert_eq!(unsupported(&half), Some(134));
+}
+
+#[test]
+fn what_other_stacks_leave_out_is_accepted() {
+    // A finish without the transport disconnect parameter.
+    assert_eq!(
+        Spdu::decode(&[0x09, 0x03, 0xc1, 0x01, 0xaa]).unwrap(),
+        Spdu::Finish {
+            user_data: vec![0xaa]
+        }
+    );
+    // A refusal without a reason.
+    assert_eq!(
+        Spdu::decode(&[0x0c, 0x00]).unwrap(),
+        Spdu::Refuse {
+            reason: None,
+            user_data: Vec::new()
+        }
+    );
+}
+
+#[test]
+fn what_we_would_not_read_is_not_sent() {
+    let long_selector = SessionConnect {
+        called_selector: Some(vec![0; 17]),
+        ..SessionConnect::default()
+    };
+    assert!(Spdu::Connect(long_selector).encode().is_err());
+    let too_much = SessionConnect {
+        user_data: vec![0; 10_241],
+        ..SessionConnect::default()
+    };
+    assert!(Spdu::Connect(too_much).encode().is_err());
 }
 
 #[test]
@@ -115,8 +186,10 @@ fn malformed_units_are_errors() {
         &[0x0d, 0x00, 0x00],
         &[0x0d, 0x02, 0xc1, 0x05],
         &[0x42, 0x00],
-        // A peer that only offers version 1.
-        &[0x0d, 0x05, 0x05, 0x03, 0x16, 0x01, 0x01],
+        // An accept with only the first part of the user data.
+        &[0x0e, 0x06, 0x19, 0x01, 0x01, 0xc1, 0x01, 0xaa],
+        // A connect whose user data does not fit into one SPDU.
+        &[0x0d, 0x03, 0x3c, 0x01, 0x01],
         &long_selector,
     ] {
         assert!(Spdu::decode(message).is_err(), "{message:02x?}");
@@ -132,12 +205,18 @@ fn connect() -> impl Strategy<Value = SessionConnect> {
         proptest::option::of(bytes(17)),
         proptest::option::of(bytes(17)),
         bytes(1000),
+        any::<u8>(),
+        any::<u16>(),
     )
         .prop_map(
-            |(calling_selector, called_selector, user_data)| SessionConnect {
-                calling_selector,
-                called_selector,
-                user_data,
+            |(calling_selector, called_selector, user_data, versions, requirements)| {
+                SessionConnect {
+                    calling_selector,
+                    called_selector,
+                    user_data,
+                    versions,
+                    requirements,
+                }
             },
         )
 }
@@ -146,8 +225,10 @@ fn spdu() -> impl Strategy<Value = Spdu> {
     prop_oneof![
         connect().prop_map(Spdu::Connect),
         connect().prop_map(Spdu::Accept),
-        (any::<u8>(), bytes(600))
-            .prop_map(|(reason, user_data)| Spdu::Refuse { reason, user_data }),
+        (any::<u8>(), bytes(600)).prop_map(|(reason, user_data)| Spdu::Refuse {
+            reason: Some(reason),
+            user_data,
+        }),
         bytes(1000).prop_map(Spdu::Data),
         bytes(600).prop_map(|user_data| Spdu::Finish { user_data }),
         bytes(600).prop_map(|user_data| Spdu::Disconnect { user_data }),

@@ -13,6 +13,7 @@ publish = false
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 proptest = "1"
+tase2-ber = { path = "crates/tase2-ber" }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }

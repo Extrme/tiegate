@@ -193,6 +193,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "tase2-ber",
  "thiserror",
  "tokio",
  "tokio-util",

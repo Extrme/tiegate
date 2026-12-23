@@ -112,8 +112,10 @@ pub(crate) fn encode_member(writer: &mut Writer, name: &ObjectName) {
 pub(crate) fn decode_member(value: &Tlv<'_>) -> Result<ObjectName, MmsError> {
     let mut fields = value.children()?;
     let specification = fields.expect(Tag::context(0).constructed())?;
-    // Alternate access, which would pick parts of the variable, may follow. We
-    // never ask for it.
+    // Alternate access, which picks parts of the variable, could follow. We do
+    // not read it, and a list made by someone else may have it: read over, it
+    // would pass for the whole variable.
+    fields.finish()?;
     ObjectName::decode_wrapped(&specification)
 }
 

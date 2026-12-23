@@ -3,10 +3,10 @@
 
 use tase2_ber::{Reader, Tag, Writer};
 
-use crate::MmsError;
 use crate::connection::Handle;
 use crate::pdu::Service;
 use crate::variable::{ObjectName, decode_member, encode_member};
+use crate::{MmsError, ServiceError};
 
 pub(crate) const DEFINE_NAMED_VARIABLE_LIST: u32 = 11;
 pub(crate) const GET_NAMED_VARIABLE_LIST_ATTRIBUTES: u32 = 12;
@@ -63,6 +63,7 @@ pub fn parse_define_request(service: &Service) -> Result<(ObjectName, Vec<Object
     let mut fields = service.parameters()?;
     let name = ObjectName::decode(&fields.read()?)?;
     let members = fields.expect(Tag::context(0).constructed())?;
+    fields.finish()?;
     Ok((name, decode_members(members.children()?)?))
 }
 
@@ -78,7 +79,10 @@ pub fn attributes_request(name: &ObjectName) -> Service {
 }
 
 pub fn parse_attributes_request(service: &Service) -> Result<ObjectName, MmsError> {
-    ObjectName::decode(&service.parameters()?.read()?)
+    let mut fields = service.parameters()?;
+    let name = ObjectName::decode(&fields.read()?)?;
+    fields.finish()?;
+    Ok(name)
 }
 
 pub fn attributes_response(attributes: &ListAttributes) -> Service {
@@ -92,6 +96,11 @@ pub fn parse_attributes_response(service: &Service) -> Result<ListAttributes, Mm
     let mut fields = service.parameters()?;
     let deletable = fields.expect(Tag::context(0))?.as_bool()?;
     let members = fields.expect(Tag::context(1).constructed())?;
+    // Later editions of MMS may name an access control list, which says
+    // nothing about the members.
+    fields.optional(Tag::context(2))?;
+    fields.optional(Tag::context(2).constructed())?;
+    fields.finish()?;
     Ok(ListAttributes {
         deletable,
         members: decode_members(members.children()?)?,
@@ -120,6 +129,7 @@ pub fn parse_delete_request(service: &Service) -> Result<Vec<ObjectName>, MmsErr
         return Err(MmsError::Protocol("deleting a whole scope".to_owned()));
     }
     let mut list = fields.expect(Tag::context(1).constructed())?.children()?;
+    fields.finish()?;
     let mut names = Vec::new();
     while !list.is_empty() {
         names.push(ObjectName::decode(&list.read()?)?);
@@ -136,10 +146,18 @@ pub fn delete_response(count: DeleteCount) -> Service {
 
 pub fn parse_delete_response(service: &Service) -> Result<DeleteCount, MmsError> {
     let mut fields = service.parameters()?;
-    Ok(DeleteCount {
+    let count = DeleteCount {
         matched: fields.expect(Tag::context(0))?.as_u32()?,
         deleted: fields.expect(Tag::context(1))?.as_u32()?,
-    })
+    };
+    fields.finish()?;
+    Ok(count)
+}
+
+/// "Object undefined" among the errors of definitions, and "object does not
+/// exist" among those of access.
+fn says_no_such_object(error: ServiceError) -> bool {
+    matches!((error.class, error.code), (2, 1) | (7, 2))
 }
 
 impl Handle {
@@ -158,10 +176,26 @@ impl Handle {
         parse_attributes_response(&self.request(attributes_request(name)).await?)
     }
 
-    /// Deletes one list.
+    /// Deletes one list. A peer may refuse with a service error instead of a
+    /// count; one that says there is no such list counts as
+    /// [`Deletion::NotFound`].
     pub async fn delete_list(&self, name: &ObjectName) -> Result<Deletion, MmsError> {
         let request = delete_request(std::slice::from_ref(name));
-        let count = parse_delete_response(&self.request(request).await?)?;
+        let answer = match self.request(request).await {
+            Err(MmsError::Service(error)) if says_no_such_object(error) => {
+                return Ok(Deletion::NotFound);
+            }
+            answer => answer?,
+        };
+        let count = parse_delete_response(&answer)?;
+        // We named one list. A count beyond that would mean that something
+        // else was deleted, which must not pass as success.
+        if count.matched > 1 || count.deleted > count.matched {
+            return Err(MmsError::Protocol(format!(
+                "one list was to be deleted: {} matched, {} deleted",
+                count.matched, count.deleted
+            )));
+        }
         Ok(if count.deleted > 0 {
             Deletion::Deleted
         } else if count.matched > 0 {

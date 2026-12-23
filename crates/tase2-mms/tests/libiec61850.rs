@@ -7,7 +7,6 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use tase2_ber::Oid;
-use tase2_mms::MmsError;
 use tase2_mms::connection::{self, Options};
 use tase2_mms::data::{Data, Float};
 use tase2_mms::identify::{self, Identity};
@@ -18,6 +17,7 @@ use tase2_mms::partner;
 use tase2_mms::pdu::Pdu;
 use tase2_mms::variable::{DataAccessError, ObjectName, TypeSpec};
 use tase2_mms::variable_list::Deletion;
+use tase2_mms::{MmsError, ServiceError};
 use tase2_osi::association::{Association, AssociationConfig, OsiAddress, Received};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
@@ -203,14 +203,24 @@ async fn a_list_is_defined_read_and_deleted_on_their_server() {
         "{values:?}"
     );
 
-    // The name is taken, and a member that does not exist is not accepted.
+    // The name is taken, and a member that does not exist is not accepted. The
+    // errors tell the two apart: of definitions, "object exists" and "object
+    // undefined".
     let again = handle.define_list(&list, &members).await;
-    assert!(matches!(again, Err(MmsError::Service(_))), "{again:?}");
+    let exists = ServiceError { class: 2, code: 5 };
+    assert!(
+        matches!(&again, Err(MmsError::Service(error)) if *error == exists),
+        "{again:?}"
+    );
     let missing = [item("GGIO1$ST$NoSuchThing$stVal")];
     let refused = handle
         .define_list(&item("LLN0$TieGate_other"), &missing)
         .await;
-    assert!(matches!(refused, Err(MmsError::Service(_))), "{refused:?}");
+    let undefined = ServiceError { class: 2, code: 1 };
+    assert!(
+        matches!(&refused, Err(MmsError::Service(error)) if *error == undefined),
+        "{refused:?}"
+    );
 
     assert_eq!(handle.delete_list(&list).await.unwrap(), Deletion::Deleted);
     assert_eq!(handle.delete_list(&list).await.unwrap(), Deletion::NotFound);

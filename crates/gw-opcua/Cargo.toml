@@ -8,9 +8,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-opcua = { workspace = true, features = ["server"] }
+gw-core = { path = "../gw-core" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
-# So far only the checks and the example use it. The client is for tests only.
+# The client is for tests only.
 async-opcua = { workspace = true, features = ["server", "client"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 

@@ -877,7 +877,10 @@ name = "gw-opcua"
 version = "0.1.0"
 dependencies = [
  "async-opcua",
+ "gw-core",
+ "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -84,6 +84,10 @@ changed.
 - **The namespace of the points must differ from the application URI.** The
   library keeps the application URI as a namespace of its own; nodes put there
   can be neither followed nor written (`Bad_ServiceUnsupported`).
+- **A status without a value is dropped.** The node then reads as good. A point
+  that has no value gets an empty one (`Variant::Empty`) beside its status.
+- **A certificate or key the server cannot read is only logged.** It would then
+  run with fewer users than configured, so `gw-opcua` checks them itself.
 - **A new source time alone is not reported.** This is OPC UA's default data
   change filter: value or status must change. A client that wants every time
   asks for it in its filter.
@@ -100,6 +104,13 @@ changed.
 
 ## Risks
 
+- **A stranger can make the server's memory grow** without logging in: over
+  the unsecured channel it asks for the endpoints again and again and reads no
+  answer. The library queues the answers without a limit; 40,000 of them took
+  about 130 MB (Windows). Until that is changed in the library, a firewall has
+  to decide who reaches the port.
+- The server's own certificate, made at the first start, **lasts 365 days and
+  is not renewed** (T-42).
 - Before 1.0, with two listed authors.
 - Its decoders read untrusted network input. We have not fuzzed them; their
   size limits are its defaults.

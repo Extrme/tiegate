@@ -12,6 +12,7 @@ async-opcua = { workspace = true, features = ["server"] }
 gw-core = { path = "../gw-core" }
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 # The client is for tests only.

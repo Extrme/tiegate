@@ -880,6 +880,7 @@ dependencies = [
  "gw-core",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

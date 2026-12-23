@@ -3,20 +3,26 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gw_core::config::Point;
-use opcua::crypto::{CertificateStore, SecurityPolicy};
+use opcua::crypto::{ApplicationCertificateKind, CertificateStore, SecurityPolicy};
 use opcua::server::diagnostics::NamespaceMetadata;
 use opcua::server::node_manager::memory::{SimpleNodeManager, simple_node_manager};
 use opcua::server::{ServerBuilder, ServerHandle, ServerUserToken};
 use opcua::types::MessageSecurityMode;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tracing::error;
 
 use crate::nodes::{self, NAMESPACE};
 
 /// Must differ from [`NAMESPACE`], which the library would else take over.
 const APPLICATION: &str = "urn:tiegate:gateway";
+
+/// How long the connections get to take leave when the server stops.
+const CLOSING: Duration = Duration::from_secs(2);
 
 const POLICIES: [SecurityPolicy; 2] = [
     SecurityPolicy::Basic256Sha256,
@@ -47,8 +53,10 @@ pub enum Error {
         address: SocketAddr,
         source: std::io::Error,
     },
-    #[error("the certificate of the server under {0} cannot be made or read")]
+    #[error("the certificate and key of the server under {0} cannot be made or used")]
     Certificate(PathBuf),
+    #[error("{0} cannot be the host: give a name or an IPv4 address")]
+    Host(String),
     #[error("the server cannot be set up: {0}")]
     Build(String),
 }
@@ -57,7 +65,7 @@ pub enum Error {
 pub struct Server {
     handle: ServerHandle,
     address: SocketAddr,
-    task: Option<JoinHandle<Result<(), String>>>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl Server {
@@ -75,6 +83,10 @@ impl Server {
             .find(|path| CertificateStore::read_cert(path).is_err())
         {
             return Err(Error::UserCertificate(path.clone()));
+        }
+        // No client of the library gets in by an IPv6 address.
+        if settings.host.contains(':') {
+            return Err(Error::Host(settings.host));
         }
         let listen_error = |source| Error::Listen {
             address: settings.listen,
@@ -115,7 +127,12 @@ impl Server {
         }
         let (server, handle) = builder.build().map_err(Error::Build)?;
 
-        if CertificateStore::read_cert(&settings.pki.join("own/cert.der")).is_err() {
+        // As the server itself reads them: both there, and belonging together.
+        let own = &handle.info().certificate_store;
+        if own
+            .read_own_key_pair(ApplicationCertificateKind::RSA)
+            .is_err()
+        {
             return Err(Error::Certificate(settings.pki));
         }
         let manager = handle
@@ -127,10 +144,16 @@ impl Server {
             .ok_or_else(|| Error::Build("the namespace is missing".to_owned()))?;
         nodes::add(&mut manager.address_space().write(), index, points);
 
+        let running = server.run_with(listener);
+        let task = tokio::spawn(async move {
+            if let Err(error) = running.await {
+                error!(%error, "the OPC UA server has ended");
+            }
+        });
         Ok(Self {
             handle,
             address,
-            task: Some(tokio::spawn(server.run_with(listener))),
+            task: Some(task),
         })
     }
 
@@ -139,12 +162,16 @@ impl Server {
         self.address
     }
 
-    /// Ends the server and waits until it is gone.
+    /// Ends the server. Once this returns, the port is free.
     pub async fn stop(mut self) {
         self.handle.cancel();
-        if let Some(task) = self.task.take() {
-            // What it ended with is in its log.
-            let _ = task.await;
+        if let Some(mut task) = self.task.take() {
+            // The library waits for every connection to have sent what it has
+            // to send, which a client that does not read can put off for ever.
+            if timeout(CLOSING, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }
@@ -152,5 +179,8 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.handle.cancel();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }

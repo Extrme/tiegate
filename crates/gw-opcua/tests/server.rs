@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gw_core::config::{Point, PointKind};
 use gw_core::point::PointId;
@@ -17,6 +18,9 @@ use opcua::types::{
     LocalizedText, MessageSecurityMode, NodeClass, NodeId, ReadValueId, ReferenceTypeId,
     StatusCode, TimestampsToReturn, Variant, WriteValue,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
 
 use common::*;
 
@@ -292,4 +296,112 @@ async fn a_server_nobody_could_use_does_not_start() {
     // A certificate that is not there.
     let refused = Server::start(settings(&folder, listen), &points()).await;
     assert!(matches!(refused, Err(Error::UserCertificate(_))));
+
+    certificate(&folder, "operator");
+    let mut by_address = settings(&folder, listen);
+    by_address.host = "::1".to_owned();
+    let refused = Server::start(by_address, &points()).await;
+    assert!(matches!(refused, Err(Error::Host(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_its_own_key_does_not_start() {
+    let folder = folder("key");
+    certificate(&folder, "operator");
+    start(&folder, "127.0.0.1:0", &points()).await.stop().await;
+    let key = folder.join("server/private/private.pem");
+    let listen = "127.0.0.1:0".parse().unwrap();
+
+    // Somebody else's key.
+    std::fs::copy(folder.join("operator.pem"), &key).unwrap();
+    let refused = Server::start(settings(&folder, listen), &points()).await;
+    assert!(matches!(refused, Err(Error::Certificate(_))));
+
+    std::fs::remove_file(&key).unwrap();
+    let refused = Server::start(settings(&folder, listen), &points()).await;
+    assert!(matches!(refused, Err(Error::Certificate(_))));
+}
+
+/// A string as OPC UA puts it on the wire.
+fn text(to: &mut Vec<u8>, text: &str) {
+    to.extend(u32::try_from(text.len()).unwrap().to_le_bytes());
+    to.extend(text.as_bytes());
+}
+
+/// The header of a request, saying nothing in particular.
+fn request_header(to: &mut Vec<u8>) {
+    to.extend([0, 0]); // No authentication token.
+    to.extend(0_i64.to_le_bytes()); // Time.
+    to.extend(1_u32.to_le_bytes()); // Handle.
+    to.extend(0_u32.to_le_bytes()); // Diagnostics.
+    to.extend((-1_i32).to_le_bytes()); // No audit entry.
+    to.extend(0_u32.to_le_bytes()); // Timeout.
+    to.extend([0, 0, 0]); // Nothing further.
+}
+
+fn message(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let size = u32::try_from(body.len()).unwrap() + 8;
+    [kind.as_slice(), &size.to_le_bytes(), body].concat()
+}
+
+/// A client that opens the channel everybody may open, to ask for the
+/// endpoints, asks a great many times and reads none of the answers.
+async fn stalled_stranger(address: SocketAddr) -> TcpStream {
+    let url = format!("opc.tcp://{address}/");
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let mut hello = Vec::new();
+    for number in [0_u32, 65_535, 65_535, 0, 0] {
+        hello.extend(number.to_le_bytes());
+    }
+    text(&mut hello, &url);
+    stream.write_all(&message(b"HELF", &hello)).await.unwrap();
+    let mut answer = [0_u8; 4096];
+    assert!(stream.read(&mut answer).await.unwrap() > 0);
+
+    let mut open = 0_u32.to_le_bytes().to_vec();
+    text(&mut open, "http://opcfoundation.org/UA/SecurityPolicy#None");
+    open.extend([-1_i32, -1].map(i32::to_le_bytes).concat()); // No certificates.
+    open.extend([1_u32, 1].map(u32::to_le_bytes).concat()); // Numbers.
+    open.extend([1, 0, 0xbe, 1]); // OpenSecureChannelRequest.
+    request_header(&mut open);
+    for number in [0_u32, 0, 1] {
+        open.extend(number.to_le_bytes()); // Version, issue, unsecured.
+    }
+    open.extend((-1_i32).to_le_bytes()); // No nonce.
+    open.extend(3_600_000_u32.to_le_bytes());
+    stream.write_all(&message(b"OPNF", &open)).await.unwrap();
+    assert!(stream.read(&mut answer).await.unwrap() > 12);
+    let channel: [u8; 4] = answer[8..12].try_into().unwrap();
+
+    for number in 2..20_000_u32 {
+        let mut request = channel.to_vec();
+        request.extend([1, number, number].map(u32::to_le_bytes).concat());
+        request.extend([1, 0, 0xac, 1]); // GetEndpointsRequest.
+        request_header(&mut request);
+        text(&mut request, &url);
+        request.extend([-1_i32, -1].map(i32::to_le_bytes).concat());
+        let request = message(b"MSGF", &request);
+        let writing = stream.write_all(&request);
+        if !matches!(timeout(Duration::from_secs(5), writing).await, Ok(Ok(()))) {
+            break;
+        }
+    }
+    stream
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_does_not_read_cannot_keep_the_server_from_stopping() {
+    let folder = folder("stalled");
+    certificate(&folder, "operator");
+    let server = start(&folder, "127.0.0.1:0", &points()).await;
+    let address = server.address();
+    let _stranger = stalled_stranger(address).await;
+
+    timeout(Duration::from_secs(20), server.stop())
+        .await
+        .expect("the server stops");
+    start(&folder, &address.to_string(), &points())
+        .await
+        .stop()
+        .await;
 }

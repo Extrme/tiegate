@@ -104,6 +104,13 @@ changed.
 
 ## Risks
 
+- **A stranger can make the server's memory grow** without logging in: over
+  the unsecured channel it asks for the endpoints again and again and reads no
+  answer. The library queues the answers without a limit; 40,000 of them took
+  about 130 MB (Windows). Until that is changed in the library, a firewall has
+  to decide who reaches the port.
+- The server's own certificate, made at the first start, **lasts 365 days and
+  is not renewed** (T-42).
 - Before 1.0, with two listed authors.
 - Its decoders read untrusted network input. We have not fuzzed them; their
   size limits are its defaults.

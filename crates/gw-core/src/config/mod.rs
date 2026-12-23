@@ -1,0 +1,202 @@
+//! The configuration of the gateway: a TOML file with the partners and a CSV
+//! file with the points. [`load`] reads both and either gives a configuration
+//! that can be started or every problem it found. `gatewayd check` and the
+//! start of the gateway both go through it.
+//!
+//! Private keys and passwords are named by path, never written into the
+//! files.
+
+mod partners;
+mod points;
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tase2_osi::association::OsiAddress;
+
+use crate::point::PointId;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub partners: Vec<Partner>,
+    pub points: Vec<Point>,
+}
+
+/// One partner control centre and what we have agreed with it.
+#[derive(Debug, Clone)]
+pub struct Partner {
+    /// Our name for it, used in the point list and in what we publish.
+    pub name: String,
+    pub version: Tase2Version,
+    pub bilateral_table_id: String,
+    /// Who opens the TCP connection; it does not say who is the client.
+    pub endpoint: Endpoint,
+    pub local: OsiAddress,
+    pub remote: OsiAddress,
+    pub security: Security,
+    pub limits: PartnerLimits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tase2Version {
+    V1996_08,
+    V2000_08,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// We connect to this host and port.
+    Connect(String),
+    /// We wait for the partner here.
+    Listen(SocketAddr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Security {
+    /// The paths of PEM files.
+    Tls {
+        certificate: PathBuf,
+        key: PathBuf,
+        ca: PathBuf,
+    },
+    /// Switched on by hand, and warned about at every start.
+    Plain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartnerLimits {
+    pub connect_timeout: Duration,
+    /// For everything from the connection to the first values.
+    pub setup_timeout: Duration,
+    pub request_timeout: Duration,
+    pub keepalive: Duration,
+    /// The first wait before connecting again; it doubles up to the longest.
+    pub backoff_first: Duration,
+    pub backoff_longest: Duration,
+    pub max_message: usize,
+    pub max_outstanding: u16,
+}
+
+impl Default for PartnerLimits {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            setup_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(10),
+            keepalive: Duration::from_secs(30),
+            backoff_first: Duration::from_secs(1),
+            backoff_longest: Duration::from_secs(60),
+            max_message: 64 * 1024,
+            max_outstanding: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Point {
+    pub id: PointId,
+    pub kind: PointKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointKind {
+    Real,
+    Discrete,
+    State,
+}
+
+impl Config {
+    /// What is allowed but should be said at every start.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for partner in &self.partners {
+            if partner.security == Security::Plain {
+                warnings.push(format!(
+                    "partner {}: TASE.2 runs without TLS, neither encrypted nor authenticated",
+                    partner.name
+                ));
+            }
+            if !self.points.iter().any(|p| p.id.partner() == partner.name) {
+                warnings.push(format!("partner {}: no points", partner.name));
+            }
+        }
+        warnings
+    }
+}
+
+/// One thing that is wrong, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub file: PathBuf,
+    pub line: Option<u64>,
+    pub message: String,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:", self.file.display())?;
+        if let Some(line) = self.line {
+            write!(f, "{line}:")?;
+        }
+        write!(f, " {}", self.message)
+    }
+}
+
+/// The problems of one file, collected while it is read.
+struct Problems {
+    file: PathBuf,
+    found: Vec<Problem>,
+}
+
+impl Problems {
+    fn new(file: &Path) -> Self {
+        Self {
+            file: file.to_owned(),
+            found: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, line: Option<u64>, message: impl Into<String>) {
+        self.found.push(Problem {
+            file: self.file.clone(),
+            line,
+            message: message.into(),
+        });
+    }
+}
+
+/// Reads the configuration at `path` and the point list it names. Paths in it
+/// are relative to its folder. Nothing is connected to.
+pub fn load(path: &Path) -> Result<Config, Vec<Problem>> {
+    let mut problems = Problems::new(path);
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            problems.add(None, format!("cannot be read: {error}"));
+            return Err(problems.found);
+        }
+    };
+    let file = partners::read(&text, folder, &mut problems);
+    let mut found = problems.found;
+
+    let mut points = Vec::new();
+    if let Some(list) = &file.point_list {
+        let path = folder.join(list);
+        let mut problems = Problems::new(&path);
+        let partners = file.all_named.then_some(file.partner_names.as_slice());
+        points = points::read(&path, partners, &mut problems);
+        found.append(&mut problems.found);
+    }
+
+    if found.is_empty() {
+        Ok(Config {
+            partners: file.partners,
+            points,
+        })
+    } else {
+        Err(found)
+    }
+}

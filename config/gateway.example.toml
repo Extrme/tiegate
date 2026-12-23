@@ -1,0 +1,52 @@
+# Example configuration of TieGate with invented values. Copy it to local/,
+# which git ignores, and check it with:
+#
+#     gatewayd check --config local/gateway.toml
+#
+# Paths are relative to the folder of this file. Private keys are named by
+# path and never written here.
+
+# The point list: partner, domain, name, type (real, discrete or state).
+points = "points.example.csv"
+
+[[partner]]
+name = "north"
+tase2_version = "2000-08"              # or "1996-08"
+bilateral_table_id = "TABLE_1"
+connect = "192.0.2.10:102"             # or listen = "0.0.0.0:102"
+
+# Without TLS: nothing is encrypted and nobody is authenticated. For a test
+# bench only; every start warns about it. Otherwise remove this line and give
+# the files under [partner.tls].
+insecure_without_tls = true
+
+# [partner.tls]
+# certificate = "certs/gateway.pem"
+# key = "certs/gateway.key"
+# ca = "certs/partner-ca.pem"
+
+# How the two sides are named. Selectors are hex.
+[partner.local]
+ap_title = "1.3.9999.1"
+ae_qualifier = 12
+t_selector = "0001"
+s_selector = "0001"
+p_selector = "00000001"
+
+[partner.remote]
+ap_title = "1.3.9999.2"
+ae_qualifier = 12
+t_selector = "0001"
+s_selector = "0001"
+p_selector = "00000001"
+
+# Every limit has a default; these are the defaults.
+[partner.limits]
+connect_timeout_s = 10
+setup_timeout_s = 10
+request_timeout_s = 10
+keepalive_s = 30
+backoff_first_s = 1
+backoff_longest_s = 60
+max_message = 65536
+max_outstanding = 5

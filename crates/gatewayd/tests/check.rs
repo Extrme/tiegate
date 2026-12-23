@@ -1,0 +1,63 @@
+//! The binary itself: what `check` rejects, `run` refuses too.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// A folder of its own for one test, with the files given.
+fn folder(test: &str, files: &[(&str, &str)]) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+    std::fs::create_dir_all(&folder).unwrap();
+    for (name, content) in files {
+        std::fs::write(folder.join(name), content).unwrap();
+    }
+    folder
+}
+
+fn gatewayd(command: &str, folder: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_gatewayd"))
+        .arg(command)
+        .arg("--config")
+        .arg(folder.join("gateway.toml"))
+        .output()
+        .unwrap()
+}
+
+const POINTS: &str = "partner,domain,name,type\nnorth,D,voltage,real\n";
+
+const GOOD: &str = r#"points = "points.csv"
+
+[[partner]]
+name = "north"
+tase2_version = "2000-08"
+bilateral_table_id = "TABLE_1"
+connect = "192.0.2.10:102"
+insecure_without_tls = true
+"#;
+
+#[test]
+fn a_good_configuration_passes_and_is_warned_about() {
+    let folder = folder("good", &[("gateway.toml", GOOD), ("points.csv", POINTS)]);
+    let check = gatewayd("check", &folder);
+    let out = String::from_utf8_lossy(&check.stdout);
+    let errors = String::from_utf8_lossy(&check.stderr);
+    assert!(check.status.success(), "{errors}");
+    assert!(out.contains("1 partner(s), 1 point(s)"), "{out}");
+    // Without TLS every start says so.
+    for output in [check.clone(), gatewayd("run", &folder)] {
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(errors.contains("without TLS"), "{errors}");
+    }
+}
+
+#[test]
+fn what_check_rejects_is_not_run() {
+    let broken = GOOD.replace("TABLE_1", "");
+    let folder = folder("bad", &[("gateway.toml", &broken), ("points.csv", POINTS)]);
+    let check = gatewayd("check", &folder);
+    let run = gatewayd("run", &folder);
+    assert_eq!(check.status.code(), Some(1));
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(run.stderr, check.stderr);
+    let errors = String::from_utf8_lossy(&check.stderr);
+    assert!(errors.contains("gateway.toml:6:"), "{errors}");
+}

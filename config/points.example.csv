@@ -1,0 +1,4 @@
+partner,domain,name,type
+north,EXAMPLE,busbar1_voltage,real
+north,EXAMPLE,transformer1_tap,discrete
+north,EXAMPLE,breaker1_position,state

@@ -10,6 +10,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+# Before version 1.0, so pinned exactly (docs/opcua.md).
+async-opcua = { version = "=0.20.1", default-features = false }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 csv = "1.4"

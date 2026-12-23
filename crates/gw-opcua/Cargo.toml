@@ -9,5 +9,10 @@ publish.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+# So far only the checks and the example use it. The client is for tests only.
+async-opcua = { workspace = true, features = ["server", "client"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+
 [lints]
 workspace = true

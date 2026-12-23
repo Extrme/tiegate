@@ -55,3 +55,10 @@ path = "fuzz_targets/presentation.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "acse"
+path = "fuzz_targets/acse.rs"
+test = false
+doc = false
+bench = false

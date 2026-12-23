@@ -30,6 +30,10 @@ pub enum OsiError {
     Tpkt(#[from] TpktError),
     #[error("layer={layer} refused: {reason}")]
     Refused { layer: Layer, reason: String },
+    /// Refused by ACSE, with an answer of the layer above attached that says
+    /// more.
+    #[error("layer=ACSE refused: {reason}")]
+    Rejected { reason: String, response: Vec<u8> },
     #[error("layer={layer} protocol error: {detail}")]
     Protocol { layer: Layer, detail: String },
     #[error("layer={layer} aborted: {detail}")]

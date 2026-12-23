@@ -1,0 +1,204 @@
+//! The MMS services against libIEC61850's example server and client, running as
+//! separate programs. Ignored unless asked for; see
+//! `scripts/build-libiec61850.sh`.
+
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use tase2_ber::Oid;
+use tase2_mms::identify::{self, Identity};
+use tase2_mms::initiate::{Limits, service};
+use tase2_mms::link::{self, Link};
+use tase2_mms::partner;
+use tase2_mms::pdu::Pdu;
+use tase2_osi::association::{Association, AssociationConfig, OsiAddress, Received};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{sleep, timeout};
+
+/// Longest we wait for the server in any one step.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The names libIEC61850's programs use unless told otherwise.
+fn address(ap_title: &[u32]) -> OsiAddress {
+    OsiAddress {
+        ap_title: Some(Oid::new(ap_title).unwrap()),
+        ae_qualifier: Some(12),
+        ..OsiAddress::default()
+    }
+}
+
+fn called_config() -> AssociationConfig {
+    AssociationConfig {
+        local: address(&[1, 1, 1, 999, 1]),
+        remote: address(&[1, 1, 1, 999]),
+        ..AssociationConfig::default()
+    }
+}
+
+/// A program of libIEC61850 that is stopped when the test ends, however it ends.
+struct Server {
+    process: Child,
+    port: u16,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Server {
+    async fn start() -> Self {
+        let directory = std::env::var_os("LIBIEC61850_DIR")
+            .expect("LIBIEC61850_DIR is not set, see scripts/build-libiec61850.sh");
+        let program = PathBuf::from(directory)
+            .join("examples/server_example_basic_io/server_example_basic_io");
+        let port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let process = Command::new(program)
+            .arg(port.to_string())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("the example server does not start");
+        Self { process, port }
+    }
+
+    async fn associate(&self) -> Link<TcpStream> {
+        let mut stream = None;
+        for _ in 0..100 {
+            if let Ok(connected) = TcpStream::connect(("127.0.0.1", self.port)).await {
+                stream = Some(connected);
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        let config = AssociationConfig {
+            local: address(&[1, 1, 1, 999]),
+            remote: address(&[1, 1, 1, 999, 1]),
+            ..AssociationConfig::default()
+        };
+        timeout(
+            PATIENCE,
+            link::connect(
+                stream.expect("the example server does not listen"),
+                &config,
+                &Limits::default(),
+            ),
+        )
+        .await
+        .expect("no answer")
+        .expect("association")
+    }
+}
+
+async fn exchange(link: &mut Link<TcpStream>, request: Pdu) -> Pdu {
+    link.association.send(&request.encode()).await.unwrap();
+    let received = timeout(PATIENCE, link.association.recv())
+        .await
+        .expect("silence")
+        .unwrap();
+    let Received::Data(answer) = received else {
+        panic!("{received:?}");
+    };
+    Pdu::decode(&answer).unwrap()
+}
+
+/// The other direction: their asynchronous example client connects to us, asks
+/// for things we do not offer, concludes and releases.
+#[tokio::test]
+#[ignore = "needs libIEC61850"]
+async fn their_client_gets_a_clean_answer_to_everything() {
+    let directory = std::env::var_os("LIBIEC61850_DIR")
+        .expect("LIBIEC61850_DIR is not set, see scripts/build-libiec61850.sh");
+    let program = PathBuf::from(directory)
+        .join("examples/iec61850_client_example_async/client_example_async");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _client = Server {
+        process: Command::new(program)
+            .args(["127.0.0.1", &port.to_string()])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("the client does not start"),
+        port,
+    };
+    let (stream, _) = timeout(PATIENCE, listener.accept())
+        .await
+        .expect("the client does not connect")
+        .unwrap();
+    let incoming = timeout(PATIENCE, Association::accept(stream, &called_config()))
+        .await
+        .expect("no request")
+        .unwrap();
+    let mut link = link::accept(incoming, &Limits::default()).await.unwrap();
+
+    let identity = Identity {
+        vendor: "TieGate".to_owned(),
+        model: "test".to_owned(),
+        revision: "0".to_owned(),
+    };
+    let (mut rejected, mut concluded) = (0, false);
+    loop {
+        match timeout(PATIENCE, link.association.recv())
+            .await
+            .expect("silence")
+            .unwrap()
+        {
+            Received::Data(bytes) => {
+                let request = Pdu::decode(&bytes).expect("a request we cannot read");
+                let answer = partner::answer(&request, &identity).expect("a request");
+                rejected += usize::from(matches!(answer, Pdu::Reject { .. }));
+                concluded |= request == Pdu::ConcludeRequest;
+                link.association.send(&answer.encode()).await.unwrap();
+            }
+            Received::ReleaseRequest => {
+                link.association.release_response().await.unwrap();
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(rejected > 0 && concluded, "{rejected} {concluded}");
+}
+
+#[tokio::test]
+#[ignore = "needs libIEC61850"]
+async fn their_server_is_associated_identified_and_concluded() {
+    let server = Server::start().await;
+    let mut link = server.associate().await;
+    let agreed = &link.negotiated;
+    assert!((1..=5).contains(&agreed.max_outstanding), "{agreed:?}");
+    assert!(agreed.max_message <= 64 * 1024, "{agreed:?}");
+    assert!(agreed.peer_services.get(service::READ), "{agreed:?}");
+
+    let request = Pdu::ConfirmedRequest {
+        invoke_id: 300,
+        modifiers: false,
+        service: identify::request(),
+    };
+    let Pdu::ConfirmedResponse { invoke_id, service } = exchange(&mut link, request).await else {
+        panic!("no identify answer");
+    };
+    assert_eq!(invoke_id, 300);
+    let identity = Identity::from_response(&service).unwrap();
+    assert!(!identity.vendor.is_empty(), "{identity:?}");
+
+    assert_eq!(
+        exchange(&mut link, Pdu::ConcludeRequest).await,
+        Pdu::ConcludeResponse
+    );
+    link.association.release_request().await.unwrap();
+    assert_eq!(
+        timeout(PATIENCE, link.association.recv())
+            .await
+            .expect("silence")
+            .unwrap(),
+        Received::ReleaseResponse
+    );
+}

@@ -164,14 +164,14 @@ impl Pdu {
     /// Whether `message`, readable or not, is an unconfirmed message such as a
     /// report.
     pub(crate) fn is_unconfirmed(message: &[u8]) -> bool {
-        Reader::new(message)
+        Reader::with_max_depth(message, MESSAGE_DEPTH)
             .read()
             .is_ok_and(|pdu| pdu.tag == outer(UNCONFIRMED))
     }
 
     /// The invoke id of a response or error whose rest cannot be read.
     pub(crate) fn answered_id(message: &[u8]) -> Option<u32> {
-        let pdu = Reader::new(message).read().ok()?;
+        let pdu = Reader::with_max_depth(message, MESSAGE_DEPTH).read().ok()?;
         let tag = if pdu.tag == outer(CONFIRMED_RESPONSE) {
             Tag::INTEGER
         } else if pdu.tag == outer(CONFIRMED_ERROR) {

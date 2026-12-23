@@ -1,0 +1,13 @@
+[package]
+name = "tase2-ber"
+description = "BER reader and writer with hard limits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

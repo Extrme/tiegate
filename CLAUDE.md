@@ -6,7 +6,7 @@ TieGate reads data from a partner control centre over **TASE.2 / ICCP (IEC 60870
 
 Plans and tasks live in **AmperFlow** (product *TieGate*, projects 1 to 5). Read the task and its feature before you start: they hold defaults, edge cases and the "Done when" line, which are not repeated here.
 
-**Status:** no code yet. The Cargo workspace is T-7, CI is T-8. Commands and crates below describe the planned state; update this file when reality differs.
+**Status:** the Cargo workspace exists (T-7), the crates are being filled task by task. Parts of the commands and crates below describe the planned state; update this file when reality differs.
 
 ## Working rules
 

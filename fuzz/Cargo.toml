@@ -1,0 +1,43 @@
+[package]
+name = "tiegate-fuzz"
+description = "Fuzz targets for every decoder"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# A workspace of its own: fuzzing needs a nightly toolchain and builds libFuzzer,
+# which is C++. Neither belongs in the gateway or in its `cargo deny` check.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tase2-ber = { path = "../crates/tase2-ber" }
+tase2-osi = { path = "../crates/tase2-osi" }
+tokio = { version = "1", features = ["io-util", "rt"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+bytes = "1"
+
+[[bin]]
+name = "ber"
+path = "fuzz_targets/ber.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tpkt"
+path = "fuzz_targets/tpkt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cotp"
+path = "fuzz_targets/cotp.rs"
+test = false
+doc = false
+bench = false

@@ -65,6 +65,38 @@ place. Nothing marks what was dropped.
 For an exact behaviour independent of the client, the library would have to be
 changed.
 
+## What a client sees (T-41)
+
+The mapping is a proposal, to be agreed with the operators of the OPC UA
+clients.
+
+| Partner | Status code |
+|---|---|
+| VALID, TELEMETERED or CALCULATED | `Good` |
+| VALID, ENTERED | `Good_LocalOverride` |
+| VALID, ESTIMATED | `Uncertain` |
+| HELD | `Uncertain_LastUsableValue` |
+| SUSPECT | `Uncertain` |
+| NOTVALID | `Bad` |
+| Connection lost | `Bad_NoCommunication` |
+| Point missing at the partner | `Bad_ConfigurationError` |
+
+A status code does not tell all of the quality apart, so each point has a
+property `Quality`, text such as `VALID, CALCULATED`, followed where it applies
+by `NORMAL_VALUE`, `TIME_INVALID` and `TIME_AHEAD`.
+
+A value has **no source time**:
+
+- when the partner does not vouch for its time,
+- when the connection is lost or the point is missing: that is our finding,
+  and with the old time a historian would file it over the good value,
+- when the partner's time is more than 1 s ahead of the gateway's clock
+  (`TIME_AHEAD`): a sampling client would else see nothing new until the
+  gateway's clock had passed it.
+
+To see **every change of a state point**, a client asks for a sampling interval
+of 0 and a queue (at most 10).
+
 ## Missing, to be built by us
 
 - **Certificate trust** is per file. No chain to a CA is followed and no

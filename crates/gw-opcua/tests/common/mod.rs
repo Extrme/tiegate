@@ -111,8 +111,9 @@ pub fn trust_rejected(pki: &Path) -> usize {
 
 pub type Values = mpsc::UnboundedReceiver<(NodeId, DataValue)>;
 
-/// Follows `nodes`, one subscription for each thousand.
-pub async fn follow(session: &Session, nodes: &[NodeId], queue: u32) -> Values {
+/// Follows `nodes`, one subscription for each thousand, asking for samples
+/// every `sampling` milliseconds or, with 0, for every value.
+pub async fn follow(session: &Session, nodes: &[NodeId], queue: u32, sampling: f64) -> Values {
     let (sender, receiver) = mpsc::unbounded_channel();
     for nodes in nodes.chunks(1000) {
         let sender = sender.clone();
@@ -135,7 +136,7 @@ pub async fn follow(session: &Session, nodes: &[NodeId], queue: u32) -> Values {
                 },
                 monitoring_mode: MonitoringMode::Reporting,
                 requested_parameters: MonitoringParameters {
-                    sampling_interval: 0.0,
+                    sampling_interval: sampling,
                     queue_size: queue,
                     discard_oldest: true,
                     ..Default::default()

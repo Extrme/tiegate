@@ -3,9 +3,11 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gw_core::config::Point;
+use gw_core::image::Subscription;
 use opcua::crypto::{ApplicationCertificateKind, CertificateStore, SecurityPolicy};
 use opcua::server::diagnostics::NamespaceMetadata;
 use opcua::server::node_manager::memory::{SimpleNodeManager, simple_node_manager};
@@ -66,6 +68,10 @@ pub struct Server {
     handle: ServerHandle,
     address: SocketAddr,
     task: Option<JoinHandle<()>>,
+    manager: Arc<SimpleNodeManager>,
+    /// Of our namespace.
+    index: u16,
+    feed: Option<JoinHandle<()>>,
 }
 
 impl Server {
@@ -121,6 +127,8 @@ impl Server {
             builder = builder.add_user_token(user.clone(), token);
         }
         let users: Vec<&str> = users.iter().map(String::as_str).collect();
+        // Else a client that asks for every value gets samples (docs/opcua.md).
+        builder.limits_mut().subscriptions.min_sampling_interval_ms = 0.0;
         for policy in POLICIES {
             let mode = MessageSecurityMode::SignAndEncrypt;
             builder = builder.add_endpoint(policy.to_str(), ("/", policy, mode, users.as_slice()));
@@ -154,12 +162,32 @@ impl Server {
             handle,
             address,
             task: Some(task),
+            manager,
+            index,
+            feed: None,
         })
     }
 
     /// Where it listens.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Serves what `subscription` delivers from now on, until the next call or
+    /// the end of the server.
+    pub fn follow(&mut self, mut subscription: Subscription) {
+        let manager = Arc::clone(&self.manager);
+        let subscriptions = Arc::clone(self.handle.subscriptions());
+        let index = self.index;
+        let feed = tokio::spawn(async move {
+            while let Some(states) = subscription.recv_all().await {
+                let mut space = manager.address_space().write();
+                nodes::publish(&mut space, &subscriptions, index, &states);
+            }
+        });
+        if let Some(before) = self.feed.replace(feed) {
+            before.abort();
+        }
     }
 
     /// Ends the server. Once this returns, the port is free.
@@ -179,7 +207,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.handle.cancel();
-        if let Some(task) = &self.task {
+        for task in [&self.task, &self.feed].into_iter().flatten() {
             task.abort();
         }
     }

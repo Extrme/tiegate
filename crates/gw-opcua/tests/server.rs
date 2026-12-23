@@ -246,7 +246,7 @@ async fn subscriptions_keep_working_after_a_restart_with_another_point_list() {
         .iter()
         .map(|point| NodeId::new(index_before, identifier(&point.id)))
         .collect();
-    let mut values = follow(&session, &nodes, 1).await;
+    let mut values = follow(&session, &nodes, 1, 0.0).await;
     for _ in &nodes {
         next(&mut values).await;
     }

@@ -452,6 +452,37 @@ impl Subscription {
         }
     }
 
+    /// Everything that waits, taken in one step, so that what the image
+    /// published in one step is in it completely or not at all. Waits until
+    /// there is something; `None` once the image is gone and nothing waits.
+    pub async fn recv_all(&mut self) -> Option<Vec<PointState>> {
+        loop {
+            // Read before taking: what was published before the image went is
+            // then in the taking.
+            let closed = lock(&self.queue.waiting).closed;
+            let states = self.take();
+            if !states.is_empty() {
+                return Some(states);
+            }
+            if closed {
+                return None;
+            }
+            self.queue.ready.notified().await;
+        }
+    }
+
+    fn take(&mut self) -> Vec<PointState> {
+        let mut waiting = lock(&self.queue.waiting);
+        let states = std::iter::from_fn(|| waiting.pop()).collect();
+        let lost = waiting.alarm();
+        drop(waiting);
+        if let Some(lost) = lost {
+            let queue = Arc::clone(&self.queue);
+            Alarm { queue, lost }.log();
+        }
+        states
+    }
+
     pub fn overload(&self) -> Overload {
         let waiting = lock(&self.queue.waiting);
         Overload {

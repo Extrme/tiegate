@@ -12,6 +12,7 @@ use tase2_mms::data::{Data, Float};
 use tase2_mms::identify::{self, Identity};
 use tase2_mms::initiate::{Limits, service};
 use tase2_mms::link::{self, Link};
+use tase2_mms::name_list::{NameClass, Scope};
 use tase2_mms::partner;
 use tase2_mms::pdu::Pdu;
 use tase2_mms::variable::{DataAccessError, ObjectName, TypeSpec};
@@ -73,6 +74,10 @@ impl Server {
     }
 
     async fn associate(&self) -> Link<TcpStream> {
+        self.associate_with(Limits::default()).await
+    }
+
+    async fn associate_with(&self, limits: Limits) -> Link<TcpStream> {
         let mut stream = None;
         for _ in 0..100 {
             if let Ok(connected) = TcpStream::connect(("127.0.0.1", self.port)).await {
@@ -91,7 +96,7 @@ impl Server {
             link::connect(
                 stream.expect("the example server does not listen"),
                 &config,
-                &Limits::default(),
+                &limits,
             ),
         )
         .await
@@ -168,6 +173,44 @@ async fn their_server_is_read_written_and_asked_for_types() {
     assert_eq!(refused, Err(DataAccessError::ACCESS_DENIED));
 
     handle.conclude().await.unwrap();
+}
+
+/// Messages of 1 KiB make the server hand out its list of variables in many
+/// parts.
+#[tokio::test]
+#[ignore = "needs libIEC61850"]
+async fn their_long_list_of_names_is_read_in_parts() {
+    let server = Server::start().await;
+    let small = Limits {
+        max_message: 1024,
+        ..Limits::default()
+    };
+    let parted = connection::spawn(server.associate_with(small).await, Options::default());
+    let whole = connection::spawn(server.associate().await, Options::default());
+    let domain = Scope::Domain("simpleIOGenericIO".to_owned());
+
+    let domains = parted
+        .handle
+        .name_list(NameClass::Domains, Scope::Vmd)
+        .await
+        .unwrap();
+    assert_eq!(domains, ["simpleIOGenericIO"]);
+
+    let in_parts = parted
+        .handle
+        .name_list(NameClass::Variables, domain.clone())
+        .await
+        .unwrap();
+    let at_once = whole
+        .handle
+        .name_list(NameClass::Variables, domain)
+        .await
+        .unwrap();
+    // At least three parts of 1 KiB.
+    let size: usize = in_parts.iter().map(|name| name.len() + 2).sum();
+    assert!(size > 2 * 1024, "{size}");
+    assert_eq!(in_parts, at_once);
+    assert!(in_parts.iter().any(|name| name == "GGIO1$MX$AnIn1$mag$f"));
 }
 
 /// The association stays up while no data flows, kept by identify, and then

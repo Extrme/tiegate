@@ -84,3 +84,10 @@ path = "fuzz_targets/mms_variable.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mms_name_list"
+path = "fuzz_targets/mms_name_list.rs"
+test = false
+doc = false
+bench = false

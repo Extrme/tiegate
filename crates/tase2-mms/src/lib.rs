@@ -19,6 +19,7 @@ mod error;
 pub mod identify;
 pub mod initiate;
 pub mod link;
+pub mod name_list;
 pub mod partner;
 pub mod pdu;
 pub mod variable;

@@ -24,3 +24,19 @@ time, slips past the tool bans. Every new `-sys` crate needs a look in review.
 
 A dependency that fails these rules is replaced or configured differently. A new
 exception needs a new owner decision.
+
+## Load target (T-6)
+
+*Owner decision, 2026-12-23. The bilateral table is not available yet (T-2), so
+the number of points may have to be revised.*
+
+| Quantity | Target |
+|---|---|
+| Points | 5,000 |
+| Changes per second | 500 |
+| Delay from the partner to OPC UA and to MQTT | at most 2 s |
+
+The delay includes the transfer set buffer time (default 1 s), which leaves
+about 1 s for the gateway and the network. Load tests (T-50, T-55) run at this
+target and at twice the target. The numbers are not limits in the code: every
+limit stays configurable.

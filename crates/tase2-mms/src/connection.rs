@@ -92,10 +92,19 @@ fn over() -> MmsError {
 impl Handle {
     /// Sends a confirmed request and waits for the answer to it.
     pub async fn request(&self, service: Service) -> Result<Service, MmsError> {
+        let asked = service.number;
         let (answer, received) = oneshot::channel();
         let request = Request { service, answer };
         self.requests.send(request).await.map_err(|_| over())?;
-        received.await.unwrap_or_else(|_| Err(over()))
+        let answered = received.await.unwrap_or_else(|_| Err(over()))?;
+        // An answer to some other service must not pass for this one.
+        if answered.number != asked {
+            return Err(MmsError::Protocol(format!(
+                "service {asked} was answered with service {}",
+                answered.number
+            )));
+        }
+        Ok(answered)
     }
 
     /// Ends the MMS association and releases the one below, after the requests

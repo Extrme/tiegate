@@ -8,11 +8,13 @@ use std::time::Duration;
 
 use tase2_ber::Oid;
 use tase2_mms::connection::{self, Options};
+use tase2_mms::data::{Data, Float};
 use tase2_mms::identify::{self, Identity};
 use tase2_mms::initiate::{Limits, service};
 use tase2_mms::link::{self, Link};
 use tase2_mms::partner;
 use tase2_mms::pdu::Pdu;
+use tase2_mms::variable::{DataAccessError, ObjectName, TypeSpec};
 use tase2_osi::association::{Association, AssociationConfig, OsiAddress, Received};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
@@ -108,6 +110,64 @@ async fn exchange(link: &mut Link<TcpStream>, request: Pdu) -> Pdu {
         panic!("{received:?}");
     };
     Pdu::decode(&answer).unwrap()
+}
+
+/// A variable of the example server.
+fn item(name: &str) -> ObjectName {
+    ObjectName::domain("simpleIOGenericIO", name)
+}
+
+#[tokio::test]
+#[ignore = "needs libIEC61850"]
+async fn their_server_is_read_written_and_asked_for_types() {
+    let server = Server::start().await;
+    let running = connection::spawn(server.associate().await, Options::default());
+    let handle = &running.handle;
+
+    // One of several does not exist: the others still arrive.
+    let results = handle
+        .read(&[
+            item("GGIO1$MX$AnIn1$mag$f"),
+            item("GGIO1$ST$NoSuchThing$stVal"),
+            item("GGIO1$ST$Ind1$stVal"),
+        ])
+        .await
+        .unwrap();
+    let [
+        Ok(Data::Float(Float::Single(_))),
+        Err(missing),
+        Ok(Data::Boolean(_)),
+    ] = results.as_slice()
+    else {
+        panic!("{results:?}");
+    };
+    assert_eq!(*missing, DataAccessError::NON_EXISTENT);
+
+    let analog = handle.variable_type(&item("GGIO1$MX$AnIn1")).await.unwrap();
+    let TypeSpec::Structure(components) = &analog.type_spec else {
+        panic!("{analog:?}");
+    };
+    let names: Vec<_> = components
+        .iter()
+        .filter_map(|(name, _)| name.as_deref())
+        .collect();
+    assert_eq!(names, ["mag", "q", "t"]);
+
+    let described = item("GGIO1$DC$NamPlt$d");
+    let text = Data::VisibleString("written by TieGate".to_owned());
+    assert_eq!(
+        handle.write(&described, text.clone()).await.unwrap(),
+        Ok(())
+    );
+    let read = handle.read(std::slice::from_ref(&described)).await.unwrap();
+    assert_eq!(read, [Ok(text)]);
+    let refused = handle
+        .write(&item("GGIO1$ST$Ind1$stVal"), Data::Boolean(true))
+        .await
+        .unwrap();
+    assert_eq!(refused, Err(DataAccessError::ACCESS_DENIED));
+
+    handle.conclude().await.unwrap();
 }
 
 /// The association stays up while no data flows, kept by identify, and then

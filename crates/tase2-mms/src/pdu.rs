@@ -19,6 +19,10 @@ const CONCLUDE_REQUEST: u32 = 11;
 const CONCLUDE_RESPONSE: u32 = 12;
 const CONCLUDE_ERROR: u32 = 13;
 
+/// How deeply a whole message may be nested. The services keep tighter limits
+/// for what is inside them.
+const MESSAGE_DEPTH: u8 = 64;
+
 /// A service and its parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
@@ -233,7 +237,9 @@ impl Pdu {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, MmsError> {
-        let mut reader = Reader::new(bytes);
+        // With lengths left open, reading the PDU walks through everything in
+        // it, so the limit has to allow for the deepest service.
+        let mut reader = Reader::with_max_depth(bytes, MESSAGE_DEPTH);
         let pdu = reader.read()?;
         reader.finish()?;
         if pdu.tag.class != Class::Context {

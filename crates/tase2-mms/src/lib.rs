@@ -21,5 +21,6 @@ pub mod initiate;
 pub mod link;
 pub mod partner;
 pub mod pdu;
+pub mod variable;
 
 pub use error::{MmsError, RejectReason, ServiceError};

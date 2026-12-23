@@ -117,4 +117,3 @@ Check AmperFlow for the current state:
 | Buying the standards texts | T-5 |
 | Source of the independent TASE.2 peer | T-3 |
 | Load target (points, changes per second, delay) | T-6 |
-| Licence and rules for a public release | T-9 |

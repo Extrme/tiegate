@@ -123,12 +123,45 @@ fn other_context_numbers_are_taken_as_they_come() {
 fn a_rejected_context_is_named() {
     let proposed = connect().contexts;
     assert!(check_results(&proposed, &[0, 0]).is_ok());
-    for (results, name) in [(&[0, 2][..], "MMS"), (&[2, 0], "ACSE"), (&[0], "MMS")] {
+    for (results, name) in [(&[0, 2][..], "MMS"), (&[2, 0], "ACSE")] {
         let Err(OsiError::Refused { reason, .. }) = check_results(&proposed, results) else {
             panic!("{results:?} was accepted");
         };
         assert!(reason.contains(name), "{reason}");
     }
+    // A missing answer is not a rejection.
+    assert!(matches!(
+        check_results(&proposed, &[0]),
+        Err(OsiError::Protocol { .. })
+    ));
+}
+
+#[test]
+fn what_was_not_offered_or_is_missing_is_an_error() {
+    // An accept that selects another transfer syntax for its one context.
+    let other_syntax = [
+        0x31, 0x10, 0xa2, 0x0e, 0xa5, 0x0c, 0x30, 0x0a, 0x80, 0x01, 0x00, 0x81, 0x02, 0x51, 0x02,
+        0x61, 0x00,
+    ];
+    assert!(Accept::decode(&other_syntax).is_err());
+    // Data that names another transfer syntax.
+    let data = [
+        0x61, 0x0d, 0x30, 0x0b, 0x06, 0x02, 0x51, 0x02, 0x02, 0x01, 0x03, 0xa0, 0x02, 0xa0, 0x00,
+    ];
+    assert!(decode_data(&data).is_err());
+    // No parameters at all, and a mode other than normal mode.
+    assert!(Accept::decode(&[0x31, 0x00]).is_err());
+    let other_mode = [0x31, 0x07, 0xa0, 0x03, 0x80, 0x01, 0x00, 0xa2, 0x00];
+    assert!(Connect::decode(&other_mode).is_err());
+    // One number for two contexts.
+    let twice = Connect {
+        contexts: vec![
+            proposal(1, acse_abstract_syntax()),
+            proposal(1, mms_abstract_syntax()),
+        ],
+        ..Connect::default()
+    };
+    assert!(Connect::decode(&twice.encode()).is_err());
 }
 
 #[test]

@@ -30,7 +30,6 @@ const SINGLE_ASN1_TYPE: Tag = Tag::context(0).constructed();
 const OCTET_ALIGNED: Tag = Tag::context(1);
 const RESULT: Tag = Tag::context(0);
 const RESULT_TRANSFER_SYNTAX: Tag = Tag::context(1);
-const RESULT_REASON: Tag = Tag::context(2);
 const USER_ABORT: Tag = Tag::context(0).constructed();
 
 /// The transfer syntax of both contexts: BER, `2.1.1`.
@@ -116,8 +115,18 @@ fn error(error: BerError) -> OsiError {
 /// Checks the peer's answer to the contexts we proposed. Every one of them has
 /// to be accepted; the error names the first that is not.
 pub fn check_results(proposed: &[ContextProposal], results: &[i64]) -> Result<(), OsiError> {
-    for (index, context) in proposed.iter().enumerate() {
-        if results.get(index) != Some(&RESULT_ACCEPTANCE) {
+    if results.len() != proposed.len() {
+        return Err(OsiError::protocol(
+            Layer::Presentation,
+            format!(
+                "the peer answered {} of {} proposed contexts",
+                results.len(),
+                proposed.len()
+            ),
+        ));
+    }
+    for (context, result) in proposed.iter().zip(results) {
+        if *result != RESULT_ACCEPTANCE {
             let name = if context.abstract_syntax == acse_abstract_syntax() {
                 "ACSE".to_owned()
             } else if context.abstract_syntax == mms_abstract_syntax() {
@@ -165,8 +174,7 @@ fn read_data(data: &Tlv<'_>) -> Result<Vec<Pdv>, BerError> {
     let mut pdvs = Vec::new();
     while !lists.is_empty() {
         let mut fields = lists.expect(Tag::SEQUENCE)?.children()?;
-        // The transfer syntax may be named again; there is only one.
-        fields.optional(Tag::OID)?;
+        check_transfer_syntax(fields.optional(Tag::OID)?)?;
         let context = fields.expect(Tag::INTEGER)?.as_i64()?;
         // Both forms carry the same encoded message.
         let value = fields.read()?;
@@ -182,6 +190,38 @@ fn read_data(data: &Tlv<'_>) -> Result<Vec<Pdv>, BerError> {
         });
     }
     Ok(pdvs)
+}
+
+/// We only ever offer BER, so a peer that names a transfer syntax has to name
+/// that one.
+fn check_transfer_syntax(named: Option<Tlv<'_>>) -> Result<(), BerError> {
+    match named {
+        Some(syntax) if syntax.as_oid()? != ber_transfer_syntax() => Err(BerError::InvalidValue(
+            "transfer syntax that was not offered",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The parameters of a connect or accept in normal mode, the only mode we
+/// speak.
+fn normal_mode(message: &[u8]) -> Result<Reader<'_>, BerError> {
+    let mut outer = Reader::new(message);
+    let mut fields = outer.expect(Tag::SET)?.children()?;
+    outer.finish()?;
+    let mut parameters = None;
+    while !fields.is_empty() {
+        let field = fields.read()?;
+        if field.tag == MODE_SELECTOR {
+            let mode = field.children()?.expect(MODE_VALUE)?.as_i64()?;
+            if mode != NORMAL_MODE_VALUE {
+                return Err(BerError::InvalidValue("presentation mode"));
+            }
+        } else if field.tag == NORMAL_MODE {
+            parameters = Some(field.children()?);
+        }
+    }
+    parameters.ok_or(BerError::Missing(NORMAL_MODE))
 }
 
 fn write_mode(writer: &mut Writer) {
@@ -227,26 +267,17 @@ impl Connect {
 
     fn read(message: &[u8]) -> Result<Self, BerError> {
         let mut connect = Connect::default();
-        let mut outer = Reader::new(message);
-        let mut fields = outer.expect(Tag::SET)?.children()?;
-        while !fields.is_empty() {
-            let field = fields.read()?;
-            if field.tag != NORMAL_MODE {
-                continue;
-            }
-            let mut parameters = field.children()?;
-            while !parameters.is_empty() {
-                let parameter = parameters.read()?;
-                match parameter.tag {
-                    CALLING_SELECTOR => connect.calling_selector = Some(selector(&parameter)?),
-                    CALLED_SELECTOR => connect.called_selector = Some(selector(&parameter)?),
-                    DEFINITION_LIST => connect.contexts = read_proposals(&parameter)?,
-                    FULLY_ENCODED_DATA => connect.user_data = read_data(&parameter)?,
-                    _ => {}
-                }
+        let mut parameters = normal_mode(message)?;
+        while !parameters.is_empty() {
+            let parameter = parameters.read()?;
+            match parameter.tag {
+                CALLING_SELECTOR => connect.calling_selector = Some(selector(&parameter)?),
+                CALLED_SELECTOR => connect.called_selector = Some(selector(&parameter)?),
+                DEFINITION_LIST => connect.contexts = read_proposals(&parameter)?,
+                FULLY_ENCODED_DATA => connect.user_data = read_data(&parameter)?,
+                _ => {}
             }
         }
-        outer.finish()?;
         Ok(connect)
     }
 }
@@ -277,6 +308,12 @@ fn read_proposals(list: &Tlv<'_>) -> Result<Vec<ContextProposal>, BerError> {
         if contexts.len() >= MAX_CONTEXTS {
             return Err(BerError::InvalidValue("list of presentation contexts"));
         }
+        if contexts
+            .iter()
+            .any(|other: &ContextProposal| other.id == id)
+        {
+            return Err(BerError::InvalidValue("context number that is used twice"));
+        }
         contexts.push(ContextProposal {
             id,
             abstract_syntax,
@@ -291,11 +328,10 @@ fn write_results(writer: &mut Writer, results: &[i64]) {
         for result in results {
             writer.constructed(Tag::SEQUENCE, |writer| {
                 writer.integer(RESULT, *result);
+                // The reason of a rejection is optional and left out: we do
+                // not tell the causes apart.
                 if *result == RESULT_ACCEPTANCE {
                     writer.oid(RESULT_TRANSFER_SYNTAX, &ber_transfer_syntax());
-                } else {
-                    // Abstract syntax not supported.
-                    writer.integer(RESULT_REASON, 1);
                 }
             });
         }
@@ -311,6 +347,7 @@ fn read_results(list: &Tlv<'_>) -> Result<Vec<i64>, BerError> {
             return Err(BerError::InvalidValue("list of context results"));
         }
         results.push(fields.expect(RESULT)?.as_i64()?);
+        check_transfer_syntax(fields.optional(RESULT_TRANSFER_SYNTAX)?)?;
     }
     Ok(results)
 }
@@ -337,27 +374,18 @@ impl Accept {
 
     fn read(message: &[u8]) -> Result<Self, BerError> {
         let mut accept = Accept::default();
-        let mut outer = Reader::new(message);
-        let mut fields = outer.expect(Tag::SET)?.children()?;
-        while !fields.is_empty() {
-            let field = fields.read()?;
-            if field.tag != NORMAL_MODE {
-                continue;
-            }
-            let mut parameters = field.children()?;
-            while !parameters.is_empty() {
-                let parameter = parameters.read()?;
-                match parameter.tag {
-                    RESPONDING_SELECTOR => {
-                        accept.responding_selector = Some(selector(&parameter)?);
-                    }
-                    RESULT_LIST => accept.results = read_results(&parameter)?,
-                    FULLY_ENCODED_DATA => accept.user_data = read_data(&parameter)?,
-                    _ => {}
+        let mut parameters = normal_mode(message)?;
+        while !parameters.is_empty() {
+            let parameter = parameters.read()?;
+            match parameter.tag {
+                RESPONDING_SELECTOR => {
+                    accept.responding_selector = Some(selector(&parameter)?);
                 }
+                RESULT_LIST => accept.results = read_results(&parameter)?,
+                FULLY_ENCODED_DATA => accept.user_data = read_data(&parameter)?,
+                _ => {}
             }
         }
-        outer.finish()?;
         Ok(accept)
     }
 }

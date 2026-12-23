@@ -11,7 +11,7 @@ use gw_core::image::Subscription;
 use opcua::crypto::{ApplicationCertificateKind, CertificateStore, SecurityPolicy};
 use opcua::server::diagnostics::NamespaceMetadata;
 use opcua::server::node_manager::memory::{SimpleNodeManager, simple_node_manager};
-use opcua::server::{ServerBuilder, ServerHandle, ServerUserToken};
+use opcua::server::{ServerBuilder, ServerHandle};
 use opcua::types::MessageSecurityMode;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -19,6 +19,7 @@ use tokio::time::timeout;
 use tracing::error;
 
 use crate::nodes::{self, NAMESPACE};
+use crate::users::Users;
 
 /// Must differ from [`NAMESPACE`], which the library would else take over.
 const APPLICATION: &str = "urn:tiegate:gateway";
@@ -83,13 +84,14 @@ impl Server {
         if settings.users.is_empty() {
             return Err(Error::NoUsers);
         }
-        if let Some(path) = settings
+        let users = settings
             .users
             .iter()
-            .find(|path| CertificateStore::read_cert(path).is_err())
-        {
-            return Err(Error::UserCertificate(path.clone()));
-        }
+            .map(|path| {
+                let read = CertificateStore::read_cert(path);
+                read.map_err(|_| Error::UserCertificate(path.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         // No client of the library gets in by an IPv6 address.
         if settings.host.contains(':') {
             return Err(Error::Host(settings.host));
@@ -119,19 +121,14 @@ impl Server {
             .port(address.port())
             .discovery_urls(vec![url])
             .with_node_manager(simple_node_manager(namespace, "points"));
-        let users: Vec<String> = (0..settings.users.len())
-            .map(|number| format!("user{number}"))
-            .collect();
-        for (user, certificate) in users.iter().zip(&settings.users) {
-            let token = ServerUserToken::x509(user.clone(), certificate);
-            builder = builder.add_user_token(user.clone(), token);
-        }
-        let users: Vec<&str> = users.iter().map(String::as_str).collect();
+        builder = builder.with_authenticator(Arc::new(Users(users)));
         // Else a client that asks for every value gets samples (docs/opcua.md).
         builder.limits_mut().subscriptions.min_sampling_interval_ms = 0.0;
         for policy in POLICIES {
             let mode = MessageSecurityMode::SignAndEncrypt;
-            builder = builder.add_endpoint(policy.to_str(), ("/", policy, mode, users.as_slice()));
+            // The users are the authenticator's business, not the library's.
+            let none: [&str; 0] = [];
+            builder = builder.add_endpoint(policy.to_str(), ("/", policy, mode, &none[..]));
         }
         let (server, handle) = builder.build().map_err(Error::Build)?;
 

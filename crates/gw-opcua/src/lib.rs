@@ -8,6 +8,7 @@
 
 mod nodes;
 mod server;
+mod users;
 mod values;
 
 pub use nodes::{NAMESPACE, identifier};

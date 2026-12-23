@@ -37,6 +37,7 @@ the number of points may have to be revised.*
 | Delay from the partner to OPC UA and to MQTT | at most 2 s |
 
 The delay includes the transfer set buffer time (default 1 s), which leaves
-about 1 s for the gateway and the network. Load tests (T-50, T-55) run at this
-target and at twice the target. The numbers are not limits in the code: every
-limit stays configurable.
+about 1 s for the gateway and the network. The load generator (T-50) goes up to
+twice the target. The load test (T-55) runs at twice the target and must still
+keep the 2 s delay. The numbers are not limits in the code: every limit stays
+configurable.

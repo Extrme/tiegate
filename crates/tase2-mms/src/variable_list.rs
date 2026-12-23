@@ -1,0 +1,173 @@
+//! Named variable lists, which are what TASE.2 calls data sets: define one,
+//! ask for its members, delete it.
+
+use tase2_ber::{Reader, Tag, Writer};
+
+use crate::MmsError;
+use crate::connection::Handle;
+use crate::pdu::Service;
+use crate::variable::{ObjectName, decode_member, encode_member};
+
+pub(crate) const DEFINE_NAMED_VARIABLE_LIST: u32 = 11;
+pub(crate) const GET_NAMED_VARIABLE_LIST_ATTRIBUTES: u32 = 12;
+pub(crate) const DELETE_NAMED_VARIABLE_LIST: u32 = 13;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListAttributes {
+    /// Whether the peer lets the list be deleted.
+    pub deletable: bool,
+    /// The members, in the order their values come in.
+    pub members: Vec<ObjectName>,
+}
+
+/// How many lists a deletion found, and how many of them are gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteCount {
+    pub matched: u32,
+    pub deleted: u32,
+}
+
+/// What became of the deletion of one list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deletion {
+    Deleted,
+    /// It exists, but the peer does not delete it.
+    NotDeletable,
+    NotFound,
+}
+
+fn encode_members(writer: &mut Writer, tag: u32, members: &[ObjectName]) {
+    writer.constructed(Tag::context(tag).constructed(), |writer| {
+        for member in members {
+            encode_member(writer, member);
+        }
+    });
+}
+
+fn decode_members(mut reader: Reader<'_>) -> Result<Vec<ObjectName>, MmsError> {
+    let mut members = Vec::new();
+    while !reader.is_empty() {
+        members.push(decode_member(&reader.expect(Tag::SEQUENCE)?)?);
+    }
+    Ok(members)
+}
+
+pub fn define_request(name: &ObjectName, members: &[ObjectName]) -> Service {
+    Service::constructed(DEFINE_NAMED_VARIABLE_LIST, |writer| {
+        name.encode(writer);
+        encode_members(writer, 0, members);
+    })
+}
+
+pub fn parse_define_request(service: &Service) -> Result<(ObjectName, Vec<ObjectName>), MmsError> {
+    let mut fields = service.parameters()?;
+    let name = ObjectName::decode(&fields.read()?)?;
+    let members = fields.expect(Tag::context(0).constructed())?;
+    Ok((name, decode_members(members.children()?)?))
+}
+
+/// The answer to a definition carries nothing.
+pub fn define_response() -> Service {
+    Service::primitive(DEFINE_NAMED_VARIABLE_LIST, Vec::new())
+}
+
+pub fn attributes_request(name: &ObjectName) -> Service {
+    Service::constructed(GET_NAMED_VARIABLE_LIST_ATTRIBUTES, |writer| {
+        name.encode(writer);
+    })
+}
+
+pub fn parse_attributes_request(service: &Service) -> Result<ObjectName, MmsError> {
+    ObjectName::decode(&service.parameters()?.read()?)
+}
+
+pub fn attributes_response(attributes: &ListAttributes) -> Service {
+    Service::constructed(GET_NAMED_VARIABLE_LIST_ATTRIBUTES, |writer| {
+        writer.boolean(Tag::context(0), attributes.deletable);
+        encode_members(writer, 1, &attributes.members);
+    })
+}
+
+pub fn parse_attributes_response(service: &Service) -> Result<ListAttributes, MmsError> {
+    let mut fields = service.parameters()?;
+    let deletable = fields.expect(Tag::context(0))?.as_bool()?;
+    let members = fields.expect(Tag::context(1).constructed())?;
+    Ok(ListAttributes {
+        deletable,
+        members: decode_members(members.children()?)?,
+    })
+}
+
+/// Asks to delete the lists named. The scope of the deletion, "those named",
+/// is the default and left out.
+pub fn delete_request(names: &[ObjectName]) -> Service {
+    Service::constructed(DELETE_NAMED_VARIABLE_LIST, |writer| {
+        writer.constructed(Tag::context(1).constructed(), |writer| {
+            for name in names {
+                name.encode(writer);
+            }
+        });
+    })
+}
+
+/// Reads a request to delete lists by name. Deleting a whole scope is refused:
+/// we never ask for it.
+pub fn parse_delete_request(service: &Service) -> Result<Vec<ObjectName>, MmsError> {
+    let mut fields = service.parameters()?;
+    if let Some(scope) = fields.optional(Tag::context(0))?
+        && scope.as_i64()? != 0
+    {
+        return Err(MmsError::Protocol("deleting a whole scope".to_owned()));
+    }
+    let mut list = fields.expect(Tag::context(1).constructed())?.children()?;
+    let mut names = Vec::new();
+    while !list.is_empty() {
+        names.push(ObjectName::decode(&list.read()?)?);
+    }
+    Ok(names)
+}
+
+pub fn delete_response(count: DeleteCount) -> Service {
+    Service::constructed(DELETE_NAMED_VARIABLE_LIST, |writer| {
+        writer.unsigned(Tag::context(0), count.matched.into());
+        writer.unsigned(Tag::context(1), count.deleted.into());
+    })
+}
+
+pub fn parse_delete_response(service: &Service) -> Result<DeleteCount, MmsError> {
+    let mut fields = service.parameters()?;
+    Ok(DeleteCount {
+        matched: fields.expect(Tag::context(0))?.as_u32()?,
+        deleted: fields.expect(Tag::context(1))?.as_u32()?,
+    })
+}
+
+impl Handle {
+    /// Defines a list of `members`. The peer refuses with a service error if
+    /// the name is taken or a member does not exist.
+    pub async fn define_list(
+        &self,
+        name: &ObjectName,
+        members: &[ObjectName],
+    ) -> Result<(), MmsError> {
+        self.request(define_request(name, members)).await?;
+        Ok(())
+    }
+
+    pub async fn list_attributes(&self, name: &ObjectName) -> Result<ListAttributes, MmsError> {
+        parse_attributes_response(&self.request(attributes_request(name)).await?)
+    }
+
+    /// Deletes one list.
+    pub async fn delete_list(&self, name: &ObjectName) -> Result<Deletion, MmsError> {
+        let request = delete_request(std::slice::from_ref(name));
+        let count = parse_delete_response(&self.request(request).await?)?;
+        Ok(if count.deleted > 0 {
+            Deletion::Deleted
+        } else if count.matched > 0 {
+            Deletion::NotDeletable
+        } else {
+            Deletion::NotFound
+        })
+    }
+}

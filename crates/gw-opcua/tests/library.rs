@@ -15,7 +15,7 @@ use opcua::server::{ServerBuilder, ServerHandle, ServerUserToken};
 use opcua::types::{
     AttributeId, DataValue, DateTime, MessageSecurityMode, MonitoredItemCreateRequest,
     MonitoringMode, MonitoringParameters, NodeId, ReadValueId, StatusCode, TimestampsToReturn,
-    Variant, WriteValue,
+    UserTokenPolicy, Variant, WriteValue,
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -98,6 +98,9 @@ async fn start(test: &str) -> Server {
         .discovery_urls(vec![url.clone()])
         .add_user_token(OPERATOR, ServerUserToken::x509(OPERATOR, &operator))
         .with_node_manager(simple_node_manager(namespace, "check"));
+    // Without this the library never samples faster than every 100 ms, by
+    // source time, and drops what a client asked to get.
+    builder.limits_mut().subscriptions.min_sampling_interval_ms = 0.0;
     for policy in POLICIES {
         let users = [OPERATOR];
         builder = builder.add_endpoint(
@@ -230,11 +233,13 @@ impl Server {
     }
 }
 
-/// Follows `nodes`, one subscription for each thousand.
+/// Follows `nodes`, one subscription for each thousand, asking for samples
+/// every `sampling` milliseconds or, with 0, for every value.
 async fn follow(
     session: &Session,
     nodes: &[NodeId],
     queue: u32,
+    sampling: f64,
 ) -> mpsc::UnboundedReceiver<(NodeId, DataValue)> {
     let (sender, receiver) = mpsc::unbounded_channel();
     for nodes in nodes.chunks(1000) {
@@ -258,7 +263,7 @@ async fn follow(
                 },
                 monitoring_mode: MonitoringMode::Reporting,
                 requested_parameters: MonitoringParameters {
-                    sampling_interval: 0.0,
+                    sampling_interval: sampling,
                     queue_size: queue,
                     discard_oldest: true,
                     ..Default::default()
@@ -294,14 +299,13 @@ fn value(number: i32, status: StatusCode, source_time: Option<DateTime>) -> Data
     }
 }
 
-/// Every status the gateway needs, a source time as given or left empty, and
-/// changes in quick succession that all arrive.
+/// Every status the gateway needs, and a source time as given or left empty.
 #[tokio::test(flavor = "multi_thread")]
 async fn values_arrive_with_status_and_source_time() {
     let server = start("values").await;
     let nodes = server.add(std::iter::once("v".to_owned()));
     let (_client, session) = server.session().await;
-    let mut received = follow(&session, &nodes, 10).await;
+    let mut received = follow(&session, &nodes, 10, 0.0).await;
     next(&mut received).await;
 
     let time = DateTime::ymd_hms_nano(2026, 12, 22, 13, 54, 7, 123_000_000);
@@ -323,6 +327,74 @@ async fn values_arrive_with_status_and_source_time() {
         assert_eq!(got.source_timestamp, source_time, "{status}");
         assert_eq!(got.value, Some(Variant::Int32(number)), "{status}");
     }
+}
+
+/// Nothing arrives for a while.
+async fn assert_silent(receiver: &mut mpsc::UnboundedReceiver<(NodeId, DataValue)>) {
+    let got = timeout(Duration::from_secs(1), receiver.recv()).await;
+    assert!(got.is_err(), "{got:?}");
+}
+
+/// All changes arrive, however close their source times are, but only for a
+/// client that asks for a sampling interval of zero and a queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn quick_changes_all_arrive_without_sampling() {
+    let server = start("quick").await;
+    let nodes = server.add(std::iter::once("v".to_owned()));
+    let (_client, session) = server.session().await;
+    let mut received = follow(&session, &nodes, 10, 0.0).await;
+    next(&mut received).await;
+
+    let now = DateTime::now().ticks();
+    // 10 ms apart, then the same time twice, then one going back.
+    let offsets = [0, 100_000, 200_000, 200_000, 200_000, 100_000, 300_000];
+    for (number, offset) in (1..).zip(offsets) {
+        let time = Some(DateTime::from(now + offset));
+        server.set(vec![(&nodes[0], value(number, StatusCode::Good, time))]);
+    }
+    for number in (1..).take(offsets.len()) {
+        let got = next(&mut received).await;
+        assert_eq!(got.value, Some(Variant::Int32(number)));
+    }
+}
+
+/// A client that samples is served by the source time of the values, not by
+/// when they are set. A time ahead of the server's clock holds back what
+/// follows it; a value without a source time is never held back.
+#[tokio::test(flavor = "multi_thread")]
+async fn sampling_goes_by_the_source_time() {
+    let server = start("sampling").await;
+    let nodes = server.add(std::iter::once("v".to_owned()));
+    let (_client, session) = server.session().await;
+    let mut received = follow(&session, &nodes, 10, 250.0).await;
+    next(&mut received).await;
+
+    // An hour ahead of us.
+    let ahead = DateTime::now().ticks() + 36_000_000_000;
+    let time = Some(DateTime::from(ahead));
+    server.set(vec![(&nodes[0], value(1, StatusCode::Good, time))]);
+    assert_eq!(next(&mut received).await.value, Some(Variant::Int32(1)));
+    let time = Some(DateTime::from(ahead + 10_000));
+    server.set(vec![(&nodes[0], value(2, StatusCode::Good, time))]);
+    assert_silent(&mut received).await;
+    let bad = value(3, StatusCode::BadNoCommunication, None);
+    server.set(vec![(&nodes[0], bad)]);
+    assert_eq!(next(&mut received).await.value, Some(Variant::Int32(3)));
+}
+
+/// The library notifies after writing all values of a call and reads the
+/// node again, so only the last value of a node arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn values_of_one_node_set_in_one_call_arrive_as_the_last() {
+    let server = start("batch").await;
+    let nodes = server.add(std::iter::once("v".to_owned()));
+    let (_client, session) = server.session().await;
+    let mut received = follow(&session, &nodes, 10, 0.0).await;
+    next(&mut received).await;
+
+    let values = (1..=3).map(|number| (&nodes[0], value(number, StatusCode::Good, None)));
+    server.set(values.collect());
+    assert_eq!(next(&mut received).await.value, Some(Variant::Int32(3)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -352,18 +424,48 @@ async fn only_known_clients_and_users_get_in() {
             .await;
         assert!(session.is_some(), "{policy}");
     }
+    // The server offers no endpoint that is not secured, so a client that
+    // looks for one gives up by itself. To see the server refuse, it is told
+    // to take one anyway.
+    let endpoints = client
+        .get_server_endpoints_from_url(server.url.as_str())
+        .await
+        .unwrap();
+    let encrypted = endpoints
+        .iter()
+        .find(|endpoint| {
+            let policy = endpoint.security_policy_uri.as_ref();
+            policy == POLICIES[0].to_uri()
+        })
+        .expect("an endpoint with the first policy");
+    let mut sign_only = encrypted.clone();
+    sign_only.security_mode = MessageSecurityMode::Sign;
+    let mut unsecured = encrypted.clone();
+    unsecured.security_mode = MessageSecurityMode::None;
+    unsecured.security_policy_uri = SecurityPolicy::None.to_uri().into();
+    let mut anonymous = encrypted.clone();
+    anonymous.user_identity_tokens = Some(vec![UserTokenPolicy::anonymous()]);
     let refused = [
-        (POLICIES[0], encrypt, IdentityToken::Anonymous),
         (
-            SecurityPolicy::None,
-            MessageSecurityMode::None,
+            sign_only,
             server.operator(),
+            StatusCode::BadSecurityModeRejected,
         ),
-        (POLICIES[0], MessageSecurityMode::Sign, server.operator()),
+        (
+            unsecured,
+            server.operator(),
+            StatusCode::BadTcpEndpointUrlInvalid,
+        ),
+        (
+            anonymous,
+            IdentityToken::Anonymous,
+            StatusCode::BadIdentityTokenRejected,
+        ),
     ];
-    for (policy, mode, user) in refused {
-        let session = server.connect(&mut client, policy, mode, user).await;
-        assert!(session.is_none(), "{policy} {mode:?}");
+    for (endpoint, user, expected) in refused {
+        let (_session, events) = client.connect_to_endpoint_directly(endpoint, user).unwrap();
+        let ended = timeout(Duration::from_secs(20), events.spawn()).await;
+        assert_eq!(ended.unwrap().unwrap(), expected);
     }
 
     // A user certificate nobody has named.
@@ -395,7 +497,7 @@ async fn the_load_target_is_met() {
     let nodes = server.add((0..5_000).map(|n| format!("p{n}")));
     let (_client, session) = server.session().await;
     let before = resident();
-    let mut received = follow(&session, &nodes, 1).await;
+    let mut received = follow(&session, &nodes, 1, 0.0).await;
     for _ in &nodes {
         next(&mut received).await;
     }

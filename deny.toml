@@ -1,0 +1,24 @@
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "ISC", "BSD-3-Clause", "Unicode-3.0"]
+
+[bans]
+multiple-versions = "warn"
+# Pure Rust: no bindings to C protocol stacks and no C database.
+deny = [
+    { crate = "libiec61850-sys", reason = "C protocol stack (GPL)" },
+    { crate = "libsqlite3-sys", reason = "C database" },
+    { crate = "librocksdb-sys", reason = "C database" },
+    { crate = "lmdb-sys", reason = "C database" },
+    { crate = "lmdb-master-sys", reason = "C database" },
+    { crate = "libmdbx-sys", reason = "C database" },
+    { crate = "openssl-sys", reason = "C library" },
+    { crate = "paho-mqtt-sys", reason = "C protocol stack" },
+    { crate = "open62541-sys", reason = "C protocol stack" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,4 +1,77 @@
-//! The TieGate gateway binary
+//! The TieGate gateway binary.
 #![forbid(unsafe_code)]
 
-fn main() {}
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use gw_core::config::{self, Config};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Reads from a partner over TASE.2 and publishes over OPC UA and MQTT"
+)]
+struct Arguments {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check the configuration without connecting to anything
+    Check {
+        #[arg(long, default_value = "gateway.toml")]
+        config: PathBuf,
+    },
+    /// Run the gateway
+    Run {
+        #[arg(long, default_value = "gateway.toml")]
+        config: PathBuf,
+    },
+}
+
+/// Exit code of a start that has nothing to start yet.
+const NOT_BUILT: u8 = 3;
+
+/// The one way to a configuration, for checking and for starting alike: what
+/// is rejected here is never run.
+fn configuration(path: &Path) -> Option<Config> {
+    match config::load(path) {
+        Ok(config) => {
+            for warning in config.warnings() {
+                eprintln!("warning: {warning}");
+            }
+            Some(config)
+        }
+        Err(problems) => {
+            for problem in &problems {
+                eprintln!("{problem}");
+            }
+            eprintln!("the configuration has {} problem(s)", problems.len());
+            None
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let arguments = Arguments::parse();
+    let (Command::Check { config: path } | Command::Run { config: path }) = &arguments.command;
+    let Some(config) = configuration(path) else {
+        return ExitCode::FAILURE;
+    };
+    match arguments.command {
+        Command::Check { .. } => {
+            println!(
+                "the configuration is in order: {} partner(s), {} point(s)",
+                config.partners.len(),
+                config.points.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Command::Run { .. } => {
+            eprintln!("connecting to partners is not built yet");
+            ExitCode::from(NOT_BUILT)
+        }
+    }
+}

@@ -2,5 +2,6 @@
 //! read, and what feeds it. It knows neither OPC UA nor MQTT.
 #![forbid(unsafe_code)]
 
+pub mod config;
 pub mod image;
 pub mod point;

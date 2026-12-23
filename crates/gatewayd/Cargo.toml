@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+clap.workspace = true
+gw-core = { path = "../gw-core" }
 
 [lints]
 workspace = true

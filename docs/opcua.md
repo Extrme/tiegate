@@ -145,6 +145,26 @@ Not covered:
 - The same holds for a certificate that **expires** during a session, of a
   client or of a user: the session stays.
 
+## Status of a partner connection (T-43)
+
+For each partner the gateway has these nodes, `partner/%status/…` in the
+namespace of the points (`%` within a name is written `%25`, so no point can
+have such an identifier):
+
+| Node | Type | Holds |
+|---|---|---|
+| `State` | String | `DISCONNECTED`, `CONNECTING`, `CHECKING_TABLE`, `TRANSFER_SETS`, `SYNC`, `ACTIVE`, `LOCKED` |
+| `LastReport` | DateTime | When the last report arrived, by the gateway's clock |
+| `TableId` | String | The bilateral table ID as last read from the partner |
+| `FailedConnects`, `LostConnections`, `BadMessages` | UInt64 | Counted since the start |
+
+Nothing known yet reads as `Bad_WaitingForInitialData`. The values carry no
+source time. States that follow each other faster than they are read are not
+all seen: the latest counts.
+
+The TASE.2 client fills these in once it exists (T-26, T-31); until then
+`gatewayd` starts no OPC UA server and nothing writes them.
+
 ## To keep in mind
 
 - **The namespace of the points must differ from the application URI.** The

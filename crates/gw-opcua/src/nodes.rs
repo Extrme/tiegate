@@ -23,7 +23,7 @@ pub const NAMESPACE: &str = "urn:tiegate:points";
 const QUALITY: &str = "Quality";
 
 /// A name must not be able to pass for a level of the path.
-fn escape(part: &str) -> String {
+pub(crate) fn escape(part: &str) -> String {
     part.replace('%', "%25").replace('/', "%2F")
 }
 
@@ -44,7 +44,7 @@ fn quality_node(index: u16, identifier: &str) -> NodeId {
 }
 
 /// A variable a client can read only. It has no value yet.
-fn variable(node: &NodeId, name: &str, data_type: DataTypeId) -> Variable {
+pub(crate) fn variable(node: &NodeId, name: &str, data_type: DataTypeId) -> Variable {
     let browse_name = QualifiedName::new(node.namespace, name);
     let mut variable = VariableBuilder::new(node, browse_name, name)
         .data_type(data_type)

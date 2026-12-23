@@ -121,7 +121,7 @@ const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 /// The end of the year 9999.
 const LAST_TICKS: i64 = 2_650_467_743_990_000_000;
 
-fn date_time(time: Timestamp) -> DateTime {
+pub(crate) fn date_time(time: Timestamp) -> DateTime {
     let ticks = |span: Duration| i64::try_from(span.as_nanos() / 100).unwrap_or(i64::MAX);
     let ticks = match time.duration_since(UNIX_EPOCH) {
         Ok(after) => UNIX_EPOCH_TICKS.saturating_add(ticks(after)),

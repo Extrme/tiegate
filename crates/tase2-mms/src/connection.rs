@@ -29,12 +29,16 @@ use crate::link::Link;
 use crate::name_list::NameListLimits;
 use crate::partner;
 use crate::pdu::{Pdu, Service};
+use crate::report::{INFORMATION_REPORT, InformationReport, parse_report};
 
 /// Longer settings mean the same as this, and do not overflow the clock.
 const LONGEST: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// How long closing the connection may take.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// While reports are being lost, how often that is logged.
+const LOSS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -47,8 +51,7 @@ pub struct Options {
     /// Requests that may wait to go out before callers have to wait to hand
     /// theirs over.
     pub request_queue: usize,
-    /// Unconfirmed messages that may wait to be read. Further ones are lost,
-    /// and counted.
+    /// Reports that may wait to be read. Further ones are lost, and counted.
     pub report_queue: usize,
     /// How far a list of names may go.
     pub name_list_limits: NameListLimits,
@@ -130,7 +133,7 @@ impl Handle {
         self.name_list_limits
     }
 
-    /// Unconfirmed messages that did not reach a reader.
+    /// Reports that did not reach a reader.
     pub fn lost_reports(&self) -> u64 {
         self.lost_reports.load(Ordering::Relaxed)
     }
@@ -141,8 +144,9 @@ impl Handle {
 pub struct Connection {
     /// Dropping every handle concludes the association.
     pub handle: Handle,
-    /// What the peer sends without being asked, such as information reports.
-    pub reports: mpsc::Receiver<Service>,
+    /// The information reports of the peer. One that finds no room here, or
+    /// cannot be decoded, is counted in [`Handle::lost_reports`].
+    pub reports: mpsc::Receiver<InformationReport>,
     /// Ends with the association: `Ok` after it was concluded or released.
     pub task: JoinHandle<Result<(), MmsError>>,
 }
@@ -169,6 +173,7 @@ where
         deserted: false,
         reports: report_sender,
         lost_reports: Arc::clone(&lost_reports),
+        loss_logged: None,
         pending: HashMap::new(),
         last_invoke_id: 0,
         heard: Instant::now(),
@@ -255,8 +260,10 @@ struct Actor<S> {
     conclusions: mpsc::Receiver<Done>,
     /// Every handle is gone.
     deserted: bool,
-    reports: mpsc::Sender<Service>,
+    reports: mpsc::Sender<InformationReport>,
     lost_reports: Arc<AtomicU64>,
+    /// When the last loss was logged.
+    loss_logged: Option<Instant>,
     pending: HashMap<u32, Pending>,
     last_invoke_id: u32,
     /// When the peer last said anything.
@@ -546,9 +553,17 @@ where
         }
     }
 
+    /// Counts a report that reaches nobody. A flood of them must not become a
+    /// flood of log lines, which would hold up this task.
     fn lose_report(&mut self) {
         let lost = self.lost_reports.fetch_add(1, Ordering::Relaxed) + 1;
-        warn!(lost, "a report was lost");
+        if self
+            .loss_logged
+            .is_none_or(|logged| logged.elapsed() >= LOSS_LOG_INTERVAL)
+        {
+            self.loss_logged = Some(Instant::now());
+            warn!(lost, "reports are being lost");
+        }
     }
 
     async fn received(&mut self, received: Result<Received, OsiError>) -> Result<(), End> {
@@ -612,10 +627,25 @@ where
                 self.deliver(invoke_id, Err(MmsError::Rejected(reason)));
             }
             Pdu::Reject { reason, .. } => warn!(%reason, "the peer rejected a message of ours"),
-            Pdu::Unconfirmed(service) => match self.reports.try_send(service) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_) | TrySendError::Closed(_)) => self.lose_report(),
-            },
+            // Decoded here, so that one that cannot be is counted too.
+            Pdu::Unconfirmed(service) if service.number == INFORMATION_REPORT => {
+                match parse_report(&service) {
+                    Ok(report) => match self.reports.try_send(report) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_) | TrySendError::Closed(_)) => self.lose_report(),
+                    },
+                    Err(error) => {
+                        warn!(%error, "a report we cannot decode");
+                        self.lose_report();
+                    }
+                }
+            }
+            Pdu::Unconfirmed(service) => {
+                warn!(
+                    service = service.number,
+                    "an unconfirmed service we do not use"
+                );
+            }
             Pdu::ConcludeResponse if self.stage() == Some(Stage::Concluding) => {
                 timeout(
                     self.options.request_timeout,

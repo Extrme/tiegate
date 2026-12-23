@@ -15,7 +15,7 @@ use tase2_mms::link::{self, Link};
 use tase2_mms::name_list::{NameClass, Scope};
 use tase2_mms::partner;
 use tase2_mms::pdu::Pdu;
-use tase2_mms::variable::{DataAccessError, ObjectName, TypeSpec};
+use tase2_mms::variable::{DataAccessError, ObjectName, TypeSpec, Variables};
 use tase2_mms::variable_list::Deletion;
 use tase2_mms::{MmsError, ServiceError};
 use tase2_osi::association::{Association, AssociationConfig, OsiAddress, Received};
@@ -239,6 +239,38 @@ async fn a_list_is_defined_read_and_deleted_on_their_server() {
         handle.delete_list(&built_in).await.unwrap(),
         Deletion::NotDeletable
     );
+    handle.conclude().await.unwrap();
+}
+
+/// Their reports of the IEC 61850 kind are information reports of a named
+/// list, which is all of them we can make their server send.
+#[tokio::test]
+#[ignore = "needs libIEC61850"]
+async fn their_report_is_received() {
+    let server = Server::start().await;
+    let mut running = connection::spawn(server.associate().await, Options::default());
+    let handle = &running.handle;
+    let domain = Scope::Domain("simpleIOGenericIO".to_owned());
+    let names = handle
+        .name_list(NameClass::Variables, domain)
+        .await
+        .unwrap();
+    let control = names
+        .iter()
+        .find_map(|name| name.strip_suffix("$RptEna").filter(|c| c.contains("$RP$")))
+        .expect("their server has no unbuffered report control block");
+
+    for attribute in ["RptEna", "GI"] {
+        let name = item(&format!("{control}${attribute}"));
+        let written = handle.write(&name, Data::Boolean(true)).await.unwrap();
+        assert_eq!(written, Ok(()), "{name}");
+    }
+    let report = timeout(Duration::from_secs(10), running.reports.recv())
+        .await
+        .expect("no report")
+        .unwrap();
+    assert!(matches!(report.variables, Variables::List(_)), "{report:?}");
+    assert!(!report.results.is_empty());
     handle.conclude().await.unwrap();
 }
 

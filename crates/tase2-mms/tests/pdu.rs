@@ -93,6 +93,9 @@ fn what_cannot_be_read_is_rejected_unless_it_is_a_reject() {
     );
     // A damaged reject gets no answer.
     assert_eq!(reject(&[0xa4, 0x03, 0x80, 0x01, 0x07]), None);
+    // Not even one whose damage hides where it ends.
+    assert_eq!(reject(&[0xa4, 0x80, 0x80, 0x7f]), None);
+    assert_eq!(reject(&[0xa4, 0x20, 0x80]), None);
 }
 
 #[test]

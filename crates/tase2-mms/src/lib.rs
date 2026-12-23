@@ -22,6 +22,7 @@ pub mod link;
 pub mod name_list;
 pub mod partner;
 pub mod pdu;
+pub mod report;
 pub mod variable;
 pub mod variable_list;
 

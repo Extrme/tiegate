@@ -4,10 +4,13 @@
 use std::time::Duration;
 
 use tase2_mms::connection::{self, Connection, Handle, Options};
+use tase2_mms::data::Data;
 use tase2_mms::identify::{self, Identity};
 use tase2_mms::initiate::Limits;
 use tase2_mms::link::{self, Link};
 use tase2_mms::pdu::{Pdu, Service};
+use tase2_mms::report::{InformationReport, report_service};
+use tase2_mms::variable::{ObjectName, Variables};
 use tase2_mms::{MmsError, RejectReason, ServiceError};
 use tase2_osi::association::{Association, AssociationConfig, Received};
 use tokio::io::DuplexStream;
@@ -68,6 +71,18 @@ async fn request(peer: &mut Link<DuplexStream>) -> (u32, u8) {
 async fn answer(peer: &mut Link<DuplexStream>, (invoke_id, mark): (u32, u8)) {
     let service = marked(mark);
     send(peer, Pdu::ConfirmedResponse { invoke_id, service }).await;
+}
+
+/// A report that can be told apart by `mark`.
+fn report(mark: i64) -> InformationReport {
+    InformationReport {
+        variables: Variables::List(ObjectName::Vmd("set".into())),
+        results: vec![Ok(Data::Integer(mark))],
+    }
+}
+
+fn unconfirmed(report: &InformationReport) -> Pdu {
+    Pdu::Unconfirmed(report_service(report))
 }
 
 fn ask(handle: &Handle, mark: u8) -> JoinHandle<Result<Service, MmsError>> {
@@ -316,8 +331,9 @@ async fn a_send_that_has_to_wait_does_not_stop_receiving() {
     let handle = connection.handle.clone();
     let large = Service::primitive(4, vec![1; 50_000]);
     let caller = tokio::spawn(async move { handle.request(large).await });
-    let report = Service::primitive(0, vec![2; 50_000]);
-    send(&mut peer, Pdu::Unconfirmed(report.clone())).await;
+    let mut large_report = report(2);
+    large_report.results = vec![Ok(Data::OctetString(vec![2; 50_000]))];
+    send(&mut peer, unconfirmed(&large_report)).await;
     let Pdu::ConfirmedRequest { invoke_id, .. } = next(&mut peer).await else {
         panic!("no request");
     };
@@ -325,7 +341,7 @@ async fn a_send_that_has_to_wait_does_not_stop_receiving() {
     send(&mut peer, Pdu::ConfirmedResponse { invoke_id, service }).await;
 
     assert_eq!(caller.await.unwrap().unwrap(), marked(1));
-    assert_eq!(connection.reports.recv().await.unwrap(), report);
+    assert_eq!(connection.reports.recv().await.unwrap(), large_report);
     assert_eq!(start.elapsed(), Duration::ZERO);
 }
 
@@ -416,12 +432,47 @@ async fn reports_nobody_will_read_are_counted_as_lost() {
     drop(connection.reports);
     let caller = ask(&connection.handle, 1);
     let asked = request(&mut peer).await;
-    send(&mut peer, Pdu::Unconfirmed(marked(0))).await;
+    send(&mut peer, unconfirmed(&report(0))).await;
     // One that cannot even be read.
     peer.association.send(&[0xa3, 0x00]).await.unwrap();
     answer(&mut peer, asked).await;
     caller.await.unwrap().unwrap();
     assert_eq!(connection.handle.lost_reports(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_report_that_cannot_be_decoded_is_counted() {
+    let (mut connection, mut peer) = open(Limits::default(), Options::default()).await;
+    let caller = ask(&connection.handle, 1);
+    let asked = request(&mut peer).await;
+    let damaged: [&[u8]; 2] = [
+        // Lengths left open, and a wrong one inside.
+        &[
+            0xa3, 0x80, 0xa0, 0x80, 0xa1, 0x05, 0x80, 0x03, b's', b'e', b't', 0xa0, 0x7f, 0x85,
+            0x01, 0x05, 0x00, 0x00, 0x00, 0x00,
+        ],
+        // The outer length is more than there is.
+        &[0xa3, 0x20, 0xa0, 0x0c],
+    ];
+    for message in damaged {
+        peer.association.send(message).await.unwrap();
+    }
+    // Readable as a message, but not as a report.
+    send(&mut peer, Pdu::Unconfirmed(Service::primitive(0, vec![1]))).await;
+    // Another unconfirmed service is no report at all.
+    send(
+        &mut peer,
+        Pdu::Unconfirmed(Service::primitive(1, Vec::new())),
+    )
+    .await;
+    send(&mut peer, unconfirmed(&report(7))).await;
+    answer(&mut peer, asked).await;
+    // The peer also gets rejects for the damaged ones, which we ignore here.
+    caller.await.unwrap().unwrap();
+
+    assert_eq!(connection.handle.lost_reports(), 3);
+    assert_eq!(connection.reports.recv().await.unwrap(), report(7));
+    assert!(connection.reports.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -447,18 +498,14 @@ async fn reports_never_hold_up_answers_and_losses_are_counted() {
     let (mut connection, mut peer) = open(Limits::default(), options).await;
     let caller = ask(&connection.handle, 1);
     let asked = request(&mut peer).await;
-    for mark in 0..100 {
-        send(
-            &mut peer,
-            Pdu::Unconfirmed(Service::primitive(0, vec![mark])),
-        )
-        .await;
+    for mark in 0..100_i64 {
+        send(&mut peer, unconfirmed(&report(mark))).await;
     }
     answer(&mut peer, asked).await;
 
     assert_eq!(caller.await.unwrap().unwrap(), marked(1));
     assert_eq!(connection.handle.lost_reports(), 98);
     for mark in 0..2 {
-        assert_eq!(connection.reports.recv().await.unwrap().content, [mark]);
+        assert_eq!(connection.reports.recv().await.unwrap(), report(mark));
     }
 }

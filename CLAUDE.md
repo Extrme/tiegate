@@ -115,4 +115,3 @@ Check AmperFlow for the current state:
 | Partner profile: TASE.2 version, who connects, TLS version | T-1, T-58 |
 | Buying the standards texts | T-5 |
 | Source of the independent TASE.2 peer | T-3 |
-| Load target (points, changes per second, delay) | T-6 |

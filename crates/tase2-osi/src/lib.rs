@@ -15,6 +15,7 @@
 
 pub mod cotp;
 mod error;
+pub mod session;
 pub mod tpkt;
 
 pub use error::{Layer, OsiError};

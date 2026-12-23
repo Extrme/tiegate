@@ -1,8 +1,12 @@
 //! One task per association. It owns the connection; callers hand it requests
 //! over a bounded channel, and each waits for the answer to its own.
 //!
-//! The task never has more requests open than the two sides agreed on. Further
-//! callers wait. A request's time runs from when it goes out.
+//! The peer never holds more requests of ours than the two sides agreed on. A
+//! request that was given up keeps its place until the late answer arrives, and
+//! when every place is held that way the association ends. Further callers
+//! wait. A request's time runs from when it is queued for sending.
+//!
+//! Sending never stops the task from receiving.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,6 +28,12 @@ use crate::initiate::Negotiated;
 use crate::link::Link;
 use crate::partner;
 use crate::pdu::{Pdu, Service};
+
+/// Longer settings mean the same as this, and do not overflow the clock.
+const LONGEST: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// How long closing the connection may take.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -60,16 +70,19 @@ impl Default for Options {
 type Answer = oneshot::Sender<Result<Service, MmsError>>;
 type Done = oneshot::Sender<Result<(), MmsError>>;
 
-enum Command {
-    Request { service: Service, answer: Answer },
-    Conclude { done: Done },
+struct Request {
+    service: Service,
+    answer: Answer,
 }
 
 /// The way to talk to the task of an association.
 #[derive(Debug, Clone)]
 pub struct Handle {
-    commands: mpsc::Sender<Command>,
+    requests: mpsc::Sender<Request>,
+    /// Of its own, so that concluding does not wait behind queued requests.
+    conclusions: mpsc::Sender<Done>,
     lost_reports: Arc<AtomicU64>,
+    max_message: usize,
 }
 
 fn over() -> MmsError {
@@ -80,21 +93,26 @@ impl Handle {
     /// Sends a confirmed request and waits for the answer to it.
     pub async fn request(&self, service: Service) -> Result<Service, MmsError> {
         let (answer, received) = oneshot::channel();
-        let command = Command::Request { service, answer };
-        self.commands.send(command).await.map_err(|_| over())?;
+        let request = Request { service, answer };
+        self.requests.send(request).await.map_err(|_| over())?;
         received.await.unwrap_or_else(|_| Err(over()))
     }
 
     /// Ends the MMS association and releases the one below, after the requests
-    /// that are open have been answered or given up.
+    /// that are open have been answered or given up. Requests that have not
+    /// gone out yet fail.
     pub async fn conclude(&self) -> Result<(), MmsError> {
         let (done, received) = oneshot::channel();
-        let command = Command::Conclude { done };
-        self.commands.send(command).await.map_err(|_| over())?;
+        self.conclusions.send(done).await.map_err(|_| over())?;
         received.await.unwrap_or_else(|_| Err(over()))
     }
 
-    /// Unconfirmed messages dropped because nobody read them in time.
+    /// The largest message the two sides agreed on.
+    pub fn max_message(&self) -> usize {
+        self.max_message
+    }
+
+    /// Unconfirmed messages that did not reach a reader.
     pub fn lost_reports(&self) -> u64 {
         self.lost_reports.load(Ordering::Relaxed)
     }
@@ -112,18 +130,24 @@ pub struct Connection {
 }
 
 /// Starts the task that serves `link`.
-pub fn spawn<S>(link: Link<S>, options: Options) -> Connection
+pub fn spawn<S>(link: Link<S>, mut options: Options) -> Connection
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (command_sender, commands) = mpsc::channel(options.request_queue.max(1));
+    options.request_timeout = options.request_timeout.min(LONGEST);
+    options.keepalive = options.keepalive.min(LONGEST);
+    let (request_sender, requests) = mpsc::channel(options.request_queue.max(1));
+    let (conclusion_sender, conclusions) = mpsc::channel(1);
     let (report_sender, reports) = mpsc::channel(options.report_queue.max(1));
     let lost_reports = Arc::new(AtomicU64::new(0));
+    let max_message = link.negotiated.max_message;
     let actor = Actor {
         association: link.association,
         negotiated: link.negotiated,
         options,
-        commands,
+        requests,
+        conclusions,
+        deserted: false,
         reports: report_sender,
         lost_reports: Arc::clone(&lost_reports),
         pending: HashMap::new(),
@@ -133,20 +157,32 @@ where
     };
     Connection {
         handle: Handle {
-            commands: command_sender,
+            requests: request_sender,
+            conclusions: conclusion_sender,
             lost_reports,
+            max_message,
         },
         reports,
         task: tokio::spawn(actor.run()),
     }
 }
 
-/// A request that waits for its answer.
+/// Who waits for the answer to a request.
+enum Waiting {
+    Caller(Answer),
+    /// Our own sign of life.
+    Keepalive,
+    /// Nobody any more. The request keeps its place until the answer arrives.
+    Nobody {
+        since: Instant,
+    },
+}
+
+/// A request the peer holds.
 struct Pending {
     sent: Instant,
     deadline: Instant,
-    /// `None` for our own sign of life.
-    answer: Option<Answer>,
+    waiting: Waiting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,11 +223,18 @@ impl From<OsiError> for End {
     }
 }
 
+fn failed(why: &str) -> End {
+    End::Failed(MmsError::Ended(why.to_owned()))
+}
+
 struct Actor<S> {
     association: Association<S>,
     negotiated: Negotiated,
     options: Options,
-    commands: mpsc::Receiver<Command>,
+    requests: mpsc::Receiver<Request>,
+    conclusions: mpsc::Receiver<Done>,
+    /// Every handle is gone.
+    deserted: bool,
     reports: mpsc::Sender<Service>,
     lost_reports: Arc<AtomicU64>,
     pending: HashMap<u32, Pending>,
@@ -223,55 +266,62 @@ where
         };
         let ended = || MmsError::Ended(reason.clone());
         for (_, pending) in self.pending.drain() {
-            if let Some(answer) = pending.answer {
+            if let Waiting::Caller(answer) = pending.waiting {
                 let _ = answer.send(Err(ended()));
             }
         }
+        self.fail_queued(&reason);
+        self.requests.close();
+        self.fail_queued(&reason);
         let mut waiting = self.closing.take().map_or(Vec::new(), |c| c.waiting);
-        self.commands.close();
-        while let Ok(command) = self.commands.try_recv() {
-            match command {
-                Command::Request { answer, .. } => {
-                    let _ = answer.send(Err(ended()));
-                }
-                Command::Conclude { done } => waiting.push(done),
-            }
+        self.conclusions.close();
+        while let Ok(done) = self.conclusions.try_recv() {
+            waiting.push(done);
         }
         for done in waiting {
             let _ = done.send(if result.is_ok() { Ok(()) } else { Err(ended()) });
         }
 
         if result.is_ok() {
-            self.association.close().await;
+            let _ = timeout(CLOSE_TIMEOUT, self.association.close()).await;
         } else {
             self.association.abort().await;
         }
         result
     }
 
+    /// Fails the requests that have not gone out.
+    fn fail_queued(&mut self, why: &str) {
+        while let Ok(request) = self.requests.try_recv() {
+            let _ = request.answer.send(Err(MmsError::Ended(why.to_owned())));
+        }
+    }
+
     async fn serve(&mut self) -> Result<std::convert::Infallible, End> {
         loop {
             let now = Instant::now();
             self.expire(now)?;
-            self.conclude_if_drained().await?;
+            self.conclude_if_drained()?;
             if self.keepalive_due().is_some_and(|due| due <= now) {
-                self.send_request(identify::request(), None).await?;
+                self.send_request(identify::request(), Waiting::Keepalive)?;
             }
 
             let accepting = self.closing.is_none() && self.has_room();
             let wake = self.next_deadline(now);
             tokio::select! {
-                command = self.commands.recv(), if accepting => match command {
-                    Some(Command::Request { service, answer }) => {
-                        // A caller that has given up is not worth a request.
-                        if !answer.is_closed() {
-                            self.send_request(service, Some(answer)).await?;
-                        }
+                request = self.requests.recv(), if accepting => match request {
+                    // A caller that has given up is not worth a request.
+                    Some(request) if request.answer.is_closed() => {}
+                    Some(Request { service, answer }) => {
+                        self.send_request(service, Waiting::Caller(answer))?;
                     }
-                    Some(Command::Conclude { done }) => self.start_closing(Some(done)),
                     // Nobody is left to ask anything.
                     None => self.start_closing(None),
                 },
+                done = self.conclusions.recv(), if !self.deserted => {
+                    self.deserted = done.is_none();
+                    self.start_closing(done);
+                }
                 received = self.association.recv() => self.received(received).await?,
                 () = sleep_until(wake) => {}
             }
@@ -284,46 +334,67 @@ where
 
     /// When to ask for a sign of life, if that is possible at all right now.
     fn keepalive_due(&self) -> Option<Instant> {
-        let asking = self.pending.values().any(|p| p.answer.is_none());
+        let asking = self
+            .pending
+            .values()
+            .any(|p| matches!(p.waiting, Waiting::Keepalive));
         (self.closing.is_none() && !asking && self.has_room())
             .then(|| self.heard + self.options.keepalive)
+    }
+
+    /// By when the association ends if no late answer frees a place.
+    fn stuck_deadline(&self) -> Option<Instant> {
+        if self.has_room() {
+            return None;
+        }
+        let mut latest = None;
+        for pending in self.pending.values() {
+            let Waiting::Nobody { since } = pending.waiting else {
+                return None;
+            };
+            latest = latest.max(Some(since));
+        }
+        latest.map(|since| since + self.options.request_timeout)
     }
 
     fn next_deadline(&self, now: Instant) -> Instant {
         self.pending
             .values()
+            .filter(|p| !matches!(p.waiting, Waiting::Nobody { .. }))
             .map(|pending| pending.deadline)
             .chain(self.closing.as_ref().and_then(|c| c.deadline))
             .chain(self.keepalive_due())
+            .chain(self.stuck_deadline())
             .min()
             // Nothing to wait for; look again some time.
-            .unwrap_or(now + Duration::from_secs(3600))
+            .unwrap_or(now + LONGEST)
     }
 
     /// Gives up what has waited too long.
     fn expire(&mut self, now: Instant) -> Result<(), End> {
-        let due: Vec<u32> = self
-            .pending
-            .iter()
-            .filter(|(_, pending)| pending.deadline <= now)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in due {
-            let Some(pending) = self.pending.remove(&id) else {
+        let heard = self.heard;
+        let mut silent = false;
+        for pending in self.pending.values_mut() {
+            if pending.deadline > now || matches!(pending.waiting, Waiting::Nobody { .. }) {
                 continue;
-            };
-            match pending.answer {
-                Some(answer) => {
+            }
+            match std::mem::replace(&mut pending.waiting, Waiting::Nobody { since: now }) {
+                Waiting::Caller(answer) => {
                     let _ = answer.send(Err(MmsError::Timeout));
                 }
                 // Anything heard since we asked is a sign of life too.
-                None if self.heard > pending.sent => {}
-                None => {
-                    return Err(End::Failed(MmsError::Ended(
-                        "no sign of life from the peer".to_owned(),
-                    )));
-                }
+                Waiting::Keepalive => silent |= heard <= pending.sent,
+                Waiting::Nobody { .. } => {}
             }
+        }
+        if silent {
+            return Err(failed("no sign of life from the peer"));
+        }
+        if self
+            .stuck_deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            return Err(failed("the peer leaves every request unanswered"));
         }
         if self
             .closing
@@ -336,12 +407,19 @@ where
         Ok(())
     }
 
+    /// Starts to conclude, or has `done` wait for the end already under way.
     fn start_closing(&mut self, done: Option<Done>) {
-        self.closing = Some(Closing {
-            stage: Stage::Draining,
-            deadline: None,
-            waiting: done.into_iter().collect(),
-        });
+        match &mut self.closing {
+            Some(closing) => closing.waiting.extend(done),
+            None => {
+                self.closing = Some(Closing {
+                    stage: Stage::Draining,
+                    deadline: None,
+                    waiting: done.into_iter().collect(),
+                });
+                self.fail_queued("the association is being concluded");
+            }
+        }
     }
 
     /// Moves on to `stage`, in which the peer has the next step.
@@ -366,11 +444,14 @@ where
         self.closing.as_ref().map(|c| c.stage)
     }
 
-    async fn conclude_if_drained(&mut self) -> Result<(), End> {
-        // Requests that come in while we drain stay queued, so this ends.
-        let drained = self.pending.values().all(|p| p.answer.is_none());
+    fn conclude_if_drained(&mut self) -> Result<(), End> {
+        // Requests that were given up are not waited for.
+        let drained = self
+            .pending
+            .values()
+            .all(|p| matches!(p.waiting, Waiting::Nobody { .. }));
         if self.stage() == Some(Stage::Draining) && drained {
-            self.send(&Pdu::ConcludeRequest).await?;
+            self.send(&Pdu::ConcludeRequest)?;
             self.expect(Stage::Concluding);
         }
         Ok(())
@@ -386,19 +467,23 @@ where
         }
     }
 
-    async fn send(&mut self, pdu: &Pdu) -> Result<(), End> {
-        self.send_bytes(&pdu.encode()).await
+    fn send(&mut self, pdu: &Pdu) -> Result<(), End> {
+        self.queue(&pdu.encode())
     }
 
-    /// A peer that stops reading must not hold us here forever.
-    async fn send_bytes(&mut self, message: &[u8]) -> Result<(), End> {
-        timeout(self.options.request_timeout, self.association.send(message))
-            .await
-            .map_err(|_| MmsError::Timeout)??;
+    /// Lines a message up. It goes out while we wait to receive.
+    fn queue(&mut self, message: &[u8]) -> Result<(), End> {
+        self.association.queue(message)?;
+        // Room for everything we may have open and a few answers more. A peer
+        // that asks and never reads must not fill our memory.
+        let places = usize::from(self.negotiated.max_outstanding) + 4;
+        if self.association.unsent() > places.saturating_mul(self.negotiated.max_message) {
+            return Err(failed("the peer does not take our messages"));
+        }
         Ok(())
     }
 
-    async fn send_request(&mut self, service: Service, answer: Option<Answer>) -> Result<(), End> {
+    fn send_request(&mut self, service: Service, waiting: Waiting) -> Result<(), End> {
         let invoke_id = self.next_invoke_id();
         let message = Pdu::ConfirmedRequest {
             invoke_id,
@@ -407,7 +492,7 @@ where
         }
         .encode();
         if message.len() > self.negotiated.max_message {
-            if let Some(answer) = answer {
+            if let Waiting::Caller(answer) = waiting {
                 let _ = answer.send(Err(MmsError::Protocol(format!(
                     "a request of {} bytes is more than the {} agreed",
                     message.len(),
@@ -420,24 +505,30 @@ where
         let pending = Pending {
             sent,
             deadline: sent + self.options.request_timeout,
-            answer,
+            waiting,
         };
-        // Recorded first: if sending fails, this caller hears of it too.
+        // Recorded first: if queueing fails, this caller hears of it too.
         self.pending.insert(invoke_id, pending);
-        self.send_bytes(&message).await
+        self.queue(&message)
     }
 
     /// Hands an answer to whoever waits for it.
     fn deliver(&mut self, invoke_id: u32, result: Result<Service, MmsError>) {
         match self.pending.remove(&invoke_id) {
-            Some(pending) => {
-                if let Some(answer) = pending.answer {
-                    let _ = answer.send(result);
-                }
+            Some(Pending {
+                waiting: Waiting::Caller(answer),
+                ..
+            }) => {
+                let _ = answer.send(result);
             }
-            // Never asked, or given up already.
-            None => warn!(invoke_id, "an answer nobody waits for"),
+            Some(_) => {}
+            None => warn!(invoke_id, "an answer to nothing we asked"),
         }
+    }
+
+    fn lose_report(&mut self) {
+        let lost = self.lost_reports.fetch_add(1, Ordering::Relaxed) + 1;
+        warn!(lost, "a report was lost");
     }
 
     async fn received(&mut self, received: Result<Received, OsiError>) -> Result<(), End> {
@@ -467,13 +558,23 @@ where
             Err(error) => return Err(error.into()),
         };
         self.heard = Instant::now();
+        // With our release out, nothing more can be sent or asked for.
+        let releasing = self.stage() == Some(Stage::Releasing);
 
         let pdu = match Pdu::decode(&message) {
             Ok(pdu) => pdu,
             Err(error) => {
                 warn!(%error, "a message we cannot read");
-                if let Some(reject) = partner::invalid(&message) {
-                    self.send(&reject).await?;
+                if Pdu::is_unconfirmed(&message) {
+                    self.lose_report();
+                }
+                if let Some(invoke_id) = Pdu::answered_id(&message) {
+                    self.deliver(invoke_id, Err(error));
+                }
+                if let Some(reject) = partner::invalid(&message)
+                    && !releasing
+                {
+                    self.send(&reject)?;
                 }
                 return Ok(());
             }
@@ -491,12 +592,10 @@ where
                 self.deliver(invoke_id, Err(MmsError::Rejected(reason)));
             }
             Pdu::Reject { reason, .. } => warn!(%reason, "the peer rejected a message of ours"),
-            Pdu::Unconfirmed(service) => {
-                if let Err(TrySendError::Full(_)) = self.reports.try_send(service) {
-                    let lost = self.lost_reports.fetch_add(1, Ordering::Relaxed) + 1;
-                    warn!(lost, "a report was lost: nobody read the ones before");
-                }
-            }
+            Pdu::Unconfirmed(service) => match self.reports.try_send(service) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_) | TrySendError::Closed(_)) => self.lose_report(),
+            },
             Pdu::ConcludeResponse if self.stage() == Some(Stage::Concluding) => {
                 timeout(
                     self.options.request_timeout,
@@ -508,7 +607,7 @@ where
             }
             Pdu::ConcludeError(error) if self.stage() == Some(Stage::Concluding) => {
                 let waiting = self.closing.take().map_or(Vec::new(), |c| c.waiting);
-                if waiting.is_empty() {
+                if waiting.is_empty() || self.deserted {
                     // Nobody is left to go on with the association.
                     return Err(End::Failed(MmsError::Service(error)));
                 }
@@ -520,9 +619,10 @@ where
             | Pdu::ConcludeError(_)
             | Pdu::InitiateResponse(_)
             | Pdu::InitiateError(_) => warn!("a message that does not fit here"),
+            request if releasing => warn!(?request, "a request after the conclude"),
             request => {
                 if let Some(answer) = partner::answer(&request, &self.options.identity) {
-                    self.send(&answer).await?;
+                    self.send(&answer)?;
                 }
                 if request == Pdu::ConcludeRequest
                     && matches!(self.stage(), None | Some(Stage::Draining))

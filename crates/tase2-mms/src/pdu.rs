@@ -157,6 +157,27 @@ fn read_service_error(mut reader: Reader<'_>) -> Result<ServiceError, MmsError> 
 }
 
 impl Pdu {
+    /// Whether `message`, readable or not, is an unconfirmed message such as a
+    /// report.
+    pub(crate) fn is_unconfirmed(message: &[u8]) -> bool {
+        Reader::new(message)
+            .read()
+            .is_ok_and(|pdu| pdu.tag == outer(UNCONFIRMED))
+    }
+
+    /// The invoke id of a response or error whose rest cannot be read.
+    pub(crate) fn answered_id(message: &[u8]) -> Option<u32> {
+        let pdu = Reader::new(message).read().ok()?;
+        let tag = if pdu.tag == outer(CONFIRMED_RESPONSE) {
+            Tag::INTEGER
+        } else if pdu.tag == outer(CONFIRMED_ERROR) {
+            Tag::context(0)
+        } else {
+            return None;
+        };
+        invoke_id(&pdu.children().ok()?.expect(tag).ok()?).ok()
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut writer = Writer::new();
         match self {

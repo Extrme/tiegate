@@ -18,7 +18,16 @@ const SECOND: Duration = Duration::from_secs(1);
 
 /// A connection of ours and, on the other side, the bare link of the peer.
 async fn open(peer_limits: Limits, options: Options) -> (Connection, Link<DuplexStream>) {
-    let (left, right) = tokio::io::duplex(1 << 20);
+    open_over(1 << 20, peer_limits, options).await
+}
+
+/// The same over a pipe that holds `room` bytes.
+async fn open_over(
+    room: usize,
+    peer_limits: Limits,
+    options: Options,
+) -> (Connection, Link<DuplexStream>) {
+    let (left, right) = tokio::io::duplex(room);
     let config = AssociationConfig::default();
     let answer = async {
         let incoming = Association::accept(right, &config).await.unwrap();
@@ -295,6 +304,138 @@ async fn errors_and_rejects_reach_their_caller() {
     let huge = Service::primitive(4, vec![0; 70_000]);
     let result = connection.handle.request(huge).await;
     assert!(matches!(result, Err(MmsError::Protocol(_))), "{result:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_that_has_to_wait_does_not_stop_receiving() {
+    let (mut connection, mut peer) =
+        open_over(8 * 1024, Limits::default(), Options::default()).await;
+    let start = Instant::now();
+    // Both sides write more than the pipe holds, and the peer only reads once
+    // its own message is out.
+    let handle = connection.handle.clone();
+    let large = Service::primitive(4, vec![1; 50_000]);
+    let caller = tokio::spawn(async move { handle.request(large).await });
+    let report = Service::primitive(0, vec![2; 50_000]);
+    send(&mut peer, Pdu::Unconfirmed(report.clone())).await;
+    let Pdu::ConfirmedRequest { invoke_id, .. } = next(&mut peer).await else {
+        panic!("no request");
+    };
+    let service = marked(1);
+    send(&mut peer, Pdu::ConfirmedResponse { invoke_id, service }).await;
+
+    assert_eq!(caller.await.unwrap().unwrap(), marked(1));
+    assert_eq!(connection.reports.recv().await.unwrap(), report);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_given_up_keeps_its_place_until_answered() {
+    let one = Limits {
+        max_outstanding: 1,
+        ..Limits::default()
+    };
+    let (connection, mut peer) = open(one, Options::default()).await;
+    let first = ask(&connection.handle, 1);
+    let asked = request(&mut peer).await;
+    let second = ask(&connection.handle, 2);
+    assert!(matches!(first.await.unwrap(), Err(MmsError::Timeout)));
+
+    // The peer still holds the first request.
+    assert!(timeout(5 * SECOND, peer.association.recv()).await.is_err());
+    answer(&mut peer, asked).await;
+    let asked = request(&mut peer).await;
+    answer(&mut peer, asked).await;
+    assert_eq!(second.await.unwrap().unwrap(), marked(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_answers_nothing_loses_the_association() {
+    let two = Limits {
+        max_outstanding: 2,
+        ..Limits::default()
+    };
+    let (connection, mut peer) = open(two, Options::default()).await;
+    let start = Instant::now();
+    let callers: Vec<_> = (0..3).map(|mark| ask(&connection.handle, mark)).collect();
+    request(&mut peer).await;
+    request(&mut peer).await;
+    assert!(connection.task.await.unwrap().is_err());
+    assert_eq!(start.elapsed(), 20 * SECOND);
+    for caller in callers {
+        assert!(caller.await.unwrap().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concluding_does_not_wait_behind_queued_requests() {
+    let one = Limits {
+        max_outstanding: 1,
+        ..Limits::default()
+    };
+    let (connection, mut peer) = open(one, Options::default()).await;
+    let callers: Vec<_> = (0..20).map(|mark| ask(&connection.handle, mark)).collect();
+    let asked = request(&mut peer).await;
+    let handle = connection.handle.clone();
+    let concluding = tokio::spawn(async move { handle.conclude().await });
+    sleep(SECOND).await;
+    answer(&mut peer, asked).await;
+    assert_eq!(next(&mut peer).await, Pdu::ConcludeRequest);
+    send(&mut peer, Pdu::ConcludeResponse).await;
+    assert_eq!(
+        peer.association.recv().await.unwrap(),
+        Received::ReleaseRequest
+    );
+    peer.association.release_response().await.unwrap();
+    concluding.await.unwrap().unwrap();
+
+    let mut answered = 0;
+    for caller in callers {
+        answered += usize::from(caller.await.unwrap().is_ok());
+    }
+    assert_eq!(answered, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_we_cannot_read_reaches_its_caller_at_once() {
+    let (connection, mut peer) = open(Limits::default(), Options::default()).await;
+    let start = Instant::now();
+    let caller = ask(&connection.handle, 1);
+    let (invoke_id, _) = request(&mut peer).await;
+    // A response without a service.
+    let broken = [0xa1, 0x03, 0x02, 0x01, invoke_id as u8];
+    peer.association.send(&broken).await.unwrap();
+    let result = caller.await.unwrap();
+    assert!(matches!(result, Err(MmsError::Protocol(_))), "{result:?}");
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_nobody_will_read_are_counted_as_lost() {
+    let (connection, mut peer) = open(Limits::default(), Options::default()).await;
+    drop(connection.reports);
+    let caller = ask(&connection.handle, 1);
+    let asked = request(&mut peer).await;
+    send(&mut peer, Pdu::Unconfirmed(marked(0))).await;
+    // One that cannot even be read.
+    peer.association.send(&[0xa3, 0x00]).await.unwrap();
+    answer(&mut peer, asked).await;
+    caller.await.unwrap().unwrap();
+    assert_eq!(connection.handle.lost_reports(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_beyond_the_clock_are_cut_short() {
+    let options = Options {
+        keepalive: Duration::MAX,
+        request_timeout: Duration::MAX,
+        ..Options::default()
+    };
+    let (connection, mut peer) = open(Limits::default(), options).await;
+    let caller = ask(&connection.handle, 1);
+    let asked = request(&mut peer).await;
+    answer(&mut peer, asked).await;
+    caller.await.unwrap().unwrap();
 }
 
 #[tokio::test(start_paused = true)]

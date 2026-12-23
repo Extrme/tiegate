@@ -41,3 +41,24 @@ about 1 s for the gateway and the network. The load generator (T-50) goes up to
 twice the target. The load test (T-55) runs at twice the target and must still
 keep the 2 s delay. The numbers are not limits in the code: every limit stays
 configurable.
+
+## BER codec: our own, not `rasn` (T-10)
+
+*2026-12-23, compared with `rasn` 0.30.*
+
+`tase2-ber` is a small reader and writer of our own.
+
+- **Standards texts:** `rasn` decodes into Rust types that describe the whole
+  ASN.1 structure. Writing those types for MMS and ACSE would reproduce the ASN.1
+  modules of the standards, which must not enter the repository. Our code names
+  only the tags it uses.
+- **Limits:** `rasn` stops at a nesting depth of 128 and has no public setting to
+  lower it. We need a limit of 16 and every length checked before allocation.
+- **Tolerance:** unknown values from a partner are kept as raw bytes and reported
+  (T-19). A typed decoder rejects the whole message.
+- **Size:** MMS and ACSE use a small part of ASN.1.
+
+The cost is that we maintain the codec and fuzz it ourselves (T-13).
+
+The reader also accepts the indefinite length form on constructed values, which
+BER allows. The writer always writes definite lengths.

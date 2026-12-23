@@ -10,6 +10,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+proptest = "1"
+thiserror = "2"
 
 [workspace.lints.rust]
 # Pure Rust is mandatory: no own crate may contain unsafe code.

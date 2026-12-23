@@ -131,10 +131,22 @@ fn write_service_error(writer: &mut Writer, tag: Tag, error: ServiceError) {
     });
 }
 
+/// An alternative of a choice: it has to carry a context tag.
+fn choice(value: Tlv<'_>) -> Result<Tlv<'_>, MmsError> {
+    if value.tag.class == Class::Context {
+        Ok(value)
+    } else {
+        Err(MmsError::Protocol(format!(
+            "no alternative, but {}",
+            value.tag
+        )))
+    }
+}
+
 /// Reads the content of a service error.
 fn read_service_error(mut reader: Reader<'_>) -> Result<ServiceError, MmsError> {
     let mut class = reader.expect(Tag::context(0).constructed())?.children()?;
-    let value = class.read()?;
+    let value = choice(class.read()?)?;
     Ok(ServiceError {
         class: value.tag.number,
         code: value.as_i64()?,
@@ -236,7 +248,11 @@ impl Pdu {
                     Some(value) => Some(invoke_id(&value)?),
                     None => None,
                 };
-                let reason = fields.read()?;
+                let reason = choice(fields.read()?)?;
+                // Number 0 is the invoke id above, not a reason.
+                if reason.tag.number == 0 {
+                    return Err(MmsError::Protocol("a reject without a reason".to_owned()));
+                }
                 Pdu::Reject {
                     invoke_id: id,
                     reason: RejectReason {

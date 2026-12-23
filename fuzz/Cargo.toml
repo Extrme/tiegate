@@ -16,6 +16,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 tase2-ber = { path = "../crates/tase2-ber" }
+tase2-mms = { path = "../crates/tase2-mms" }
 tase2-osi = { path = "../crates/tase2-osi" }
 tokio = { version = "1", features = ["io-util", "rt"] }
 tokio-util = { version = "0.7", features = ["codec"] }
@@ -59,6 +60,13 @@ bench = false
 [[bin]]
 name = "acse"
 path = "fuzz_targets/acse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mms_pdu"
+path = "fuzz_targets/mms_pdu.rs"
 test = false
 doc = false
 bench = false

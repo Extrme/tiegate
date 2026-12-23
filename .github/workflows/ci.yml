@@ -67,6 +67,7 @@ jobs:
           export LIBIEC61850_DIR="$RUNNER_TEMP/libiec61850"
           export TIEGATE_PCAP_DIR="$GITHUB_WORKSPACE/target/interop-pcap"
           cargo test --locked -p tase2-osi --test libiec61850 -- --ignored
+          cargo test --locked -p tase2-mms --test libiec61850 -- --ignored
           scripts/check-pcap.sh "$TIEGATE_PCAP_DIR" crates/tase2-osi/tests/captures/interop
 
   deny:

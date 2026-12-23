@@ -183,7 +183,7 @@ listen = "0.0.0.0:102"
         ("points.csv", Some(4), "no partner is called west"),
         ("points.csv", Some(5), "unknown type float"),
         ("points.csv", Some(6), "has no name"),
-        ("points.csv", Some(7), "found record with 2 fields"),
+        ("points.csv", Some(7), "2 fields, where the header has 4"),
     ];
     for ((file, line, message), (expected_file, expected_line, part)) in found.iter().zip(expected)
     {
@@ -195,6 +195,122 @@ listen = "0.0.0.0:102"
         assert!(message.contains(part), "{message} lacks {part}");
     }
     assert_eq!(found.len(), expected.len(), "{found:#?}");
+}
+
+const PLAIN_PARTNER: &str = "points = \"points.csv\"\n[[partner]]\nname = \"north\"\n\
+                             tase2_version = \"2000-08\"\nbilateral_table_id = \"T\"\n\
+                             connect = \"a:102\"\ninsecure_without_tls = true\n";
+
+#[test]
+fn lines_of_the_point_list_are_counted_as_an_editor_does() {
+    // Windows line ends and blank lines.
+    let points = "\r\npartner,domain,name,type\r\nnorth,D,a,real\r\n\r\n\r\n\
+                  north,D,b,float\r\nnorth,D,a,real\r\nnorth,D\r\n";
+    let found = problems("crlf", PLAIN_PARTNER, points);
+    let lines: Vec<_> = found.iter().map(|(_, line, _)| *line).collect();
+    assert_eq!(lines, [Some(6), Some(7), Some(8)], "{found:#?}");
+    assert!(found[1].2.ends_with("on line 3"), "{}", found[1].2);
+}
+
+#[test]
+fn one_mistake_does_not_hide_the_others() {
+    // A misspelled column, and rows with mistakes in the other columns.
+    let points = "partner,domian,name,type\nwest,D,,float\n";
+    let found = problems("column", PLAIN_PARTNER, points);
+    let messages: Vec<_> = found.iter().map(|(_, _, m)| m.as_str()).collect();
+    for part in [
+        "unknown column",
+        "missing",
+        "called west",
+        "no name",
+        "float",
+    ] {
+        assert!(
+            messages.iter().any(|m| m.contains(part)),
+            "{part}: {messages:?}"
+        );
+    }
+
+    // Both kinds of security, and a missing file.
+    let toml = format!(
+        "{PLAIN_PARTNER}[partner.tls]\ncertificate = \"none.pem\"\n\
+         key = \"key.pem\"\nca = \"cert.pem\"\n"
+    );
+    let found = problems("both", &toml, "partner,domain,name,type\nnorth,D,a,real\n");
+    assert_eq!(found.len(), 2, "{found:#?}");
+
+    // A partner without a name is one problem, not one for every point.
+    let toml = PLAIN_PARTNER.replace("name = \"north\"\n", "");
+    let found = problems(
+        "unnamed",
+        &toml,
+        "partner,domain,name,type\nnorth,D,a,real\n",
+    );
+    assert_eq!(found.len(), 1, "{found:#?}");
+
+    let toml = PLAIN_PARTNER.replace("\"a:102\"", "5");
+    let found = problems(
+        "number",
+        &toml,
+        "partner,domain,name,type\nnorth,D,a,real\n",
+    );
+    assert_eq!(found.len(), 1, "{found:#?}");
+}
+
+#[test]
+fn addresses_that_cannot_work_are_refused() {
+    let points = "partner,domain,name,type\nnorth,D,a,real\n";
+    let bad = [
+        ("connect", "2001:db8::1"),
+        ("connect", "http://h:102"),
+        ("connect", "h/x:102"),
+        ("connect", "a:b:102"),
+        ("connect", "[::1:102"),
+        ("connect", "h:+102"),
+        ("connect", "h:0"),
+        ("listen", "0.0.0.0:0"),
+        ("listen", "h:102"),
+    ];
+    for (number, (key, address)) in bad.into_iter().enumerate() {
+        let toml = PLAIN_PARTNER.replace("connect = \"a:102\"", &format!("{key} = {address:?}"));
+        let found = problems(&format!("address{number}"), &toml, points);
+        assert_eq!(found.len(), 1, "{key} {address}: {found:#?}");
+    }
+    let toml = PLAIN_PARTNER.replace("a:102", "[2001:db8::1]:102");
+    let folder = folder("v6", &[("gateway.toml", &toml), ("points.csv", points)]);
+    assert!(config::load(&folder.join("gateway.toml")).is_ok());
+
+    let toml = PLAIN_PARTNER.replace("\"T\"", "\"T \"");
+    assert_eq!(problems("spaced-id", &toml, points).len(), 1);
+}
+
+#[test]
+fn a_private_key_is_never_repeated() {
+    let points = "partner,domain,name,type\nnorth,D,a,real\n";
+    let tls = |key: &str| {
+        PLAIN_PARTNER.replace(
+            "insecure_without_tls = true\n",
+            &format!(
+                "[partner.tls]\ncertificate = \"cert.pem\"\nkey = {key:?}\nca = \"cert.pem\"\n"
+            ),
+        )
+    };
+    // The body of a key without its first line, taken for a path.
+    let found = problems("pasted", &tls("MIIEvQIBADANsecret"), points);
+    assert_eq!(found.len(), 1);
+    assert!(!found[0].2.contains("secret"), "{}", found[0].2);
+
+    let encrypted =
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nx\n-----END ENCRYPTED PRIVATE KEY-----\n";
+    for (number, content) in [encrypted, "junk PRIVATE KEY-----\n"]
+        .into_iter()
+        .enumerate()
+    {
+        let test = format!("key{number}");
+        folder(&test, &[("other.pem", content)]);
+        let found = problems(&test, &tls("other.pem"), points);
+        assert_eq!(found.len(), 1, "{found:#?}");
+    }
 }
 
 #[test]

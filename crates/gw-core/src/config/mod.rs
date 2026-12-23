@@ -186,7 +186,8 @@ pub fn load(path: &Path) -> Result<Config, Vec<Problem>> {
     if let Some(list) = &file.point_list {
         let path = folder.join(list);
         let mut problems = Problems::new(&path);
-        points = points::read(&path, &file.partner_names, &mut problems);
+        let partners = file.all_named.then_some(file.partner_names.as_slice());
+        points = points::read(&path, partners, &mut problems);
         found.append(&mut problems.found);
     }
 

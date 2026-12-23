@@ -22,6 +22,9 @@ pub(super) struct File {
     pub partners: Vec<Partner>,
     /// Every partner named, also those with mistakes.
     pub partner_names: Vec<String>,
+    /// Whether that is all of them: without it, a point cannot be said to name
+    /// no partner.
+    pub all_named: bool,
     pub point_list: Option<PathBuf>,
 }
 
@@ -197,6 +200,7 @@ pub(super) fn read(text: &str, folder: &Path, problems: &mut Problems) -> File {
                         file.partners.push(partner);
                     }
                 }
+                file.all_named = file.partner_names.len() == entries.len();
             }
             _ => document.wrong(&top, value, "partners are written as [[partner]]"),
         },
@@ -238,9 +242,20 @@ fn partner(
                     None
                 }
             });
+    // A wrong ID locks the connection, so a slip of the keys is caught here.
     let bilateral_table_id = document
         .required(&mut table, "bilateral_table_id")
-        .map(|(_, id)| id.to_owned());
+        .and_then(|(value, id)| {
+            let printable = id.bytes().all(|b| (0x20..0x7f).contains(&b));
+            if printable && id.trim() == id {
+                Some(id.to_owned())
+            } else {
+                let message = "bilateral_table_id is printable ASCII \
+                                   without spaces around it";
+                document.wrong(&table, value, message);
+                None
+            }
+        });
     let endpoint = endpoint(document, &mut table);
     let local = address(document, &mut table, "local");
     let remote = address(document, &mut table, "remote");
@@ -261,33 +276,40 @@ fn partner(
     (document.problems.found.len() == before).then_some(partner)
 }
 
-fn endpoint(document: &mut Document<'_, '_>, table: &mut Table<'_, '_>) -> Option<Endpoint> {
-    let connect = document.string(table, "connect");
-    let listen = document.string(table, "listen");
-    match (connect, listen) {
-        (Some((value, text)), None) => {
-            let port = text.rsplit_once(':').and_then(|(host, port)| {
-                let port: u16 = port.parse().ok()?;
-                (!host.is_empty() && !host.contains(char::is_whitespace) && port > 0)
-                    .then_some(port)
-            });
-            if port.is_none() {
-                document.wrong(table, value, "connect must be host:port");
-            }
-            port.map(|_| Endpoint::Connect(text.to_owned()))
-        }
-        (None, Some((value, text))) => {
-            let address: Option<SocketAddr> = text.parse().ok();
-            if address.is_none() {
-                document.wrong(table, value, "listen must be an IP address and a port");
-            }
-            address.map(Endpoint::Listen)
-        }
-        _ => {
-            document.missing(table, "exactly one of connect and listen is needed");
-            None
-        }
+/// Whether `text` is an address, or a host name with a port, that one can
+/// connect to.
+fn connectable(text: &str) -> bool {
+    if let Ok(address) = text.parse::<SocketAddr>() {
+        return address.port() > 0;
     }
+    text.rsplit_once(':').is_some_and(|(host, port)| {
+        let in_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+        !host.is_empty()
+            && host.bytes().all(in_name)
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|port| port > 0)
+    })
+}
+
+fn endpoint(document: &mut Document<'_, '_>, table: &mut Table<'_, '_>) -> Option<Endpoint> {
+    let given = [table.take("connect"), table.take("listen")];
+    if given.iter().flatten().count() != 1 {
+        document.missing(table, "exactly one of connect and listen is needed");
+        return None;
+    }
+    if let Some((value, text)) = document.string(table, "connect") {
+        if !connectable(text) {
+            document.wrong(table, value, "connect must be host:port");
+            return None;
+        }
+        return Some(Endpoint::Connect(text.to_owned()));
+    }
+    let (value, text) = document.string(table, "listen")?;
+    let address = text.parse::<SocketAddr>().ok().filter(|a| a.port() > 0);
+    if address.is_none() {
+        document.wrong(table, value, "listen must be an IP address and a port");
+    }
+    address.map(Endpoint::Listen)
 }
 
 /// Selectors are written in hex.
@@ -355,32 +377,30 @@ fn security(document: &mut Document<'_, '_>, partner: &mut Table<'_, '_>) -> Opt
         }
         switch == Some(true)
     });
-    match (partner.take("tls"), plain.unwrap_or(false)) {
-        (None, true) => Some(Security::Plain),
-        (None, false) => {
+    let plain = plain.unwrap_or(false);
+    let Some(value) = partner.take("tls") else {
+        if !plain {
             let message = "[partner.tls] is missing; without TLS, \
                            insecure_without_tls = true has to say so";
             document.missing(partner, message);
-            None
         }
-        (Some(value), true) => {
-            let message = "both TLS and insecure_without_tls are set";
-            document.wrong(partner, value, message);
-            None
-        }
-        (Some(value), false) => {
-            let mut table = document.table(partner, "tls", value)?;
-            let certificate = pem(document, &mut table, "certificate", "CERTIFICATE-----");
-            let key = pem(document, &mut table, "key", "PRIVATE KEY-----");
-            let ca = pem(document, &mut table, "ca", "CERTIFICATE-----");
-            document.finish(table);
-            Some(Security::Tls {
-                certificate: certificate?,
-                key: key?,
-                ca: ca?,
-            })
-        }
+        return plain.then_some(Security::Plain);
+    };
+    if plain {
+        let message = "both TLS and insecure_without_tls are set";
+        document.wrong(partner, value, message);
     }
+    // The files are checked either way, so that nothing waits for a next run.
+    let mut table = document.table(partner, "tls", value)?;
+    let certificate = pem(document, &mut table, "certificate", "CERTIFICATE-----");
+    let key = pem(document, &mut table, "key", "PRIVATE KEY-----");
+    let ca = pem(document, &mut table, "ca", "CERTIFICATE-----");
+    document.finish(table);
+    Some(Security::Tls {
+        certificate: certificate?,
+        key: key?,
+        ca: ca?,
+    })
 }
 
 /// The path of a PEM file that is there and holds what it should.
@@ -397,19 +417,31 @@ fn pem(
         return None;
     }
     let path = document.folder.join(text);
-    match std::fs::read(&path) {
-        Ok(content) if String::from_utf8_lossy(&content).contains(marker) => Some(path),
-        Ok(_) => {
-            let message = format!("{key}: {} is no PEM file of that kind", path.display());
-            document.wrong(table, value, &message);
-            None
+    // What stands for the private key may be a key or a password written there
+    // by mistake, so it is not repeated.
+    let named = if key == "key" {
+        "the file".to_owned()
+    } else {
+        path.display().to_string()
+    };
+    let problem = match std::fs::read(&path) {
+        Ok(content) => {
+            let content = String::from_utf8_lossy(&content);
+            let begins = content
+                .lines()
+                .any(|line| line.starts_with("-----BEGIN ") && line.trim_end().ends_with(marker));
+            if !begins {
+                "is no PEM file of that kind".to_owned()
+            } else if key == "key" && content.contains("ENCRYPTED") {
+                "holds an encrypted key, which is not supported".to_owned()
+            } else {
+                return Some(path);
+            }
         }
-        Err(error) => {
-            let message = format!("{key}: {} cannot be read: {error}", path.display());
-            document.wrong(table, value, &message);
-            None
-        }
-    }
+        Err(error) => format!("cannot be read: {error}"),
+    };
+    document.wrong(table, value, &format!("{key}: {named} {problem}"));
+    None
 }
 
 fn limits(document: &mut Document<'_, '_>, partner: &mut Table<'_, '_>) -> PartnerLimits {

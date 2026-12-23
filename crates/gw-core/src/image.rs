@@ -1,12 +1,12 @@
 //! The process image: the latest of every point, and the subscriptions that
 //! follow it. Both outputs read from here.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::Notify;
 
-use crate::point::{PointId, PointUpdate, Validity};
+use crate::point::{PointId, PointUpdate, Timestamp, Validity};
 
 /// Whether the last value of a point still stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub enum Availability {
 pub struct PointState {
     pub point: PointId,
     pub availability: Availability,
+    /// Since when the availability has been this one, by our clock.
+    pub since: Timestamp,
     /// The last value received. It stays readable when it no longer stands.
     pub last: Option<PointUpdate>,
 }
@@ -41,6 +43,9 @@ impl PointState {
     }
 }
 
+/// The values of one partner have to reach the image in the order they were
+/// received, with [`disconnected`](Self::disconnected) and
+/// [`connected`](Self::connected) in their places among them.
 #[derive(Debug)]
 pub struct ProcessImage {
     inner: Mutex<Inner>,
@@ -49,6 +54,8 @@ pub struct ProcessImage {
 #[derive(Debug)]
 struct Inner {
     points: BTreeMap<PointId, PointState>,
+    /// Partners whose connection is lost.
+    down: BTreeSet<String>,
     subscribers: Vec<Weak<Queue>>,
 }
 
@@ -65,8 +72,40 @@ struct Waiting {
     /// The image as it was at the start of the subscription.
     first: VecDeque<PointState>,
     later: VecDeque<PointState>,
+    /// Where changes go once `later` is full: the latest of each point, so
+    /// that no subscriber is left with an outdated one. Never more entries
+    /// than there are points.
+    overflow: BTreeMap<PointId, PointState>,
+    /// The points of `overflow`, in the order they got there.
+    order: VecDeque<PointId>,
     lost: u64,
     closed: bool,
+}
+
+impl Waiting {
+    fn push(&mut self, state: &PointState, capacity: usize) {
+        if let Some(older) = self.overflow.get_mut(&state.point) {
+            *older = state.clone();
+            self.lost += 1;
+        } else if self.overflow.is_empty() && self.later.len() < capacity {
+            // While anything is in the overflow, nothing may get ahead of it.
+            self.later.push_back(state.clone());
+        } else {
+            self.order.push_back(state.point.clone());
+            self.overflow.insert(state.point.clone(), state.clone());
+        }
+    }
+
+    fn pop(&mut self) -> Option<PointState> {
+        if let Some(state) = self.first.pop_front() {
+            return Some(state);
+        }
+        if let Some(state) = self.later.pop_front() {
+            return Some(state);
+        }
+        let point = self.order.pop_front()?;
+        self.overflow.remove(&point)
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -75,33 +114,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Inner {
-    fn publish(&mut self, state: &PointState) {
+    /// Hands `states` to every subscriber, each getting all of them at once.
+    fn publish(&mut self, states: &[PointState]) {
+        if states.is_empty() {
+            return;
+        }
         self.subscribers.retain(|subscriber| {
             let Some(queue) = subscriber.upgrade() else {
                 return false;
             };
             let mut waiting = lock(&queue.waiting);
-            if waiting.later.len() < queue.capacity {
-                waiting.later.push_back(state.clone());
-            } else {
-                waiting.lost += 1;
+            for state in states {
+                waiting.push(state, queue.capacity);
             }
             drop(waiting);
             queue.ready.notify_one();
             true
         });
-    }
-
-    fn set(&mut self, point: &PointId, availability: Availability) -> bool {
-        let Some(state) = self.points.get_mut(point) else {
-            return false;
-        };
-        if state.availability != availability {
-            state.availability = availability;
-            let state = state.clone();
-            self.publish(&state);
-        }
-        true
     }
 }
 
@@ -109,12 +138,14 @@ impl ProcessImage {
     /// An image of the points given. Others are not taken in later, so its
     /// size is settled here.
     pub fn new(points: impl IntoIterator<Item = PointId>) -> Arc<Self> {
+        let since = Timestamp::now();
         let points = points
             .into_iter()
             .map(|point| {
                 let state = PointState {
                     point: point.clone(),
                     availability: Availability::Waiting,
+                    since,
                     last: None,
                 };
                 (point, state)
@@ -123,51 +154,87 @@ impl ProcessImage {
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 points,
+                down: BTreeSet::new(),
                 subscribers: Vec::new(),
             }),
         })
     }
 
-    /// Takes in values, all in one step: nobody sees only a part of them.
-    /// Returns how many were for points the image does not have.
+    /// Takes in values in one step: who reads the image, or follows it, finds
+    /// all of them or none. Returns how many were not taken in: for points the
+    /// image does not have, or of a partner whose connection is lost.
     pub fn apply(&self, updates: impl IntoIterator<Item = PointUpdate>) -> usize {
+        // Gathered first: the caller's iterator must not run under the lock.
+        let updates: Vec<_> = updates.into_iter().collect();
         let mut inner = lock(&self.inner);
-        let mut unknown = 0;
+        let Inner { points, down, .. } = &mut *inner;
+        let mut refused = 0;
+        let mut changed = Vec::with_capacity(updates.len());
         for mut update in updates {
             if !update.quality.time_valid {
                 update.source_time = None;
             }
-            let Some(state) = inner.points.get_mut(&update.point) else {
-                unknown += 1;
+            let state = points
+                .get_mut(&update.point)
+                .filter(|_| !down.contains(update.point.partner()));
+            let Some(state) = state else {
+                refused += 1;
                 continue;
             };
-            state.availability = Availability::Current;
+            if state.availability != Availability::Current {
+                state.availability = Availability::Current;
+                state.since = update.received_at;
+            }
             state.last = Some(update);
-            let state = state.clone();
-            inner.publish(&state);
+            changed.push(state.clone());
         }
-        unknown
+        inner.publish(&changed);
+        refused
     }
 
     /// The connection to `partner` is lost: none of its values stands any
-    /// more, all from the same step on.
+    /// more, all from the same step on. Values of it are refused until
+    /// [`connected`](Self::connected).
     pub fn disconnected(&self, partner: &str) {
+        let since = Timestamp::now();
         let mut inner = lock(&self.inner);
-        let points: Vec<_> = inner
-            .points
-            .keys()
-            .filter(|point| point.partner() == partner)
-            .cloned()
-            .collect();
-        for point in points {
-            inner.set(&point, Availability::Disconnected);
+        inner.down.insert(partner.to_owned());
+        let mut changed = Vec::new();
+        for state in inner.points.values_mut() {
+            if state.point.partner() == partner && state.availability != Availability::Disconnected
+            {
+                state.availability = Availability::Disconnected;
+                state.since = since;
+                changed.push(state.clone());
+            }
         }
+        inner.publish(&changed);
     }
 
-    /// The partner turns out not to have `point`. Returns false if the image
-    /// does not have it either.
+    /// The connection to `partner` is there again. Its points stay as they are
+    /// until values arrive.
+    pub fn connected(&self, partner: &str) {
+        lock(&self.inner).down.remove(partner);
+    }
+
+    /// The partner turns out not to have `point`. Returns false if that was
+    /// not taken in, for the same reasons as in [`apply`](Self::apply).
     pub fn not_at_partner(&self, point: &PointId) -> bool {
-        lock(&self.inner).set(point, Availability::NotAtPartner)
+        let since = Timestamp::now();
+        let mut inner = lock(&self.inner);
+        if inner.down.contains(point.partner()) {
+            return false;
+        }
+        let Some(state) = inner.points.get_mut(point) else {
+            return false;
+        };
+        if state.availability != Availability::NotAtPartner {
+            state.availability = Availability::NotAtPartner;
+            state.since = since;
+            let state = state.clone();
+            inner.publish(&[state]);
+        }
+        true
     }
 
     pub fn get(&self, point: &PointId) -> Option<PointState> {
@@ -183,8 +250,9 @@ impl ProcessImage {
     }
 
     /// Follows the image: first every point as it is now, then every change
-    /// from that moment on. `capacity` is how many changes may wait; what goes
-    /// beyond is lost and counted.
+    /// from that moment on. `capacity` is how many changes may wait one by
+    /// one. Beyond it only the latest of each point is kept, and what that
+    /// overwrites is counted.
     pub fn subscribe(&self, capacity: usize) -> Subscription {
         let mut inner = lock(&self.inner);
         let queue = Arc::new(Queue {
@@ -219,9 +287,7 @@ pub struct Subscription {
 impl Subscription {
     /// The next state, if one waits.
     pub fn try_recv(&mut self) -> Option<PointState> {
-        let mut waiting = lock(&self.queue.waiting);
-        let first = waiting.first.pop_front();
-        first.or_else(|| waiting.later.pop_front())
+        lock(&self.queue.waiting).pop()
     }
 
     /// The next state. `None` once the image is gone and nothing waits.
@@ -239,7 +305,7 @@ impl Subscription {
         }
     }
 
-    /// Changes that found no room.
+    /// Changes a later one has overwritten before they were read.
     pub fn lost(&self) -> u64 {
         lock(&self.queue.waiting).lost
     }

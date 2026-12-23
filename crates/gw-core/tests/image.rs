@@ -94,8 +94,32 @@ fn a_lost_partner_invalidates_all_its_points_and_keeps_their_values() {
     image.disconnected("a");
     assert!(drain(&mut subscription).is_empty());
 
-    image.apply([update(point("a", 1), 10)]);
+    // A value of the lost connection that arrives late is not taken.
+    assert_eq!(image.apply([update(point("a", 1), 11)]), 1);
+    assert!(!image.not_at_partner(&point("a", 1)));
+    assert_eq!(value(&image.get(&point("a", 1)).unwrap()), Some(10));
+
+    image.connected("a");
+    assert!(drain(&mut subscription).is_empty());
+    assert_eq!(image.apply([update(point("a", 1), 12)]), 0);
     assert_eq!(drain(&mut subscription)[0].validity(), Validity::Valid);
+}
+
+#[test]
+fn a_change_of_availability_says_when() {
+    let image = ProcessImage::new([point("a", 1), point("a", 2)]);
+    let first = update(point("a", 1), 1);
+    image.apply([first.clone(), update(point("a", 2), 2)]);
+    // A further value changes nothing about since when the point is current.
+    image.apply([update(point("a", 1), 3)]);
+    assert_eq!(image.get(&point("a", 1)).unwrap().since, first.received_at);
+
+    let before = SystemTime::now();
+    image.disconnected("a");
+    let one = image.get(&point("a", 1)).unwrap().since;
+    let two = image.get(&point("a", 2)).unwrap().since;
+    assert!(one >= before);
+    assert_eq!(one, two);
 }
 
 #[test]
@@ -121,15 +145,33 @@ fn points_outside_the_image_are_counted_not_taken_in() {
 }
 
 #[test]
-fn what_finds_no_room_is_counted() {
+fn beyond_the_capacity_the_latest_of_each_point_still_arrives() {
     let image = ProcessImage::new([point("a", 1)]);
     let mut subscription = image.subscribe(3);
     for value in 0..10 {
         image.apply([update(point("a", 1), value)]);
     }
-    assert_eq!(subscription.lost(), 7);
-    // The image at the start and three changes.
-    assert_eq!(drain(&mut subscription).len(), 4);
+    assert_eq!(subscription.lost(), 6);
+    let values: Vec<_> = drain(&mut subscription).iter().map(value).collect();
+    // The image at the start, three changes, and the latest.
+    assert_eq!(values, [None, Some(0), Some(1), Some(2), Some(9)]);
+}
+
+#[test]
+fn a_subscriber_that_is_behind_still_learns_that_a_partner_is_lost() {
+    let points = [point("a", 1), point("a", 2), point("a", 3)];
+    let image = ProcessImage::new(points.clone());
+    let mut subscription = image.subscribe(2);
+    image.apply(points.clone().map(|point| update(point, 1)));
+    image.disconnected("a");
+
+    let mut last = std::collections::HashMap::new();
+    for state in drain(&mut subscription) {
+        last.insert(state.point.clone(), state.validity());
+    }
+    for point in points {
+        assert_eq!(last[&point], Validity::NotValid, "{point}");
+    }
 }
 
 #[test]

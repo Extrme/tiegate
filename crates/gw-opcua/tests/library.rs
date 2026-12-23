@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use opcua::client::{Client, ClientBuilder, DataChangeCallback, IdentityToken, Session};
 use opcua::crypto::{CertificateStore, SecurityPolicy, X509Data};
@@ -502,25 +502,35 @@ async fn the_load_target_is_met() {
         next(&mut received).await;
     }
 
-    let latencies = tokio::spawn(async move {
-        let mut latencies = Vec::new();
-        while latencies.len() < 30_000 {
-            let value = next(&mut received).await;
-            let sent = value.source_timestamp.unwrap();
-            latencies.push((DateTime::now().ticks() - sent.ticks()) / 10_000);
-        }
-        latencies
-    });
+    // When the values of each tick were set, by a clock that does not jump:
+    // the wall clock of a virtual machine can be corrected by seconds.
+    let sent = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let latencies = {
+        let sent = Arc::clone(&sent);
+        tokio::spawn(async move {
+            let mut latencies = Vec::new();
+            while latencies.len() < 30_000 {
+                let value = next(&mut received).await;
+                let Some(Variant::Int32(tick)) = value.value else {
+                    panic!("{value:?}")
+                };
+                let at = sent.lock().unwrap()[usize::try_from(tick).unwrap() - 1];
+                latencies.push(at.elapsed().as_millis());
+            }
+            latencies
+        })
+    };
     let mut every = tokio::time::interval(Duration::from_millis(100));
-    // Every point once in ten seconds, each time with a new value: a new source
-    // time alone is not reported.
-    for (tick, batch) in (0..600).zip(nodes.chunks(50).cycle()) {
+    // Every point once in ten seconds, each time with a new value, the number
+    // of the tick: a new source time alone is not reported. The first is 1, as
+    // the nodes start with 0.
+    for (tick, batch) in (1..=600).zip(nodes.chunks(50).cycle()) {
         every.tick().await;
+        sent.lock().unwrap().push(Instant::now());
         let now = DateTime::now();
-        let number = tick / 100 + 1;
         let values = batch
             .iter()
-            .map(|node| (node, value(number, StatusCode::Good, Some(now))))
+            .map(|node| (node, value(tick, StatusCode::Good, Some(now))))
             .collect();
         server.set(values);
     }

@@ -31,11 +31,13 @@ cargo run -p gw-opcua --example minimal
 ## Load
 
 One server and one client in one process, release build, five subscriptions of
-1,000 items, latency from the source time to receipt:
+1,000 items, latency from setting a value to receiving it, by a monotonic
+clock:
 
 | System | Median | 99 % | Most | Resident memory |
 |---|---|---|---|---|
-| Windows 11, x86_64 | 84 ms | 95 ms | 101 ms | not measured |
+| Windows 11, x86_64 | 83 ms | 95 ms | 105 ms | not measured |
+| Linux, x86_64 (container on that machine) | 94 ms | 96 ms | 102 ms | 32 MB before following, 58 MB after, client included |
 
 The target is 2 s. Most of the latency is the publishing interval of 100 ms.
 

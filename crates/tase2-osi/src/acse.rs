@@ -22,6 +22,7 @@ const CALLING_AP_TITLE: Tag = Tag::context(6).constructed();
 const CALLING_AE_QUALIFIER: Tag = Tag::context(7).constructed();
 const USER_INFORMATION: Tag = Tag::context(30).constructed();
 const SINGLE_ASN1_TYPE: Tag = Tag::context(0).constructed();
+const OCTET_ALIGNED: Tag = Tag::context(1);
 const SOURCE_SERVICE_USER: Tag = Tag::context(1).constructed();
 const SOURCE_SERVICE_PROVIDER: Tag = Tag::context(2).constructed();
 const REASON: Tag = Tag::context(0);
@@ -328,7 +329,11 @@ fn read_user_information(field: &Tlv<'_>) -> Result<Option<UserInformation>, Ber
     // The transfer syntax may be named; there is only one.
     external.optional(Tag::OID)?;
     let context = external.expect(Tag::INTEGER)?.as_i64()?;
-    let value = external.expect(SINGLE_ASN1_TYPE)?;
+    // Both forms carry the same encoded message.
+    let value = external.read()?;
+    if value.tag != SINGLE_ASN1_TYPE && value.tag != OCTET_ALIGNED {
+        return Err(BerError::InvalidValue("user information"));
+    }
     Ok(Some(UserInformation {
         context,
         data: value.value().to_vec(),

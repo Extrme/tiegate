@@ -1,5 +1,9 @@
 use tase2_ber::Oid;
+use tase2_osi::acse::{Aare, Apdu, Diagnostic, Naming, UserInformation, mms_application_context};
 use tase2_osi::association::{Association, AssociationConfig, OsiAddress, Received};
+use tase2_osi::cotp::{CotpConfig, CotpConnection};
+use tase2_osi::presentation::{self, Pdv};
+use tase2_osi::session::{SessionConnect, Spdu};
 use tase2_osi::{Layer, OsiError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -109,9 +113,175 @@ async fn an_abort_reaches_the_peer() {
     assert_eq!(
         received.unwrap(),
         Received::Abort {
-            detail: "aborted by the user".to_owned()
+            detail: "aborted by the user (ACSE abort by the user)".to_owned()
         }
     );
+}
+
+/// A called side that answers the connect with whatever `answer` builds, then
+/// returns the next thing the caller sends.
+async fn answered_by(answer: Spdu) -> (Result<Vec<u8>, OsiError>, Option<Spdu>) {
+    let (left, right) = tokio::io::duplex(4096);
+    let (caller, called) = configs();
+    let peer = async {
+        let mut cotp = CotpConnection::accept(
+            right,
+            &CotpConfig {
+                local_tsap: called.local.t_selector.clone(),
+                ..CotpConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        cotp.recv().await.unwrap();
+        cotp.send(&answer.encode().unwrap()).await.unwrap();
+        let next = cotp.recv().await.unwrap();
+        next.map(|message| Spdu::decode(&message).unwrap())
+    };
+    let connect = async {
+        Association::connect(left, &caller, REQUEST)
+            .await
+            .map(|(_, response)| response)
+    };
+    tokio::join!(connect, peer)
+}
+
+/// A session accept around an ACSE response of the called side.
+fn accept_with(results: Vec<i64>, change: impl FnOnce(&mut Aare)) -> Spdu {
+    let (_, called) = configs();
+    let mut response = Aare {
+        application_context: mms_application_context(),
+        result: 0,
+        diagnostic: Diagnostic::NONE,
+        responding: Naming {
+            ap_title: called.local.ap_title,
+            ae_qualifier: called.local.ae_qualifier,
+        },
+        user_information: Some(UserInformation {
+            context: 3,
+            data: RESPONSE.to_vec(),
+        }),
+    };
+    change(&mut response);
+    let accept = presentation::Accept {
+        responding_selector: None,
+        results,
+        user_data: vec![Pdv {
+            context: 1,
+            data: Apdu::AssociateResult(response).encode(),
+        }],
+    };
+    Spdu::Accept(SessionConnect {
+        user_data: accept.encode(),
+        ..SessionConnect::default()
+    })
+}
+
+fn is_abort(spdu: Option<Spdu>, flags_wanted: u8) -> bool {
+    matches!(spdu, Some(Spdu::Abort { flags, .. }) if flags == flags_wanted)
+}
+
+#[tokio::test]
+async fn a_responder_with_other_names_is_not_taken() {
+    let (result, sent) = answered_by(accept_with(vec![0, 0], |response| {
+        response.responding.ap_title = Some(Oid::new(&[1, 1, 999, 77]).unwrap());
+    }))
+    .await;
+    assert_refused(&result.unwrap_err(), Layer::Acse, "1.1.999.77");
+    assert!(is_abort(sent, 3));
+
+    // Names are optional in a response.
+    let (result, _) = answered_by(accept_with(vec![0, 0], |response| {
+        response.responding = Naming::default();
+    }))
+    .await;
+    assert_eq!(result.unwrap(), RESPONSE);
+}
+
+#[tokio::test]
+async fn an_accept_that_does_not_fit_the_request_is_aborted() {
+    let (result, sent) = answered_by(accept_with(vec![0, 2], |_| {})).await;
+    assert_refused(&result.unwrap_err(), Layer::Presentation, "MMS context");
+    assert!(is_abort(sent, 3));
+
+    let (result, sent) = answered_by(accept_with(vec![0, 0], |response| {
+        response.application_context = Oid::new(&[1, 2, 3]).unwrap();
+    }))
+    .await;
+    assert!(matches!(result, Err(OsiError::Protocol { .. })));
+    assert!(is_abort(sent, 5));
+}
+
+#[tokio::test]
+async fn a_rejection_keeps_the_mms_answer() {
+    let (result, _) = answered_by(accept_with(vec![0, 0], |response| {
+        response.result = 1;
+    }))
+    .await;
+    let Err(OsiError::Rejected { response, .. }) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(response, RESPONSE);
+
+    let (caller, called) = configs();
+    let (left, right) = tokio::io::duplex(1024);
+    let refuse = async {
+        let incoming = Association::accept(right, &called).await.unwrap();
+        incoming
+            .refuse(Diagnostic::User(1), Some(RESPONSE))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(Association::connect(left, &caller, REQUEST), refuse);
+    let Err(OsiError::Rejected { response, .. }) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(response, RESPONSE);
+}
+
+#[tokio::test]
+async fn the_accepting_side_can_release_too() {
+    let (caller, called) = configs();
+    let (mut caller, mut called) = establish(caller, called).await.unwrap();
+    called.release_request().await.unwrap();
+    assert!(called.send(&[0x04, 0x00]).await.is_err());
+    assert_eq!(caller.recv().await.unwrap(), Received::ReleaseRequest);
+    caller.release_response().await.unwrap();
+    assert!(caller.send(&[0x04, 0x00]).await.is_err());
+    assert_eq!(called.recv().await.unwrap(), Received::ReleaseResponse);
+}
+
+#[tokio::test]
+async fn a_release_without_user_data_is_taken_as_normal() {
+    let (mut peer, stream) = tokio::io::duplex(4096);
+    let (_, called) = configs();
+    let (caller, _) = configs();
+    let (left, mut right) = tokio::io::duplex(4096);
+    // Record what a caller sends to set up, and play it to a fresh called side.
+    let record = async {
+        let mut seen = Vec::new();
+        let mut buffer = [0; 1024];
+        // The connection request.
+        let n = right.read(&mut buffer).await.unwrap();
+        seen.extend_from_slice(&buffer[..n]);
+        right
+            .write_all(&[3, 0, 0, 14, 9, 0xd0, 0, 1, 0, 1, 0, 0xc0, 1, 0x0d])
+            .await
+            .unwrap();
+        let n = right.read(&mut buffer).await.unwrap();
+        seen.extend_from_slice(&buffer[..n]);
+        drop(right);
+        seen
+    };
+    let (_, seen) = tokio::join!(Association::connect(left, &caller, REQUEST), record);
+    peer.write_all(&seen).await.unwrap();
+    let incoming = Association::accept(stream, &called).await.unwrap();
+    let mut association = incoming.accept(RESPONSE).await.unwrap();
+    // A finish with no parameters at all.
+    peer.write_all(&[3, 0, 0, 9, 2, 0xf0, 0x80, 0x09, 0x00])
+        .await
+        .unwrap();
+    assert_eq!(association.recv().await.unwrap(), Received::ReleaseRequest);
 }
 
 #[tokio::test]

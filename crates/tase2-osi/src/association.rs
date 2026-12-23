@@ -6,9 +6,11 @@
 //! association, `accept` waits for the peer to start it.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use tase2_ber::Oid;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::timeout;
 
 use crate::acse::{Aare, Aarq, Apdu, Diagnostic, Naming, UserInformation, mms_application_context};
 use crate::cotp::{CotpConfig, CotpConnection};
@@ -29,6 +31,8 @@ const SELECTOR_UNKNOWN: &str = "the peer called a session selector we do not hav
 const ADDRESS_UNKNOWN: i64 = 3;
 /// ACSE result "rejected permanently".
 const REJECTED_PERMANENT: i64 = 1;
+/// How long a peer that does not read may hold up an abort.
+const ABORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How one end of an association is addressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +123,8 @@ pub struct Association<S> {
     mms_context: i64,
     /// Further messages from the same packet.
     queued: VecDeque<Vec<u8>>,
+    /// We are releasing, or the association is gone: no more data goes out.
+    closing: bool,
 }
 
 /// An association the peer has asked for and that is not answered yet.
@@ -171,6 +177,7 @@ where
             acse_context,
             mms_context,
             queued: VecDeque::new(),
+            closing: false,
         }
     }
 
@@ -181,6 +188,12 @@ where
         config: &AssociationConfig,
         request: &[u8],
     ) -> Result<(Self, Vec<u8>), OsiError> {
+        if config.acse_context == config.mms_context {
+            return Err(OsiError::protocol(
+                Layer::Presentation,
+                "acse_context and mms_context have to differ",
+            ));
+        }
         let cotp = CotpConnection::connect(stream, &config.cotp()).await?;
         let mut association = Self::new(cotp, config.acse_context, config.mms_context);
 
@@ -218,16 +231,34 @@ where
         });
         association.send_spdu(&spdu).await?;
 
-        match association.recv_spdu().await? {
+        let reply = match association.recv_spdu().await {
+            Ok(reply) => reply,
+            Err(error) => {
+                if is_unreadable(&error) {
+                    association.give_up(ABORT_PROTOCOL_ERROR).await;
+                }
+                return Err(error);
+            }
+        };
+        match reply {
             Spdu::Accept(accept) => {
                 let answer = match accept.unsupported() {
                     Some(code) => Err(refused(Layer::Session, refusal_reason(Some(code)))),
-                    None => association.read_accept(&connect.contexts, &accept.user_data),
+                    None => association.read_accept(
+                        &config.remote,
+                        &connect.contexts,
+                        &accept.user_data,
+                    ),
                 };
                 match answer {
                     Ok(answer) => Ok((association, answer)),
                     Err(error) => {
-                        association.give_up(ABORT_BY_USER).await;
+                        let flags = if is_unreadable(&error) {
+                            ABORT_PROTOCOL_ERROR
+                        } else {
+                            ABORT_BY_USER
+                        };
+                        association.give_up(flags).await;
                         Err(error)
                     }
                 }
@@ -235,20 +266,24 @@ where
             Spdu::Refuse { reason, user_data } => {
                 Err(refusal(&connect.contexts, reason, &user_data))
             }
-            Spdu::Abort { flags, .. } => Err(OsiError::Aborted {
+            Spdu::Abort { flags, user_data } => Err(OsiError::Aborted {
                 layer: Layer::Session,
-                detail: format!("connection setup: {}", abort_reason(flags)),
+                detail: format!("connection setup: {}", abort_detail(flags, &user_data)),
             }),
-            _ => Err(OsiError::protocol(
-                Layer::Session,
-                "expected accept or refuse",
-            )),
+            _ => {
+                association.give_up(ABORT_PROTOCOL_ERROR).await;
+                Err(OsiError::protocol(
+                    Layer::Session,
+                    "expected accept or refuse",
+                ))
+            }
         }
     }
 
     /// The MMS answer inside an accepting response.
     fn read_accept(
         &self,
+        remote: &OsiAddress,
         proposed: &[ContextProposal],
         user_data: &[u8],
     ) -> Result<Vec<u8>, OsiError> {
@@ -266,10 +301,20 @@ where
             ));
         };
         if result.result != 0 {
-            return Err(refused(Layer::Acse, result.diagnostic.describe()));
+            return Err(acse_refusal(result));
+        }
+        if result.application_context != mms_application_context() {
+            return Err(OsiError::protocol(
+                Layer::Acse,
+                "response with another application context",
+            ));
+        }
+        if let Some(mismatch) = responder_mismatch(remote, &result.responding) {
+            return Err(refused(Layer::Acse, mismatch));
         }
         result
             .user_information
+            .filter(|information| information.context == self.mms_context)
             .map(|information| information.data)
             .ok_or_else(|| OsiError::protocol(Layer::Acse, "response without an MMS answer"))
     }
@@ -310,7 +355,8 @@ where
         match diagnostic {
             Some(diagnostic) => {
                 let reason = diagnostic.describe();
-                incoming.refuse(diagnostic).await?;
+                // The peer may be gone already; the reason still counts.
+                let _ = incoming.refuse(diagnostic, None).await;
                 Err(refused(Layer::Acse, reason))
             }
             None => Ok(incoming),
@@ -322,7 +368,7 @@ where
     async fn reject(mut self, rejection: Rejection) -> OsiError {
         match rejection {
             Rejection::Unreadable(error) => {
-                if matches!(error, OsiError::Protocol { .. }) {
+                if is_unreadable(&error) {
                     self.give_up(ABORT_PROTOCOL_ERROR).await;
                 }
                 error
@@ -352,8 +398,15 @@ where
 
     /// Sends one MMS message.
     ///
-    /// Not cancel safe: see [`CotpConnection::send`].
+    /// Not cancel safe: see [`CotpConnection::send`]. Fails once we have asked
+    /// for or confirmed a release, or the association has ended.
     pub async fn send(&mut self, message: &[u8]) -> Result<(), OsiError> {
+        if self.closing {
+            return Err(OsiError::protocol(
+                Layer::Session,
+                "the association is being released or has ended",
+            ));
+        }
         let data = envelope(self.mms_context, message);
         self.send_spdu(&Spdu::Data(data)).await
     }
@@ -391,11 +444,13 @@ where
                     self.expect_acse(&user_data, |apdu| {
                         matches!(apdu, Apdu::ReleaseResponse { .. })
                     })?;
+                    self.closing = true;
                     return Ok(Received::ReleaseResponse);
                 }
-                Spdu::Abort { flags, .. } => {
+                Spdu::Abort { flags, user_data } => {
+                    self.closing = true;
                     return Ok(Received::Abort {
-                        detail: abort_reason(flags).to_owned(),
+                        detail: abort_detail(flags, &user_data),
                     });
                 }
                 Spdu::Refuse { reason, .. } => {
@@ -416,6 +471,7 @@ where
     pub async fn release_request(&mut self) -> Result<(), OsiError> {
         let apdu = Apdu::ReleaseRequest { reason: 0 };
         let user_data = envelope(self.acse_context, &apdu.encode());
+        self.closing = true;
         self.send_spdu(&Spdu::Finish { user_data }).await
     }
 
@@ -423,6 +479,7 @@ where
     pub async fn release_response(&mut self) -> Result<(), OsiError> {
         let apdu = Apdu::ReleaseResponse { reason: 0 };
         let user_data = envelope(self.acse_context, &apdu.encode());
+        self.closing = true;
         self.send_spdu(&Spdu::Disconnect { user_data }).await
     }
 
@@ -437,8 +494,8 @@ where
             flags: ABORT_BY_USER,
             user_data,
         };
-        let _ = self.send_spdu(&abort).await;
-        self.close().await;
+        let _ = timeout(ABORT_TIMEOUT, self.send_spdu(&abort)).await;
+        let _ = timeout(ABORT_TIMEOUT, self.close()).await;
     }
 
     /// Closes the connection, after a release or an abort by the peer.
@@ -452,14 +509,19 @@ where
             flags,
             user_data: Vec::new(),
         };
-        let _ = self.send_spdu(&abort).await;
+        let _ = timeout(ABORT_TIMEOUT, self.send_spdu(&abort)).await;
     }
 
+    /// The ACSE PDU of a finish or disconnect. A peer that sends none at all is
+    /// taken to mean a normal release.
     fn expect_acse(
         &self,
         user_data: &[u8],
         wanted: impl Fn(&Apdu) -> bool,
     ) -> Result<(), OsiError> {
+        if user_data.is_empty() {
+            return Ok(());
+        }
         let pdvs = presentation::decode_data(user_data)?;
         let pdv = pdvs
             .iter()
@@ -513,9 +575,14 @@ where
         Ok(self.association)
     }
 
-    /// Refuses the association.
-    pub async fn refuse(mut self, diagnostic: Diagnostic) -> Result<(), OsiError> {
-        let answer = self.answer(REJECTED_PERMANENT, diagnostic, None);
+    /// Refuses the association. `response` is the MMS answer to send along, if
+    /// MMS is the reason.
+    pub async fn refuse(
+        mut self,
+        diagnostic: Diagnostic,
+        response: Option<&[u8]>,
+    ) -> Result<(), OsiError> {
+        let answer = self.answer(REJECTED_PERMANENT, diagnostic, response);
         let reject = presentation::Reject {
             results: self.results.clone(),
             user_data: vec![answer],
@@ -653,7 +720,7 @@ fn refusal(proposed: &[ContextProposal], reason: Option<u8>, user_data: &[u8]) -
                 _ => None,
             });
         if let Some(result) = answer {
-            return refused(Layer::Acse, result.diagnostic.describe());
+            return acse_refusal(result);
         }
         if !reject.results.is_empty()
             && let Err(error) = presentation::check_results(proposed, &reject.results)
@@ -665,6 +732,57 @@ fn refusal(proposed: &[ContextProposal], reason: Option<u8>, user_data: &[u8]) -
         }
     }
     refused(Layer::Session, refusal_reason(reason))
+}
+
+/// An error that means the peer's message could not be taken.
+fn is_unreadable(error: &OsiError) -> bool {
+    matches!(error, OsiError::Protocol { .. } | OsiError::TooLarge { .. })
+}
+
+fn acse_refusal(result: Aare) -> OsiError {
+    let reason = result.diagnostic.describe();
+    match result.user_information {
+        Some(information) => OsiError::Rejected {
+            reason: reason.to_owned(),
+            response: information.data,
+        },
+        None => refused(Layer::Acse, reason),
+    }
+}
+
+/// What an abort says: the session flags, and who ACSE names as its source.
+fn abort_detail(flags: u8, user_data: &[u8]) -> String {
+    let source = presentation::decode_abort(user_data).ok().and_then(|pdvs| {
+        pdvs.iter().find_map(|pdv| match Apdu::decode(&pdv.data) {
+            Ok(Apdu::Abort { source }) => Some(source),
+            _ => None,
+        })
+    });
+    match source {
+        Some(0) => format!("{} (ACSE abort by the user)", abort_reason(flags)),
+        Some(_) => format!("{} (ACSE abort by the provider)", abort_reason(flags)),
+        None => abort_reason(flags).to_owned(),
+    }
+}
+
+/// The peer may leave its names out of its response. One it gives has to match
+/// the bilateral table.
+fn responder_mismatch(remote: &OsiAddress, responding: &Naming) -> Option<String> {
+    if let (Some(expected), Some(got)) = (&remote.ap_title, &responding.ap_title)
+        && expected != got
+    {
+        return Some(format!(
+            "the peer answered with AP title {got}, remote.ap_title={expected}"
+        ));
+    }
+    if let (Some(expected), Some(got)) = (remote.ae_qualifier, responding.ae_qualifier)
+        && expected != got
+    {
+        return Some(format!(
+            "the peer answered with AE qualifier {got}, remote.ae_qualifier={expected}"
+        ));
+    }
+    None
 }
 
 /// Checks the names against the bilateral table. A name we do not have

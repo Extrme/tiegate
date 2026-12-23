@@ -57,9 +57,11 @@ pub struct CotpConnection<S> {
     max_tsdu: usize,
     /// Segments of the message that is being received.
     partial: BytesMut,
-    /// Message boundaries are lost: after a failed receive, or a send that did
-    /// not finish.
-    broken: bool,
+    /// Message boundaries are lost in this direction: after a failed receive,
+    /// or a send that did not finish. The other direction stays usable, so
+    /// that a peer can still be told why.
+    receive_broken: bool,
+    send_broken: bool,
 }
 
 impl<S> std::fmt::Debug for CotpConnection<S> {
@@ -82,7 +84,8 @@ where
             tpdu_size: MIN_TPDU_SIZE,
             max_tsdu: config.max_tsdu,
             partial: BytesMut::new(),
-            broken: false,
+            receive_broken: false,
+            send_broken: false,
         }
     }
 
@@ -196,12 +199,12 @@ where
     /// Sends one message, split into as many data TPDUs as it needs.
     ///
     /// Not cancel safe: if the call is dropped or fails, part of the message
-    /// may be on the wire, so the connection refuses all further use.
+    /// may be on the wire, so the connection refuses to send anything more.
     pub async fn send(&mut self, message: &[u8]) -> Result<(), OsiError> {
-        self.check_usable()?;
-        self.broken = true;
+        check_usable(self.send_broken)?;
+        self.send_broken = true;
         self.send_segments(message).await?;
-        self.broken = false;
+        self.send_broken = false;
         Ok(())
     }
 
@@ -229,12 +232,12 @@ where
     /// between two messages.
     ///
     /// Cancel safe: segments received so far are kept for the next call. After
-    /// an error the connection refuses all further use.
+    /// an error the connection refuses to receive anything more.
     pub async fn recv(&mut self) -> Result<Option<Bytes>, OsiError> {
-        self.check_usable()?;
+        check_usable(self.receive_broken)?;
         let received = self.receive_message().await;
         if received.is_err() {
-            self.broken = true;
+            self.receive_broken = true;
         }
         received
     }
@@ -288,16 +291,6 @@ where
         let _ = self.framed.get_mut().shutdown().await;
     }
 
-    fn check_usable(&self) -> Result<(), OsiError> {
-        if self.broken {
-            return Err(OsiError::protocol(
-                Layer::Cotp,
-                "connection is unusable after an earlier failure",
-            ));
-        }
-        Ok(())
-    }
-
     /// Answers a connection request with a refusal. The reason for refusing is
     /// what the caller reports, so a failure to send it is not.
     async fn refuse(&mut self, destination_ref: u16, reason: u8) {
@@ -317,6 +310,16 @@ where
     async fn next_packet(&mut self) -> Result<Option<Bytes>, OsiError> {
         self.framed.next().await.transpose().map_err(OsiError::from)
     }
+}
+
+fn check_usable(broken: bool) -> Result<(), OsiError> {
+    if broken {
+        return Err(OsiError::protocol(
+            Layer::Cotp,
+            "connection is unusable after an earlier failure",
+        ));
+    }
+    Ok(())
 }
 
 /// What the reason of a disconnect request means, with its number.

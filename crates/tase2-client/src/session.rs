@@ -11,21 +11,27 @@ use tase2_mms::MmsError;
 use tase2_mms::connection::{self, Connection, Handle, Options};
 use tase2_mms::initiate::Limits;
 use tase2_mms::link;
+use tase2_mms::report::InformationReport;
 use tase2_mms::variable::ObjectName;
 use tase2_osi::association::AssociationConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep, timeout, timeout_at};
-use tracing::{info, warn};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at};
+use tracing::{error, info, warn};
 
 use crate::check::{CheckError, Checked, Expected, Refusal, check};
 use crate::data_sets::{DataSet, DataSetError, Prefix, set_up};
-use crate::point::PointKind;
+use crate::point::{Layout, PointKind};
+use crate::reports::{Points, Taken, Update};
 use crate::transfer_sets::{self, ReportSettings, TransferSet, TransferSetError};
 
 /// Events that may wait to be read before the session waits for its reader.
 const EVENTS: usize = 64;
+/// How often an open connection is asked whether reports were lost.
+const LOOK_FOR_LOSSES: Duration = Duration::from_secs(1);
+/// How often what a partner sends wrongly is logged.
+const COMPLAINTS: Duration = Duration::from_secs(10);
 
 /// Opens the byte stream to the partner, however the two sides are set up.
 pub trait Transport: Send + 'static {
@@ -54,6 +60,8 @@ pub struct Settings {
     /// What the names of our data sets begin with.
     pub prefix: Prefix,
     pub reports: ReportSettings,
+    /// How the partner lays out the types of its points.
+    pub layout: Layout,
     pub association: AssociationConfig,
     pub limits: Limits,
     pub options: Options,
@@ -75,12 +83,18 @@ pub enum State {
     Locked,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     State(State),
     Checked(Checked),
     /// The data sets now on the partner's server.
     DataSets(Vec<DataSet>),
+    /// New values, in the order they came.
+    Updates(Vec<Update>),
+    /// Something the partner sent could not be taken.
+    BadMessage(String),
+    /// This many reports found no room and are gone.
+    Lost(u64),
     /// Raised once, when the connection is locked.
     Alarm(Refusal),
     /// An attempt failed or a connection ended; it will be tried again.
@@ -121,6 +135,8 @@ struct Driver<T> {
     settings: Settings,
     events: mpsc::Sender<Event>,
     release: mpsc::Receiver<()>,
+    /// When the last complaint about the partner was logged.
+    logged: Option<Instant>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -307,6 +323,72 @@ impl<T: Transport> Driver<T> {
         error.map(Err).ok_or(Stopped)
     }
 
+    fn points(&self, data_sets: &[DataSet]) -> Points {
+        let mapped = self.settings.points.iter();
+        let kinds = mapped.map(|point| (point.name.clone(), point.kind));
+        Points::new(kinds, data_sets, self.settings.layout)
+    }
+
+    /// Tells what a report says.
+    async fn take(
+        &mut self,
+        points: &mut Points,
+        report: &InformationReport,
+    ) -> Result<(), Stopped> {
+        match points.report(report) {
+            Ok(taken) => self.deliver(taken).await,
+            Err(error) => self.complain(error.to_string()).await,
+        }
+    }
+
+    /// Tells of something the partner sent that could not be taken. A partner
+    /// that keeps at it fills no log.
+    async fn complain(&mut self, what: String) -> Result<(), Stopped> {
+        if self.logged.is_none_or(|at| at.elapsed() >= COMPLAINTS) {
+            self.logged = Some(Instant::now());
+            let partner = &self.settings.partner;
+            warn!(%partner, %what, "the partner sent what cannot be taken");
+        }
+        self.tell(Event::BadMessage(what)).await
+    }
+
+    async fn deliver(&mut self, taken: Taken) -> Result<(), Stopped> {
+        let complaints = [
+            (taken.unreadable, "values cannot be read"),
+            (taken.refused, "points came without a value"),
+            (taken.unknown, "values are for no point of the mapping"),
+        ];
+        for (count, what) in complaints {
+            if count > 0 {
+                self.complain(format!("{count} {what}")).await?;
+            }
+        }
+        if taken.updates.is_empty() {
+            return Ok(());
+        }
+        self.tell(Event::Updates(taken.updates)).await
+    }
+
+    /// Reports that found no room or could not be read, and may have held state
+    /// changes.
+    async fn count_lost(
+        &mut self,
+        handle: &Handle,
+        points: &mut Points,
+        before: &mut u64,
+    ) -> Result<(), Stopped> {
+        let now = handle.lost_reports();
+        if now == *before {
+            return Ok(());
+        }
+        let more = now.saturating_sub(*before);
+        *before = now;
+        // A point may have changed and changed back unseen.
+        points.forget();
+        error!(partner = %self.settings.partner, more, "reports were lost");
+        self.tell(Event::Lost(more)).await
+    }
+
     /// Holds an open connection until it ends.
     async fn hold(&mut self, open: Open) -> Result<(), Stopped> {
         let Open {
@@ -339,17 +421,34 @@ impl<T: Transport> Driver<T> {
         if !blocks.is_empty() {
             warn!(%partner, ?blocks, "the partner does not list blocks the client needs");
         }
+        let mut points = self.points(&data_sets);
         self.tell(Event::Checked(checked)).await?;
         self.tell(Event::DataSets(data_sets)).await?;
         self.tell(Event::State(State::Active)).await?;
+        let mut lost = 0;
+        // A loss puts nothing into the queue that would wake us.
+        let mut look = interval(LOOK_FOR_LOSSES);
+        look.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let ended = loop {
             tokio::select! {
+                biased;
                 () = self.events.closed() => return Err(Stopped),
-                // Reports are read once there are transfer sets.
-                Some(_) = connection.reports.recv() => {}
+                _ = look.tick() => {
+                    self.count_lost(&connection.handle, &mut points, &mut lost).await?;
+                }
                 ended = &mut connection.task => break ended,
+                Some(report) = connection.reports.recv() => {
+                    self.count_lost(&connection.handle, &mut points, &mut lost).await?;
+                    self.take(&mut points, &report).await?;
+                }
             }
         };
+        // What arrived before the end still counts.
+        self.count_lost(&connection.handle, &mut points, &mut lost)
+            .await?;
+        while let Ok(report) = connection.reports.try_recv() {
+            self.take(&mut points, &report).await?;
+        }
         let reason = match ended {
             Ok(Ok(())) => "the partner ended the association".to_owned(),
             Ok(Err(error)) => error.to_string(),
@@ -410,6 +509,7 @@ pub fn start<T: Transport>(transport: T, settings: Settings) -> Session {
         settings,
         events: event_sender,
         release: released,
+        logged: None,
     };
     let task = tokio::spawn(async move {
         let _ = driver.run().await;

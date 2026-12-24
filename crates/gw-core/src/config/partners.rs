@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tase2_ber::Oid;
 use tase2_client::data_sets::Prefix;
+use tase2_client::point::Layout;
 use tase2_client::transfer_sets::ReportSettings;
 use tase2_osi::association::OsiAddress;
 use toml::Spanned;
@@ -322,6 +323,15 @@ fn partner(
         document.missing(&table, &message);
     }
     let reports = reports(document, &mut table);
+    let layout = Layout {
+        discrete_time_first: table.take("discrete_time_first").is_some_and(|value| {
+            let switch = value.get_ref().as_bool();
+            if switch.is_none() {
+                document.wrong(&table, value, "discrete_time_first must be true or false");
+            }
+            switch == Some(true)
+        }),
+    };
     document.finish(table);
 
     let partner = Partner {
@@ -336,6 +346,7 @@ fn partner(
         security: security?,
         limits,
         reports,
+        layout,
     };
     (document.problems.found.len() == before).then_some(partner)
 }

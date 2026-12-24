@@ -9,6 +9,11 @@ use gw_core::point::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Farther from 1970 than this, in seconds, is no time: some 17,000 years,
+/// which every system can hold. Without a limit of our own, what is refused
+/// would depend on the system.
+const FARTHEST: u64 = 1 << 39;
+
 /// Seconds and nanoseconds since 1970, the seconds negative before it.
 #[derive(Serialize, Deserialize)]
 struct Time(i64, u32);
@@ -30,7 +35,7 @@ impl Time {
 
     fn get(self) -> Option<SystemTime> {
         let Time(seconds, nanos) = self;
-        if nanos >= 1_000_000_000 {
+        if nanos >= 1_000_000_000 || seconds.unsigned_abs() > FARTHEST {
             return None;
         }
         let span = Duration::from_secs(seconds.unsigned_abs());
@@ -273,6 +278,9 @@ mod tests {
             text("[0,1000000000]", 1, 3),
             text("[9223372036854775807,0]", 1, 3),
             text("[-9223372036854775808,0]", 1, 3),
+            // One past the limit, which some systems could still hold.
+            text("[549755813889,0]", 1, 3),
+            text("[-549755813889,0]", 1, 3),
         ] {
             assert_eq!(read(damaged.as_bytes()), None, "{damaged}");
         }

@@ -104,14 +104,13 @@ pub(crate) fn point(point: &PointData) -> String {
         }
         None => shown.push_str(", without quality"),
     }
-    if let Some(time) = point.time {
-        let vouched = point.flags.is_none_or(|flags| !flags.time_invalid);
-        let time = match Timestamp::try_from(time) {
-            Ok(time) => time.to_string(),
-            Err(_) => "out of range".to_owned(),
-        };
-        let note = if vouched { "" } else { " (marked invalid)" };
-        shown.push_str(&format!(", time {time}{note}"));
+    let vouched = point.flags.is_none_or(|flags| !flags.time_invalid);
+    let note = if vouched { "" } else { " (marked invalid)" };
+    match point.time.map(Timestamp::try_from) {
+        Some(Ok(time)) => shown.push_str(&format!(", time {time}{note}")),
+        Some(Err(_)) => shown.push_str(&format!(", time out of range{note}")),
+        None if !vouched => shown.push_str(", time marked invalid"),
+        None => {}
     }
     if let Some(counter) = point.counter {
         shown.push_str(&format!(", change counter {counter}"));
@@ -142,6 +141,8 @@ pub(crate) fn state(state: State) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use tase2_client::point::Flags;
+
     use super::*;
 
     #[test]
@@ -152,5 +153,23 @@ mod tests {
         assert_eq!(text("U_1 Süd"), "U_1 Süd");
         let value = Data::Structure(vec![Data::VisibleString(hostile.into())]);
         assert!(!data(&value).contains('\x1b'));
+    }
+
+    #[test]
+    fn a_time_the_partner_does_not_vouch_for_is_said_with_or_without_one() {
+        let mut data = PointData {
+            value: Number::Real(1.5),
+            flags: Some(Flags {
+                time_invalid: true,
+                ..Flags::default()
+            }),
+            time: None,
+            counter: None,
+        };
+        assert!(point(&data).contains(", time marked invalid"));
+        data.time = Some(std::time::UNIX_EPOCH);
+        assert!(point(&data).contains("time 1970-01-01T00:00:00Z (marked invalid)"));
+        data.flags = Some(Flags::default());
+        assert!(!point(&data).contains("invalid"));
     }
 }

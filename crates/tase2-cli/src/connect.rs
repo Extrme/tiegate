@@ -4,12 +4,11 @@ use std::io::{self, Write};
 
 use gw_core::config::{self, Endpoint, Partner, Security};
 use gw_core::feed;
-use tase2_client::check::{Checked, check};
+use tase2_client::check::check;
 use tase2_client::data_sets::Prefix;
 use tase2_client::session::{Settings, Transport, associate};
 use tase2_client::transport::{Dial, Listen};
 use tase2_mms::connection::Connection;
-use tase2_mms::variable::ObjectName;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
@@ -107,7 +106,8 @@ impl Target {
                 timeout: self.connect_timeout,
             }),
             Endpoint::Listen(address) => {
-                let listener = TcpListener::bind(address).await?;
+                let listener = TcpListener::bind(address).await;
+                let listener = listener.map_err(Failure::Network)?;
                 writeln!(out, "waiting for the partner on {address}")?;
                 Reach::Listen(Listen::new(listener))
             }
@@ -115,15 +115,16 @@ impl Target {
     }
 
     /// Connects once and checks version and table ID, as the gateway does.
-    pub async fn connect(&self, out: &mut dyn Write) -> Result<(Connection, Checked), Failure> {
+    /// Whether the partner has the points of the list is not asked here: a
+    /// partner that lists no names can still be read.
+    pub async fn connect(&self, out: &mut dyn Write) -> Result<Connection, Failure> {
         let mut reach = self.reach(out).await?;
-        let stream = reach.open().await?;
+        let stream = reach.open().await.map_err(Failure::Network)?;
         let settings = &self.settings;
         let called = reach.called_by_partner();
         let connecting = associate(stream, called, settings);
         let connection = within(settings, connecting).await??;
-        let names: Vec<ObjectName> = settings.points.iter().map(|p| p.name.clone()).collect();
-        let checking = check(&connection.handle, &settings.expected, &names);
+        let checking = check(&connection.handle, &settings.expected, &[]);
         let checked = within(settings, checking).await??;
         let partner = &settings.partner;
         let (major, minor) = settings.expected.version.numbers();
@@ -139,10 +140,7 @@ impl Target {
         for block in checked.missing_blocks() {
             writeln!(out, "warning: block {block} is needed and not listed")?;
         }
-        for name in &checked.missing {
-            writeln!(out, "warning: the partner lacks {}", show::name(name))?;
-        }
-        Ok((connection, checked))
+        Ok(connection)
     }
 
     /// Says goodbye; how it goes does not matter.

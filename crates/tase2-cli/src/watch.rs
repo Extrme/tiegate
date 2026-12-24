@@ -27,7 +27,12 @@ fn tell(event: Event, out: &mut dyn Write) -> Result<(), Failure> {
                 writeln!(out, "data set {}: {count} points", show::name(&set.name))?;
             }
         }
-        Event::Reported => {}
+        Event::TableId(_) | Event::Reported => {}
+        Event::NoValue(names) => {
+            for name in names {
+                writeln!(out, "{}: no value", show::name(&name))?;
+            }
+        }
         Event::Updates(updates) => {
             for update in updates {
                 let name = show::name(&update.point);
@@ -71,9 +76,18 @@ pub(crate) async fn watch(
             },
         }
     };
-    // Without a reader the session stops the reports and removes its data sets.
+    // Without a reader the session stops the reports and removes its data
+    // sets. A partner that is slow takes a while over that.
+    let _ = writeln!(out, "stopping the reports and removing the data sets");
     let tase2_client::session::Session { events, task, .. } = session;
     drop(events);
-    let _ = task.await;
-    told
+    let left = task.await.unwrap_or_else(|error| Some(error.to_string()));
+    match (told, left) {
+        (told, None) => told,
+        (Ok(()), Some(left)) => Err(Failure::Partner(format!("at the partner: {left}"))),
+        (Err(failure), Some(left)) => {
+            let _ = writeln!(out, "warning: at the partner: {left}");
+            Err(failure)
+        }
+    }
 }

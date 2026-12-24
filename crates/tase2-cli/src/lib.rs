@@ -18,7 +18,12 @@ use tase2_client::check::CheckError;
 use tase2_mms::MmsError;
 
 #[derive(Debug, Parser)]
-#[command(version, about = "Checks a TASE.2 partner. It only reads.")]
+#[command(
+    version,
+    about = "Checks a TASE.2 partner. It only reads.",
+    after_help = "Every command opens an association of its own. Partners often allow one per \
+                  bilateral table: stop the gateway's connection to this partner first."
+)]
 pub struct Arguments {
     /// A TOML file like the gateway's; it need not name a point list
     #[arg(long)]
@@ -44,7 +49,8 @@ pub enum Command {
         kind: Option<Kind>,
     },
     /// Show what the partner reports on the points of the list, until Ctrl-C.
-    /// Not while the gateway is connected to this partner.
+    /// Only one at a time per partner domain: a second one would replace the
+    /// data sets of the first.
     Watch,
 }
 
@@ -61,7 +67,9 @@ pub enum Failure {
     #[error("{0}")]
     Profile(String),
     #[error("layer=TCP {0}")]
-    Io(#[from] std::io::Error),
+    Network(std::io::Error),
+    #[error("cannot write the output: {0}")]
+    Output(#[from] std::io::Error),
     #[error(transparent)]
     Mms(#[from] MmsError),
     #[error(transparent)]

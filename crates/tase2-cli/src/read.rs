@@ -56,7 +56,7 @@ pub(crate) async fn read(
         Kind::Discrete => PointKind::Discrete,
         Kind::State => PointKind::State,
     });
-    let (connection, _) = target.connect(out).await?;
+    let connection = target.connect(out).await?;
     let names = [name.clone()];
     let reading = connection.handle.read(&names);
     let result = within(&target.settings, reading).await??.into_iter().next();

@@ -107,8 +107,9 @@ pub struct Settings {
     /// The waits after failed attempts and lost connections. A partner that
     /// calls us is waited for again after the first wait.
     pub backoff: Backoff,
-    /// Whether our data sets are removed when the reader goes away. Otherwise
-    /// they stay until the next connection replaces them.
+    /// Whether our data sets are removed again when a connection is given up:
+    /// after a failed attempt and when the reader goes away. Otherwise they
+    /// stay until the next connection replaces them.
     pub remove_data_sets: bool,
 }
 
@@ -159,7 +160,8 @@ pub enum Event {
 pub struct Session {
     pub events: mpsc::Receiver<Event>,
     release: mpsc::Sender<()>,
-    pub task: JoinHandle<()>,
+    /// Ends with what could not be taken back from the partner, if anything.
+    pub task: JoinHandle<Option<String>>,
 }
 
 impl Session {
@@ -217,6 +219,10 @@ struct Driver<T> {
     waited: Duration,
     /// Whether the latest connection got as far as [`State::Active`].
     was_active: bool,
+    /// Whether data sets of ours may be on the partner's server.
+    remains: bool,
+    /// Whether a transfer set could not be stopped.
+    unstopped: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -252,6 +258,8 @@ async fn prepare(
     settings: &Settings,
     events: &mpsc::Sender<Event>,
     started: &mut Vec<TransferSet>,
+    // Set once the partner has passed the check and its data sets are touched.
+    touched: &mut bool,
 ) -> Result<(Checked, Vec<DataSet>), Attempt> {
     let names: Vec<ObjectName> = settings.points.iter().map(|p| p.name.clone()).collect();
     let checked = check(handle, &settings.expected, &names).await?;
@@ -270,6 +278,7 @@ async fn prepare(
     };
     let (values, states) = (listed(false), listed(true));
     let domain = &settings.expected.domain;
+    *touched = true;
     let data_sets = set_up(handle, domain, &settings.prefix, &values, &states).await?;
     for data_set in &data_sets {
         let set = transfer_sets::take(handle, domain, data_set).await?;
@@ -294,12 +303,13 @@ async fn prepare(
     Ok((checked, data_sets))
 }
 
-/// Ends the reports before the association goes. A partner that does not
-/// answer is not asked about the others.
-async fn stop(handle: &Handle, sets: &[TransferSet], reports: &ReportSettings) {
+/// Ends the reports before the association goes, and says whether all were
+/// ended. A partner that does not answer is not asked about the others.
+async fn stop(handle: &Handle, sets: &[TransferSet], reports: &ReportSettings) -> bool {
+    let mut all = true;
     for set in sets {
         match transfer_sets::stop(handle, set, reports).await {
-            Ok(()) => {}
+            Ok(()) => continue,
             Err(TransferSetError::Refused { name, code }) => {
                 warn!(%name, code, "a transfer set was not stopped");
             }
@@ -309,23 +319,12 @@ async fn stop(handle: &Handle, sets: &[TransferSet], reports: &ReportSettings) {
             }
             Err(error) => {
                 warn!(%error, "the transfer sets were not stopped");
-                return;
+                return false;
             }
         }
+        all = false;
     }
-}
-
-/// Stops the transfer sets and then removes our data sets, which they sent.
-async fn tidy(handle: &Handle, sets: &[TransferSet], settings: &Settings) {
-    let tidying = async {
-        stop(handle, sets, &settings.reports).await;
-        crate::data_sets::remove(handle, &settings.expected.domain, &settings.prefix).await
-    };
-    match timeout(settings.setup_timeout, tidying).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => warn!(%error, "the data sets were not removed"),
-        Err(_) => warn!("the data sets were not removed in time"),
-    }
+    all
 }
 
 /// Sets up the association over `stream`: asks for it, or takes the one the
@@ -361,27 +360,6 @@ where
     };
     let incoming = Association::accept(stream, &config).await?;
     link::accept(incoming, limits).await
-}
-
-/// Stops what may be sending and closes the association. Gives back what is
-/// left of it, with the reports that nobody has read.
-async fn end(
-    connection: Connection,
-    sending: &[TransferSet],
-    settings: &Settings,
-) -> (Handle, mpsc::Receiver<InformationReport>) {
-    let Connection {
-        handle,
-        reports,
-        task,
-    } = connection;
-    if !task.is_finished() {
-        let stopping = stop(&handle, sending, &settings.reports);
-        // A partner that drags this out is cut off with the association.
-        let _ = timeout(settings.setup_timeout, stopping).await;
-        goodbye(&handle, task, settings.setup_timeout).await;
-    }
-    (handle, reports)
 }
 
 /// Says goodbye and sees to it that the association is gone before anything
@@ -443,9 +421,12 @@ impl<T: Transport> Driver<T> {
         // for it.
         let _ = events.try_send(Event::State(State::CheckingTable));
         let mut started = Vec::new();
-        let preparing = prepare(&connection.handle, settings, events, &mut started);
+        let mut touched = false;
+        let handle = &connection.handle;
+        let preparing = prepare(handle, settings, events, &mut started, &mut touched);
         let preparing = timeout_at(deadline, preparing);
         let prepared = Self::unless_stopped(events, preparing).await;
+        self.remains |= touched;
         let error = match prepared {
             Ok(Ok(Ok((checked, data_sets)))) => {
                 return Ok(Ok(Open {
@@ -461,7 +442,7 @@ impl<T: Transport> Driver<T> {
             Err(Stopped) => None,
         };
         // The verdict stands; how the goodbye goes does not change it.
-        let (handle, reports) = end(connection, &started, settings).await;
+        let (handle, reports) = self.end(connection, &started, touched).await;
         let Some(error) = error else {
             return Err(Stopped);
         };
@@ -472,6 +453,62 @@ impl<T: Transport> Driver<T> {
             self.tell(Event::Lost(dropped)).await?;
         }
         Ok(Err(error))
+    }
+
+    /// Takes back what was set up at the partner: stops what may be sending
+    /// and, if the settings say so, removes our data sets. `ours` says that
+    /// this partner has been checked and its data sets touched.
+    async fn withdraw(&mut self, handle: &Handle, sending: &[TransferSet], ours: bool) {
+        let settings = &self.settings;
+        let wait = settings.setup_timeout;
+        let stopping = stop(handle, sending, &settings.reports);
+        // A partner that drags this out is cut off with the association.
+        if !matches!(timeout(wait, stopping).await, Ok(true)) {
+            self.unstopped = true;
+        }
+        if !(ours && settings.remove_data_sets) {
+            return;
+        }
+        let domain = &settings.expected.domain;
+        let removing = crate::data_sets::remove(handle, domain, &settings.prefix);
+        match timeout(wait, removing).await {
+            Ok(Ok(())) => self.remains = false,
+            Ok(Err(error)) => warn!(%error, "the data sets were not removed"),
+            Err(_) => warn!("the data sets were not removed in time"),
+        }
+    }
+
+    /// Takes back what was set up and closes the association. Gives back what
+    /// is left of it, with the reports that nobody has read.
+    async fn end(
+        &mut self,
+        connection: Connection,
+        sending: &[TransferSet],
+        ours: bool,
+    ) -> (Handle, mpsc::Receiver<InformationReport>) {
+        let Connection {
+            handle,
+            reports,
+            task,
+        } = connection;
+        if !task.is_finished() {
+            self.withdraw(&handle, sending, ours).await;
+            goodbye(&handle, task, self.settings.setup_timeout).await;
+        }
+        (handle, reports)
+    }
+
+    /// What could not be taken back from the partner.
+    fn left(&self) -> Option<String> {
+        let mut left = Vec::new();
+        if self.unstopped {
+            left.push("a transfer set may not have been stopped".to_owned());
+        }
+        if self.settings.remove_data_sets && self.remains {
+            let prefix = &self.settings.prefix;
+            left.push(format!("data sets named {prefix}… may remain"));
+        }
+        (!left.is_empty()).then(|| left.join("; "))
     }
 
     fn points(&self, data_sets: &[DataSet]) -> Points {
@@ -702,12 +739,7 @@ impl<T: Transport> Driver<T> {
             Ok(()) => Ok(()),
             // Nobody reads any more: the partner is told to stop sending.
             Err(GivenUp::Stopped) => {
-                let mut sending = transfer_sets.as_slice();
-                if self.settings.remove_data_sets && !connection.task.is_finished() {
-                    tidy(&connection.handle, sending, &self.settings).await;
-                    sending = &[];
-                }
-                end(connection, sending, &self.settings).await;
+                self.end(connection, &transfer_sets, true).await;
                 Err(Stopped)
             }
             Err(GivenUp::Sync(reason)) => {
@@ -719,8 +751,7 @@ impl<T: Transport> Driver<T> {
                 } = connection;
                 let wait = self.settings.setup_timeout;
                 if !task.is_finished() {
-                    let stopping = stop(&handle, &transfer_sets, &self.settings.reports);
-                    let _ = timeout(wait, stopping).await;
+                    self.withdraw(&handle, &transfer_sets, true).await;
                 }
                 // What the partner reported until it stopped still counts, and
                 // then nothing of it stands, however long the goodbye takes.
@@ -826,7 +857,7 @@ impl<T: Transport> Driver<T> {
         Ok(())
     }
 
-    async fn run(mut self) -> Result<(), Stopped> {
+    async fn run(&mut self) -> Result<(), Stopped> {
         let backoff = self.settings.backoff;
         let mut step = backoff.first;
         loop {
@@ -856,7 +887,7 @@ impl<T: Transport> Driver<T> {
 pub fn start<T: Transport>(transport: T, settings: Settings) -> Session {
     let (event_sender, events) = mpsc::channel(EVENTS);
     let (release, released) = mpsc::channel(1);
-    let driver = Driver {
+    let mut driver = Driver {
         transport,
         settings,
         events: event_sender,
@@ -864,9 +895,12 @@ pub fn start<T: Transport>(transport: T, settings: Settings) -> Session {
         logged: None,
         waited: Duration::ZERO,
         was_active: false,
+        remains: false,
+        unstopped: false,
     };
     let task = tokio::spawn(async move {
         let _ = driver.run().await;
+        driver.left()
     });
     Session {
         events,

@@ -14,7 +14,10 @@ use peer::{DOMAIN, Peer, TABLE};
 use tase2_cli::{Arguments, Failure, run};
 use tase2_mms::data::{Data, Float};
 use tase2_mms::variable::ObjectName;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{sleep, timeout};
+
+const LIMIT: Duration = Duration::from_secs(20);
 
 /// What the tool has written so far.
 #[derive(Clone, Default)]
@@ -52,8 +55,31 @@ async fn listening(peer: Peer) -> String {
     address
 }
 
-/// A folder of its own with a profile, and a point list if `points` has one.
-fn profile(test: &str, address: &str, table: &str, points: Option<&str>) -> PathBuf {
+/// A profile in a folder of its own, which goes with it.
+struct Profile(PathBuf);
+
+impl std::ops::Deref for Profile {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        if let Some(folder) = self.0.parent() {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+}
+
+/// A profile, and a point list if `points` has one.
+fn profile(test: &str, address: &str, table: &str, points: Option<&str>) -> Profile {
+    profile_reached(test, &format!("connect = \"{address}\""), table, points)
+}
+
+fn profile_reached(test: &str, reached: &str, table: &str, points: Option<&str>) -> Profile {
     let folder = std::env::temp_dir().join(format!("tase2-cli-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let mut text = String::new();
@@ -68,12 +94,12 @@ fn profile(test: &str, address: &str, table: &str, points: Option<&str>) -> Path
          tase2_version = \"2000-08\"\n\
          bilateral_table_id = \"{table}\"\n\
          domain = \"{DOMAIN}\"\n\
-         connect = \"{address}\"\n\
+         {reached}\n\
          insecure_without_tls = true\n"
     ));
     let path = folder.join("partner.toml");
     std::fs::write(&path, text).unwrap();
-    path
+    Profile(path)
 }
 
 fn arguments(profile: &std::path::Path, command: &[&str]) -> Arguments {
@@ -150,6 +176,9 @@ async fn read_shows_a_point_as_sent_and_as_understood() {
     let (done, written) = ran(&listed, &["read", "first"]).await;
     done.unwrap();
     assert!(written.contains("as real: 1.5"), "{written}");
+    // What is asked for on the line goes before the list.
+    let (done, _) = ran(&listed, &["read", "first", "--kind", "state"]).await;
+    assert!(done.is_err());
 
     let (done, _) = ran(&bare, &["read", "nothing"]).await;
     let failure = done.unwrap_err().to_string();
@@ -165,6 +194,149 @@ async fn a_wrong_table_id_is_said_and_nothing_more_is_asked() {
     let (done, _) = ran(&profile, &["list"]).await;
     let failure = done.unwrap_err().to_string();
     assert!(failure.contains("table-1"), "{failure}");
+    // The version and the table ID, and nothing else.
+    assert_eq!(peer.seen.lock().unwrap().reads.len(), 2);
+}
+
+#[tokio::test]
+async fn a_lock_ends_watching() {
+    let peer = Peer::default();
+    let address = listening(peer.clone()).await;
+    let points = format!("test,{DOMAIN},first,real\n");
+    let profile = profile("lock", &address, "another", Some(&points));
+    let mut out = Written::default();
+    let watching = run(
+        arguments(&profile, &["watch"]),
+        &mut out,
+        std::future::pending(),
+    );
+    let done = timeout(LIMIT, watching).await.unwrap();
+    let failure = done.unwrap_err().to_string();
+    assert!(failure.contains("table-1"), "{failure}");
+    assert_eq!(peer.seen.lock().unwrap().writes, 0);
+}
+
+/// Watches until what is written says `until`, and gives the end of it.
+async fn watched(profile: &std::path::Path, until: &str) -> (Result<(), Failure>, String) {
+    let written = Written::default();
+    let mut out = written.clone();
+    let seen = written.clone();
+    let until = until.to_owned();
+    let stop = async move {
+        while !seen.text().contains(&until) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let watching = run(arguments(profile, &["watch"]), &mut out, stop);
+    let done = timeout(LIMIT, watching).await.unwrap();
+    (done, written.text())
+}
+
+#[tokio::test]
+async fn watching_that_never_gets_going_leaves_no_data_set_behind() {
+    type Trouble = fn(&mut peer::Holds);
+    let troubles: [(&str, Trouble, &str); 3] = [
+        (
+            "no-read",
+            |holds| holds.refuses_list_reads = true,
+            "failed:",
+        ),
+        (
+            "no-set",
+            |holds| holds.refuses_write_to = vec!["Transfers_1".into()],
+            "failed:",
+        ),
+        // Stopped in the middle of the setup, the data set defined.
+        (
+            "no-answer",
+            |holds| holds.ignores_write_to = vec!["Transfers_1".into()],
+            "setting up",
+        ),
+    ];
+    for (test, trouble, until) in troubles {
+        let peer = holding_a_value();
+        peer.change(trouble);
+        let address = listening(peer.clone()).await;
+        let points = format!("test,{DOMAIN},first,real\n");
+        let profile = profile(test, &address, TABLE, Some(&points));
+        // Short, so that a request without an answer is given up soon.
+        let mut text = std::fs::read_to_string(&*profile).unwrap();
+        text.push_str("[partner.limits]\nsetup_timeout_s = 2\nrequest_timeout_s = 1\n");
+        std::fs::write(&*profile, text).unwrap();
+        let (_, written) = watched(&profile, until).await;
+        let holds = peer.holds.lock().unwrap();
+        assert!(holds.data_sets.is_empty(), "{test}: {written}");
+        assert_eq!(holds.sending(), Vec::<String>::new(), "{test}");
+    }
+}
+
+#[tokio::test]
+async fn what_cannot_be_taken_back_is_said() {
+    let peer = holding_a_value();
+    peer.change(|holds| holds.kept = vec!["tiegate_cli_1".into()]);
+    let address = listening(peer.clone()).await;
+    let points = format!("test,{DOMAIN},first,real\n");
+    let profile = profile("kept", &address, TABLE, Some(&points));
+    let (done, written) = watched(&profile, "state: active").await;
+    let failure = done.unwrap_err().to_string();
+    assert!(
+        failure.contains("tiegate_cli_") && failure.contains("may remain"),
+        "{failure}: {written}"
+    );
+}
+
+#[tokio::test]
+async fn what_the_partner_names_is_escaped_and_refused_lists_are_passed_over() {
+    let peer = holding_a_value();
+    peer.change(|holds| {
+        holds
+            .lists
+            .insert(None, vec!["bad\u{1b}[2Jname".to_owned()]);
+        holds.refuses_domains = true;
+    });
+    let address = listening(peer).await;
+    let points = format!("test,{DOMAIN},first,real\ntest,{DOMAIN},third,real\n");
+    let profile = profile("hostile", &address, TABLE, Some(&points));
+    let (done, written) = ran(&profile, &["list"]).await;
+    done.unwrap();
+    assert!(!written.contains('\u{1b}'), "{written}");
+    assert!(written.contains("bad\\u{1b}"), "{written}");
+    assert!(written.contains("domains: not listed"), "{written}");
+    assert!(
+        written.contains("variables of domain TestDomain (2)"),
+        "{written}"
+    );
+    assert!(
+        written.contains("the partner lacks TestDomain/third"),
+        "{written}"
+    );
+    assert!(!written.contains("lacks TestDomain/first"), "{written}");
+}
+
+#[tokio::test]
+async fn a_partner_that_calls_can_be_read() {
+    let peer = holding_a_value();
+    // A port that is free now.
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = free.local_addr().unwrap();
+    drop(free);
+    let reached = format!("listen = \"{address}\"");
+    let profile = profile_reached("called", &reached, TABLE, None);
+    let partner = tokio::spawn(async move {
+        let mut stream = loop {
+            match TcpStream::connect(address).await {
+                Ok(stream) => break stream,
+                Err(_) => sleep(Duration::from_millis(10)).await,
+            }
+        };
+        let mut behind = peer.call();
+        let _ = tokio::io::copy_bidirectional(&mut stream, &mut behind).await;
+    });
+    let reading = ran(&profile, &["read", "first"]);
+    let (done, written) = timeout(LIMIT, reading).await.unwrap();
+    done.unwrap();
+    assert!(written.contains("as sent: float 1.5"), "{written}");
+    partner.abort();
 }
 
 #[tokio::test]

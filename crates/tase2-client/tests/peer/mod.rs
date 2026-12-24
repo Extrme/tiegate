@@ -61,6 +61,12 @@ pub struct Holds {
     pub next_is: Option<Data>,
     /// Sent ahead of the answer to the next read of a data set.
     pub before_answer: Vec<InformationReport>,
+    /// Sent right after the answer to the next write.
+    pub after_write: Vec<InformationReport>,
+    /// Sent right after the answer to the next read of a data set.
+    pub after_answer: Vec<InformationReport>,
+    /// Answers the read of a data set with an error.
+    pub refuses_list_reads: bool,
     /// Whether it answers requests at all.
     pub silent: bool,
     /// Ends the association after this many requests.
@@ -112,6 +118,9 @@ impl Default for Holds {
             fails_stop_of: Vec::new(),
             next_is: None,
             before_answer: Vec::new(),
+            after_answer: Vec::new(),
+            after_write: Vec::new(),
+            refuses_list_reads: false,
             silent: false,
             drop_after: None,
             mute: false,
@@ -196,6 +205,9 @@ impl Peer {
         let holds = self.holds.lock().unwrap();
         let names = match parse_read_request(service).unwrap() {
             Variables::Each(names) => names,
+            Variables::List(_) if holds.refuses_list_reads => {
+                return Err(ServiceError { class: 7, code: 3 });
+            }
             Variables::List(ObjectName::Domain { domain, item }) => {
                 holds.data_sets[&(domain, item)].clone()
             }
@@ -334,6 +346,7 @@ impl Peer {
         mut reports: mpsc::UnboundedReceiver<InformationReport>,
     ) {
         let mut requests = 0;
+        let mut following = Vec::new();
         loop {
             let received = tokio::select! {
                 biased;
@@ -376,15 +389,23 @@ impl Peer {
                     if silent {
                         continue;
                     }
-                    let ahead = match service.number {
-                        4 if matches!(parse_read_request(&service), Ok(Variables::List(_))) => {
-                            std::mem::take(&mut self.holds.lock().unwrap().before_answer)
+                    if service.number == 4
+                        && matches!(parse_read_request(&service), Ok(Variables::List(_)))
+                    {
+                        let (ahead, behind) = {
+                            let mut holds = self.holds.lock().unwrap();
+                            let ahead = std::mem::take(&mut holds.before_answer);
+                            (ahead, std::mem::take(&mut holds.after_answer))
+                        };
+                        for report in ahead {
+                            let report = Pdu::Unconfirmed(report_service(&report));
+                            let _ = link.association.send(&report.encode()).await;
                         }
-                        _ => Vec::new(),
-                    };
-                    for report in ahead {
-                        let report = Pdu::Unconfirmed(report_service(&report));
-                        let _ = link.association.send(&report.encode()).await;
+                        // With the answer on its way, before anything else.
+                        following = behind;
+                    }
+                    if service.number == 5 {
+                        following = std::mem::take(&mut self.holds.lock().unwrap().after_write);
                     }
                     let answer = match service.number {
                         1 => self.names(&service),
@@ -412,6 +433,10 @@ impl Peer {
             };
             if link.association.send(&answer.encode()).await.is_err() {
                 return;
+            }
+            for report in std::mem::take(&mut following) {
+                let report = Pdu::Unconfirmed(report_service(&report));
+                let _ = link.association.send(&report.encode()).await;
             }
         }
     }

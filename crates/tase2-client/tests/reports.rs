@@ -2,10 +2,12 @@
 
 mod peer;
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use peer::{DOMAIN, Peer, points, settings};
-use tase2_client::point::Number;
+use tase2_ber::BitString;
+use tase2_client::point::{Number, PointKind};
 use tase2_client::reports::{Cause, Update};
 use tase2_client::session::{Event, Session, State, start};
 use tase2_mms::data::{Data, Float};
@@ -155,6 +157,119 @@ async fn a_slow_reader_that_goes_away_leaves_nothing_sending() {
     let Session { events, task, .. } = session;
     drop(events);
     task.await.unwrap();
+    assert_eq!(peer.holds.lock().unwrap().sending(), Vec::<String>::new());
+}
+
+/// The last value of each point that was told before the session was active.
+async fn synchronised(session: &mut Session) -> HashMap<ObjectName, Number> {
+    let mut values = HashMap::new();
+    loop {
+        match next(session).await {
+            Event::Updates(updates) => {
+                values.extend(updates.iter().map(|u| (u.point.clone(), u.data.value)));
+            }
+            Event::State(State::Active) => return values,
+            Event::Failed(reason) => panic!("{reason}"),
+            _ => {}
+        }
+    }
+}
+
+fn each(point: &ObjectName, value: Data) -> InformationReport {
+    InformationReport {
+        variables: Variables::Each(vec![point.clone()]),
+        results: vec![Ok(value)],
+    }
+}
+
+fn float(value: f32) -> Data {
+    Data::Float(Float::Single(value))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_that_comes_during_the_read_wins_over_its_answer() {
+    let peer = Peer::default();
+    let [first, second, third] = points().try_into().unwrap();
+    peer.change(|holds| {
+        for point in [&first, &second, &third] {
+            holds.variables.insert(point.clone(), float(1.0));
+        }
+        // It changes while the read is on its way, and the answer is older.
+        holds.before_answer = vec![each(&second, float(2.0))];
+    });
+    let mut session = start(peer.clone(), settings());
+    let values = synchronised(&mut session).await;
+    let expected = HashMap::from([
+        (first, Number::Real(1.0)),
+        (second, Number::Real(2.0)),
+        (third, Number::Real(1.0)),
+    ]);
+    assert_eq!(values, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_from_before_a_read_does_not_hold_back_its_newer_answer() {
+    // It comes while the data set ahead of its own is read, or right after.
+    for during in [true, false] {
+        let peer = Peer::default();
+        let [first, second, third] = points().try_into().unwrap();
+        let state = |byte| Data::BitString(BitString::from_byte(byte));
+        peer.change(|holds| {
+            holds.variables.insert(first.clone(), float(1.0));
+            holds.variables.insert(second.clone(), float(1.0));
+            holds.variables.insert(third.clone(), state(0b1000_0000));
+            let older = vec![each(&third, state(0b0100_0000))];
+            match during {
+                true => holds.before_answer = older,
+                false => holds.after_answer = older,
+            }
+        });
+        let mut settings = settings();
+        // State points have a data set of their own, read second.
+        settings.points[2].kind = PointKind::State;
+        let mut session = start(peer.clone(), settings);
+        let values = synchronised(&mut session).await;
+        assert_eq!(values[&third], Number::State(2), "during: {during}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_from_before_the_first_read_does_not_hold_back_its_answer() {
+    let peer = Peer::default();
+    let [_, second, _] = points().try_into().unwrap();
+    peer.change(|holds| {
+        holds.variables.insert(second.clone(), float(2.0));
+        // The transfer set reports before the data set is read.
+        holds.after_write = vec![each(&second, float(1.0))];
+    });
+    let mut session = start(peer.clone(), settings());
+    let values = synchronised(&mut session).await;
+    assert_eq!(values[&second], Number::Real(2.0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_fails_ends_the_attempt_and_loses_no_report() {
+    let peer = Peer::default();
+    let [_, second, _] = points().try_into().unwrap();
+    peer.change(|holds| {
+        holds.refuses_list_reads = true;
+        holds.before_answer = vec![each(&second, float(2.0))];
+    });
+    let mut session = start(peer.clone(), settings());
+    let mut told = Vec::new();
+    let reason = loop {
+        match next(&mut session).await {
+            Event::Updates(updates) => told.extend(brief(&updates)),
+            Event::State(State::Active) => panic!("active without its values"),
+            Event::Failed(reason) => break reason,
+            _ => {}
+        }
+    };
+    assert!(
+        reason.starts_with("the data set TestDomain/TieGate_1 was not read"),
+        "{reason}"
+    );
+    assert_eq!(told.len(), 1, "{told:?}");
     assert_eq!(peer.holds.lock().unwrap().sending(), Vec::<String>::new());
 }
 

@@ -17,13 +17,13 @@ use tase2_osi::association::AssociationConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout, timeout_at};
 use tracing::{error, info, warn};
 
 use crate::check::{CheckError, Checked, Expected, Refusal, check};
 use crate::data_sets::{DataSet, DataSetError, Prefix, set_up};
 use crate::point::{Layout, PointKind};
-use crate::reports::{Points, Taken, Update};
+use crate::reports::{Points, ReportError, Taken, Update};
 use crate::transfer_sets::{self, ReportSettings, TransferSet, TransferSetError};
 
 /// Events that may wait to be read before the session waits for its reader.
@@ -32,6 +32,10 @@ const EVENTS: usize = 64;
 const LOOK_FOR_LOSSES: Duration = Duration::from_secs(1);
 /// How often what a partner sends wrongly is logged.
 const COMPLAINTS: Duration = Duration::from_secs(10);
+
+/// Updates that are held back until every data set is read; past this many
+/// they are told early rather than piling up.
+const HELD: usize = 20_000;
 
 /// Opens the byte stream to the partner, however the two sides are set up.
 pub trait Transport: Send + 'static {
@@ -78,6 +82,9 @@ pub enum State {
     CheckingTable,
     /// Setting up data sets and transfer sets.
     TransferSets,
+    /// Reading every data set once. What is read and reported by now counts
+    /// as current with [`State::Active`].
+    Sync,
     Active,
     /// Refused for good until a person releases it.
     Locked,
@@ -128,6 +135,21 @@ struct Open {
     data_sets: Vec<DataSet>,
     /// What sends them.
     transfer_sets: Vec<TransferSet>,
+    /// When the whole setup, reading the data sets included, has to be done.
+    deadline: Instant,
+}
+
+/// Why an open connection is given up by us.
+enum GivenUp {
+    Stopped,
+    /// The data sets could not be read.
+    Sync(String),
+}
+
+impl From<Stopped> for GivenUp {
+    fn from(_: Stopped) -> Self {
+        GivenUp::Stopped
+    }
 }
 
 struct Driver<T> {
@@ -312,6 +334,7 @@ impl<T: Transport> Driver<T> {
                     checked,
                     data_sets,
                     transfer_sets: started,
+                    deadline,
                 }));
             }
             Ok(Ok(Err(error))) => Some(error),
@@ -389,6 +412,95 @@ impl<T: Transport> Driver<T> {
         self.tell(Event::Lost(more)).await
     }
 
+    /// Keeps the updates of a message for later, and gives the points it had a
+    /// value of.
+    async fn keep(
+        &mut self,
+        taken: Result<Taken, ReportError>,
+        held: &mut Vec<Update>,
+    ) -> Result<Vec<ObjectName>, Stopped> {
+        let mut taken = match taken {
+            Ok(taken) => taken,
+            Err(error) => {
+                self.complain(error.to_string()).await?;
+                return Ok(Vec::new());
+            }
+        };
+        held.append(&mut taken.updates);
+        let named = std::mem::take(&mut taken.points);
+        self.deliver(taken).await?;
+        if held.len() > HELD {
+            self.tell(Event::Updates(std::mem::take(held))).await?;
+        }
+        Ok(named)
+    }
+
+    /// Reads every data set once. A report that arrives after the read of a
+    /// data set was asked for has the newer value of each point it names.
+    /// Updates are told at the end, also when this fails.
+    async fn synchronise(
+        &mut self,
+        connection: &mut Connection,
+        points: &mut Points,
+        data_sets: &[DataSet],
+        deadline: Instant,
+    ) -> Result<(), GivenUp> {
+        let mut held = Vec::new();
+        let mut failed = None;
+        for data_set in data_sets {
+            // What waits already was sent before this read is asked for.
+            for _ in 0..connection.reports.len() {
+                if let Ok(report) = connection.reports.try_recv() {
+                    self.keep(points.report(&report), &mut held).await?;
+                }
+            }
+            let handle = connection.handle.clone();
+            let reading = handle.read_list(&data_set.name);
+            tokio::pin!(reading);
+            let mut newer = HashSet::new();
+            let results = loop {
+                tokio::select! {
+                    biased;
+                    () = self.events.closed() => return Err(GivenUp::Stopped),
+                    results = &mut reading => break Some(results),
+                    () = sleep_until(deadline) => break None,
+                    Some(report) = connection.reports.recv() => {
+                        newer.extend(self.keep(points.report(&report), &mut held).await?);
+                    }
+                }
+            };
+            // Reports that came ahead of the answer wait here.
+            for _ in 0..connection.reports.len() {
+                if let Ok(report) = connection.reports.try_recv() {
+                    newer.extend(self.keep(points.report(&report), &mut held).await?);
+                }
+            }
+            let name = &data_set.name;
+            let taken = match results {
+                Some(Ok(results)) => points
+                    .read(name, &results, &newer)
+                    .map_err(|error| error.to_string()),
+                Some(Err(error)) => Err(error.to_string()),
+                None => Err("the setup did not end in time; setup_timeout_s may be \
+                             too short for this partner"
+                    .to_owned()),
+            };
+            match taken {
+                Ok(taken) => {
+                    self.keep(Ok(taken), &mut held).await?;
+                }
+                Err(error) => {
+                    failed = Some(format!("the data set {name} was not read: {error}"));
+                    break;
+                }
+            }
+        }
+        if !held.is_empty() {
+            self.tell(Event::Updates(held)).await?;
+        }
+        failed.map_or(Ok(()), |reason| Err(GivenUp::Sync(reason)))
+    }
+
     /// Holds an open connection until it ends.
     async fn hold(&mut self, open: Open) -> Result<(), Stopped> {
         let Open {
@@ -396,13 +508,22 @@ impl<T: Transport> Driver<T> {
             checked,
             data_sets,
             transfer_sets,
+            deadline,
         } = open;
-        let held = self.listen(&mut connection, checked, data_sets).await;
-        if held.is_err() {
+        let held = self.listen(&mut connection, checked, data_sets, deadline);
+        match held.await {
+            Ok(()) => Ok(()),
             // Nobody reads any more: the partner is told to stop sending.
-            end(connection, &transfer_sets, &self.settings).await;
+            Err(GivenUp::Stopped) => {
+                end(connection, &transfer_sets, &self.settings).await;
+                Err(Stopped)
+            }
+            Err(GivenUp::Sync(reason)) => {
+                warn!(partner = %self.settings.partner, %reason, "connecting failed");
+                end(connection, &transfer_sets, &self.settings).await;
+                self.tell(Event::Failed(reason)).await
+            }
         }
-        held
     }
 
     /// Tells what the connection brings until it ends.
@@ -411,7 +532,8 @@ impl<T: Transport> Driver<T> {
         connection: &mut Connection,
         checked: Checked,
         data_sets: Vec<DataSet>,
-    ) -> Result<(), Stopped> {
+        deadline: Instant,
+    ) -> Result<(), GivenUp> {
         let partner = self.settings.partner.clone();
         if !checked.missing.is_empty() {
             let count = checked.missing.len();
@@ -423,16 +545,22 @@ impl<T: Transport> Driver<T> {
         }
         let mut points = self.points(&data_sets);
         self.tell(Event::Checked(checked)).await?;
-        self.tell(Event::DataSets(data_sets)).await?;
-        self.tell(Event::State(State::Active)).await?;
+        self.tell(Event::DataSets(data_sets.clone())).await?;
+        self.tell(Event::State(State::Sync)).await?;
+        let synchronising = self.synchronise(connection, &mut points, &data_sets, deadline);
+        synchronising.await?;
         let mut lost = 0;
+        // What was lost while reading may have been newer than what was read.
+        self.count_lost(&connection.handle, &mut points, &mut lost)
+            .await?;
+        self.tell(Event::State(State::Active)).await?;
         // A loss puts nothing into the queue that would wake us.
         let mut look = interval(LOOK_FOR_LOSSES);
         look.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let ended = loop {
             tokio::select! {
                 biased;
-                () = self.events.closed() => return Err(Stopped),
+                () = self.events.closed() => return Err(GivenUp::Stopped),
                 _ = look.tick() => {
                     self.count_lost(&connection.handle, &mut points, &mut lost).await?;
                 }
@@ -455,7 +583,8 @@ impl<T: Transport> Driver<T> {
             Err(error) => error.to_string(),
         };
         info!(%partner, %reason, "the connection ended");
-        self.tell(Event::Failed(reason)).await
+        self.tell(Event::Failed(reason)).await?;
+        Ok(())
     }
 
     /// Waits for a person.

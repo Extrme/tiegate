@@ -17,7 +17,7 @@
     "tq": { "enum": ["VALID", "INVALID", null] },
     "nv": { "type": ["boolean", "null"] },
     "rx": { "$ref": "#/$defs/time" },
-    "av": { "enum": ["WAITING", "CURRENT", "DISCONNECTED", "NOT_AT_PARTNER"] },
+    "av": { "enum": ["WAITING", "CURRENT", "DISCONNECTED", "NOT_AT_PARTNER", "NO_VALUE"] },
     "since": { "$ref": "#/$defs/time" },
     "seq": { "type": "integer", "minimum": 0 },
     "hist": { "type": "boolean" }
@@ -30,7 +30,9 @@
     },
     {
       "$comment": "A value that no longer stands, or never did, is not valid.",
-      "if": { "properties": { "av": { "enum": ["WAITING", "DISCONNECTED", "NOT_AT_PARTNER"] } } },
+      "if": {
+        "properties": { "av": { "enum": ["WAITING", "DISCONNECTED", "NOT_AT_PARTNER", "NO_VALUE"] } }
+      },
       "then": { "properties": { "q": { "const": "NOTVALID" } } }
     },
     {

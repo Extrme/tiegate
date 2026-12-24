@@ -150,7 +150,8 @@ insecure_without_tls = true
             (&PointId::new("south", "", "breaker"), PointKind::State),
         ]
     );
-    assert_eq!(config.warnings().len(), 1);
+    // North is waited for without a name, south is reached without TLS.
+    assert_eq!(config.warnings().len(), 2);
     assert_eq!(config.state_change_limit, config::STATE_CHANGE_LIMIT);
 }
 
@@ -303,6 +304,27 @@ fn addresses_that_cannot_work_are_refused() {
 
     let toml = PLAIN_PARTNER.replace("\"T\"", "\"T \"");
     assert_eq!(problems("spaced-id", &toml, points).len(), 1);
+}
+
+#[test]
+fn waiting_for_a_partner_without_a_name_is_warned_about() {
+    let points = "partner,domain,name,type\nnorth,D,a,real\n";
+    let listening = PLAIN_PARTNER.replace("connect = \"a:102\"", "listen = \"0.0.0.0:102\"");
+    assert_ne!(listening, PLAIN_PARTNER);
+    let warnings = |remote: &str| {
+        let toml = format!("{listening}{remote}");
+        let folder = folder("caller", &[("gateway.toml", &toml), ("points.csv", points)]);
+        config::load(&folder.join("gateway.toml"))
+            .unwrap()
+            .warnings()
+    };
+    let unnamed = warnings("");
+    assert!(
+        unnamed.iter().any(|w| w.contains("ap_title")),
+        "{unnamed:#?}"
+    );
+    let named = warnings("[partner.remote]\nap_title = \"1.3.9999.2\"\n");
+    assert!(!named.iter().any(|w| w.contains("ap_title")), "{named:#?}");
 }
 
 #[test]

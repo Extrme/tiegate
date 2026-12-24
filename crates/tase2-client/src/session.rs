@@ -4,16 +4,17 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::time::Duration;
 
 use tase2_mms::MmsError;
 use tase2_mms::connection::{self, Connection, Handle, Options};
-use tase2_mms::initiate::Limits;
+use tase2_mms::initiate::{LARGEST_MESSAGE, Limits};
 use tase2_mms::link;
 use tase2_mms::report::InformationReport;
 use tase2_mms::variable::ObjectName;
-use tase2_osi::association::AssociationConfig;
+use tase2_osi::association::{Association, AssociationConfig};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -44,6 +45,38 @@ pub trait Transport: Send + 'static {
     /// Connects, or waits for the partner to connect. Whatever limits the time
     /// of it belongs in here.
     fn open(&mut self) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+
+    /// Whether the partner opens the stream and then also asks for the
+    /// association, and we wait for both.
+    fn called_by_partner(&self) -> bool {
+        false
+    }
+}
+
+/// How long to wait before connecting again: the first time, then twice as long
+/// after each further failure, up to the longest. Once a connection has been
+/// active it starts over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backoff {
+    pub first: Duration,
+    pub longest: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self {
+            first: Duration::from_secs(1),
+            longest: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Between three quarters of `step` and all of it, by chance, so that
+/// connections that were lost together do not all come back at once.
+fn jittered(step: Duration) -> Duration {
+    // Every `RandomState` hashes differently.
+    let chance = RandomState::new().hash_one(0_u8) % 1001;
+    step - step / 4 * u32::try_from(chance).unwrap_or_default() / 1000
 }
 
 /// A point of the mapping.
@@ -71,8 +104,9 @@ pub struct Settings {
     pub options: Options,
     /// For everything from the open stream until the data is set up.
     pub setup_timeout: Duration,
-    /// The wait after a failed attempt or a lost connection.
-    pub retry: Duration,
+    /// The waits after failed attempts and lost connections. A partner that
+    /// calls us is waited for again after the first wait.
+    pub backoff: Backoff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,11 +127,19 @@ pub enum State {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     State(State),
+    /// The bilateral table ID has been read and is the expected one. Left out
+    /// if the reader has no room.
+    TableId(String),
     Checked(Checked),
     /// The data sets now on the partner's server.
     DataSets(Vec<DataSet>),
+    /// A report has arrived, whether or not it says anything new.
+    Reported,
     /// New values, in the order they came.
     Updates(Vec<Update>),
+    /// The partner now gives no usable value for these points; the last one no
+    /// longer stands.
+    NoValue(Vec<ObjectName>),
     /// Something the partner sent could not be taken.
     BadMessage(String),
     /// This many reports are gone: they found no room, could not be read, or
@@ -128,6 +170,14 @@ impl Session {
 
 /// Nobody reads the events any more.
 struct Stopped;
+
+/// What the reading has brought and is not told yet.
+#[derive(Default)]
+struct Held {
+    updates: Vec<Update>,
+    /// The points of which the latest word is that there is no value.
+    gone: HashSet<ObjectName>,
+}
 
 /// A connection that is set up.
 struct Open {
@@ -162,6 +212,8 @@ struct Driver<T> {
     logged: Option<Instant>,
     /// How long telling the reader has taken since the connection was open.
     waited: Duration,
+    /// Whether the latest connection got as far as [`State::Active`].
+    was_active: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -200,6 +252,8 @@ async fn prepare(
 ) -> Result<(Checked, Vec<DataSet>), Attempt> {
     let names: Vec<ObjectName> = settings.points.iter().map(|p| p.name.clone()).collect();
     let checked = check(handle, &settings.expected, &names).await?;
+    // Told now: what follows may fail, and the reader is not waited for.
+    let _ = events.try_send(Event::TableId(checked.table_id.clone()));
     let _ = events.try_send(Event::State(State::TransferSets));
     let missing: HashSet<&ObjectName> = checked.missing.iter().collect();
     // State points apart from the rest.
@@ -258,6 +312,23 @@ async fn stop(handle: &Handle, sets: &[TransferSet], reports: &ReportSettings) {
     }
 }
 
+/// Takes the association a partner asks for.
+async fn accept<S>(
+    stream: S,
+    config: &AssociationConfig,
+    limits: &Limits,
+) -> Result<link::Link<S>, MmsError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let config = AssociationConfig {
+        max_message: limits.max_message.min(LARGEST_MESSAGE),
+        ..config.clone()
+    };
+    let incoming = Association::accept(stream, &config).await?;
+    link::accept(incoming, limits).await
+}
+
 /// Stops what may be sending and closes the association. Gives back what is
 /// left of it, with the reports that nobody has read.
 async fn end(
@@ -268,25 +339,32 @@ async fn end(
     let Connection {
         handle,
         reports,
-        mut task,
+        task,
     } = connection;
     if !task.is_finished() {
         let stopping = stop(&handle, sending, &settings.reports);
         // A partner that drags this out is cut off with the association.
         let _ = timeout(settings.setup_timeout, stopping).await;
-        // It is gone before anything else is tried. A partner that does not
-        // answer the goodbye is cut off.
-        let goodbye = async {
-            // How it goes does not matter, only that it ends.
-            let _ = handle.conclude().await;
-            let _ = (&mut task).await;
-        };
-        if timeout(settings.setup_timeout, goodbye).await.is_err() {
-            task.abort();
-            let _ = task.await;
-        }
+        goodbye(&handle, task, settings.setup_timeout).await;
     }
     (handle, reports)
+}
+
+/// Says goodbye and sees to it that the association is gone before anything
+/// else is tried. A partner that does not answer is cut off after `wait`.
+async fn goodbye<R>(handle: &Handle, mut task: JoinHandle<R>, wait: Duration) {
+    if task.is_finished() {
+        return;
+    }
+    let saying = async {
+        // How it goes does not matter, only that it ends.
+        let _ = handle.conclude().await;
+        let _ = (&mut task).await;
+    };
+    if timeout(wait, saying).await.is_err() {
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 impl<T: Transport> Driver<T> {
@@ -316,12 +394,17 @@ impl<T: Transport> Driver<T> {
             Ok(stream) => stream,
             Err(error) => return Ok(Err(error.into())),
         };
+        let called = self.transport.called_by_partner();
         let Self {
             settings, events, ..
         } = self;
         let deadline = Instant::now() + settings.setup_timeout;
         let associate = async {
-            let link = link::connect(stream, &settings.association, &settings.limits).await?;
+            let link = if called {
+                accept(stream, &settings.association, &settings.limits).await?
+            } else {
+                link::connect(stream, &settings.association, &settings.limits).await?
+            };
             Ok::<_, Attempt>(connection::spawn(link, settings.options.clone()))
         };
         let associated = timeout_at(deadline, associate);
@@ -377,6 +460,7 @@ impl<T: Transport> Driver<T> {
         points: &mut Points,
         report: &InformationReport,
     ) -> Result<(), Stopped> {
+        self.tell(Event::Reported).await?;
         match points.report(report) {
             Ok(taken) => self.deliver(taken).await,
             Err(error) => self.complain(error.to_string()).await,
@@ -405,10 +489,13 @@ impl<T: Transport> Driver<T> {
                 self.complain(format!("{count} {what}")).await?;
             }
         }
-        if taken.updates.is_empty() {
-            return Ok(());
+        if !taken.updates.is_empty() {
+            self.tell(Event::Updates(taken.updates)).await?;
         }
-        self.tell(Event::Updates(taken.updates)).await
+        if !taken.gone.is_empty() {
+            self.tell(Event::NoValue(taken.gone)).await?;
+        }
+        Ok(())
     }
 
     /// Reports that found no room or could not be read, and may have held state
@@ -431,12 +518,12 @@ impl<T: Transport> Driver<T> {
         self.tell(Event::Lost(more)).await
     }
 
-    /// Keeps the updates of a message for later, and gives the points it had a
-    /// value of.
+    /// Keeps what a message brings for later, and gives the points it had
+    /// something new for.
     async fn keep(
         &mut self,
         taken: Result<Taken, ReportError>,
-        held: &mut Vec<Update>,
+        held: &mut Held,
     ) -> Result<Vec<ObjectName>, Stopped> {
         let mut taken = match taken {
             Ok(taken) => taken,
@@ -445,13 +532,29 @@ impl<T: Transport> Driver<T> {
                 return Ok(Vec::new());
             }
         };
-        held.append(&mut taken.updates);
+        for update in &taken.updates {
+            held.gone.remove(&update.point);
+        }
+        held.gone.extend(std::mem::take(&mut taken.gone));
+        held.updates.append(&mut taken.updates);
         let named = std::mem::take(&mut taken.points);
         self.deliver(taken).await?;
-        if held.len() > HELD {
-            self.tell(Event::Updates(std::mem::take(held))).await?;
+        if held.updates.len() > HELD {
+            self.tell(Event::Updates(std::mem::take(&mut held.updates)))
+                .await?;
         }
         Ok(named)
+    }
+
+    /// Keeps what a report that arrived during the reading says.
+    async fn heard(
+        &mut self,
+        points: &mut Points,
+        report: &InformationReport,
+        held: &mut Held,
+    ) -> Result<Vec<ObjectName>, Stopped> {
+        self.tell(Event::Reported).await?;
+        self.keep(points.report(report), held).await
     }
 
     /// Reads every data set until that has gone without a report being lost:
@@ -465,7 +568,7 @@ impl<T: Transport> Driver<T> {
         lost: &mut u64,
         deadline: Instant,
     ) -> Result<(), GivenUp> {
-        let mut held = Vec::new();
+        let mut held = Held::default();
         // What was lost before anything is read, the reading makes good.
         self.count_lost(&connection.handle, points, lost).await?;
         let failed = loop {
@@ -477,8 +580,12 @@ impl<T: Transport> Driver<T> {
                 break failed;
             }
         };
-        if !held.is_empty() {
-            self.tell(Event::Updates(held)).await?;
+        if !held.updates.is_empty() {
+            self.tell(Event::Updates(held.updates)).await?;
+        }
+        if !held.gone.is_empty() {
+            let gone = held.gone.into_iter().collect();
+            self.tell(Event::NoValue(gone)).await?;
         }
         failed.map_or(Ok(()), |reason| Err(GivenUp::Sync(reason)))
     }
@@ -491,14 +598,14 @@ impl<T: Transport> Driver<T> {
         connection: &mut Connection,
         points: &mut Points,
         data_sets: &[DataSet],
-        held: &mut Vec<Update>,
+        held: &mut Held,
         deadline: Instant,
     ) -> Result<Option<String>, GivenUp> {
         for data_set in data_sets {
             // What waits already was sent before this read is asked for.
             for _ in 0..connection.reports.len() {
                 if let Ok(report) = connection.reports.try_recv() {
-                    self.keep(points.report(&report), held).await?;
+                    self.heard(points, &report, held).await?;
                 }
             }
             let handle = connection.handle.clone();
@@ -512,14 +619,14 @@ impl<T: Transport> Driver<T> {
                     results = &mut reading => break Some(results),
                     () = sleep_until(deadline + self.waited) => break None,
                     Some(report) = connection.reports.recv() => {
-                        newer.extend(self.keep(points.report(&report), held).await?);
+                        newer.extend(self.heard(points, &report, held).await?);
                     }
                 }
             };
             // Reports that came ahead of the answer wait here.
             for _ in 0..connection.reports.len() {
                 if let Ok(report) = connection.reports.try_recv() {
-                    newer.extend(self.keep(points.report(&report), held).await?);
+                    newer.extend(self.heard(points, &report, held).await?);
                 }
             }
             let name = &data_set.name;
@@ -574,14 +681,35 @@ impl<T: Transport> Driver<T> {
             }
             Err(GivenUp::Sync(reason)) => {
                 warn!(partner = %self.settings.partner, %reason, "connecting failed");
-                let ended = end(connection, &transfer_sets, &self.settings);
-                let (handle, mut reports) = ended.await;
-                // What the partner reported until it stopped still counts.
-                self.count_lost(&handle, &mut points, &mut lost).await?;
-                while let Ok(report) = reports.try_recv() {
-                    self.take(&mut points, &report).await?;
+                let Connection {
+                    handle,
+                    mut reports,
+                    task,
+                } = connection;
+                let wait = self.settings.setup_timeout;
+                if !task.is_finished() {
+                    let stopping = stop(&handle, &transfer_sets, &self.settings.reports);
+                    let _ = timeout(wait, stopping).await;
                 }
-                self.tell(Event::Failed(reason)).await
+                // What the partner reported until it stopped still counts, and
+                // then nothing of it stands, however long the goodbye takes.
+                let told = async {
+                    self.count_lost(&handle, &mut points, &mut lost).await?;
+                    while let Ok(report) = reports.try_recv() {
+                        self.take(&mut points, &report).await?;
+                    }
+                    self.tell(Event::Failed(reason)).await
+                };
+                let told = told.await;
+                goodbye(&handle, task, wait).await;
+                told?;
+                // What arrived after that cannot be taken any more.
+                let late = handle.lost_reports().saturating_sub(lost) + reports.len() as u64;
+                if late > 0 {
+                    error!(partner = %self.settings.partner, late, "reports were lost");
+                    self.tell(Event::Lost(late)).await?;
+                }
+                Ok(())
             }
         }
     }
@@ -610,6 +738,7 @@ impl<T: Transport> Driver<T> {
         self.tell(Event::State(State::Sync)).await?;
         self.synchronise(connection, points, &data_sets, lost, deadline)
             .await?;
+        self.was_active = true;
         self.tell(Event::State(State::Active)).await?;
         // A loss puts nothing into the queue that would wake us.
         let mut look = interval(LOOK_FOR_LOSSES);
@@ -667,7 +796,10 @@ impl<T: Transport> Driver<T> {
     }
 
     async fn run(mut self) -> Result<(), Stopped> {
+        let backoff = self.settings.backoff;
+        let mut step = backoff.first;
         loop {
+            self.was_active = false;
             match self.attempt().await? {
                 Ok(open) => self.hold(open).await?,
                 Err(Attempt::Check(CheckError::Refused(refusal))) => {
@@ -680,7 +812,11 @@ impl<T: Transport> Driver<T> {
                 }
             }
             self.tell(Event::State(State::Disconnected)).await?;
-            Self::unless_stopped(&self.events, sleep(self.settings.retry)).await?;
+            if self.was_active || self.transport.called_by_partner() {
+                step = backoff.first;
+            }
+            Self::unless_stopped(&self.events, sleep(jittered(step))).await?;
+            step = step.saturating_mul(2).min(backoff.longest);
         }
     }
 }
@@ -696,6 +832,7 @@ pub fn start<T: Transport>(transport: T, settings: Settings) -> Session {
         release: released,
         logged: None,
         waited: Duration::ZERO,
+        was_active: false,
     };
     let task = tokio::spawn(async move {
         let _ = driver.run().await;

@@ -99,6 +99,8 @@ Configuration is TOML (connections, partner profiles) plus CSV (point list).
 
 ## Testing
 
+`tase2-sim` plays the partner of a gateway configuration (`cargo run -p tase2-sim -- --config gateway.toml`, changes as lines on standard input). Its tests run a real client session against it over TCP.
+
 `tase2-sim` shares its protocol crates with the client, so a green test against it can hide an error both have in common. Protocol work also needs a check by foreign code:
 
 - `tshark` decodes our captured traffic without errors (T-51)

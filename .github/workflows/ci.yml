@@ -70,6 +70,17 @@ jobs:
           cargo test --locked -p tase2-mms --test libiec61850 -- --ignored
           scripts/check-pcap.sh "$TIEGATE_PCAP_DIR" crates/tase2-osi/tests/captures/interop
 
+  broker:
+    name: Mosquitto as MQTT broker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      # The tests start their own broker in Docker.
+      - run: cargo test --locked -p gw-mqtt --test broker -- --ignored
+
   deny:
     name: licences and forbidden crates
     runs-on: ubuntu-24.04

@@ -14,6 +14,37 @@ A point outside of any domain has an empty level: `tase2/v1/centre//frequency`.
 Within a name, `%`, `/`, `+`, `#` and NUL are written as `%25`, `%2F`, `%2B`,
 `%23` and `%00`, so a topic always has these levels and never holds a wildcard.
 
+## How it is published
+
+- MQTT 5 over TLS; the gateway shows a client certificate and takes the
+  broker's only if the configured authority signed it.
+- Every message has QoS 1 and is retained, so a new subscriber gets the latest
+  value of every point at once.
+- One connection for each partner, with the client identifier
+  `<client id>-<partner>`. Its last will is `{"state": "OFFLINE"}` on the
+  partner's status topic, sent by the broker when the gateway is gone without
+  saying so: at once if its process dies, after 15 s if the network does. A
+  gateway that stops says it itself.
+- On every connection the gateway first sends the status and the latest of
+  every point, since the broker may have lost what it retained.
+- While the broker is away, changes wait in memory. Changes of measured points
+  are merged, those of state points kept up to 10,000; a buffer on disk, which
+  survives a restart, is T-46. Until then a message on its way when the
+  connection ends may be lost, and only the latest is sent again.
+- `seq` starts again at 0 with the gateway until T-47.
+- The gateway subscribes to nothing.
+
+### Rights at the broker
+
+The account of the gateway needs to write its own topics and nothing else. For
+Mosquitto, with `use_identity_as_username` and a gateway certificate named
+`gateway`:
+
+```
+user gateway
+topic write tase2/v1/#
+```
+
 ## Value of a point
 
 ```json

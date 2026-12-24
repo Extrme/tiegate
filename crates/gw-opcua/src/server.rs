@@ -72,6 +72,20 @@ pub enum Error {
 }
 
 /// The library holds the keys of clients to a length, those of users not.
+fn read_users(paths: &[PathBuf]) -> Result<Vec<X509>, Error> {
+    let users = paths.iter().map(|path| {
+        let read = CertificateStore::read_cert(path);
+        read.map_err(|_| Error::UserCertificate(path.clone()))
+    });
+    users.collect()
+}
+
+/// Whether the server would start with these certificates of users, for a
+/// check of the configuration that starts nothing.
+pub fn check_user_certificates(paths: &[PathBuf]) -> Result<(), Error> {
+    check_users(paths, &read_users(paths)?)
+}
+
 fn check_users(paths: &[PathBuf], users: &[X509]) -> Result<(), Error> {
     let now = DateTime::now().as_chrono();
     for (path, user) in paths.iter().zip(users) {
@@ -115,14 +129,7 @@ impl Server {
         if settings.users.is_empty() {
             return Err(Error::NoUsers);
         }
-        let users = settings
-            .users
-            .iter()
-            .map(|path| {
-                let read = CertificateStore::read_cert(path);
-                read.map_err(|_| Error::UserCertificate(path.clone()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let users = read_users(&settings.users)?;
         check_users(&settings.users, &users)?;
         // The library makes these only when it first has something to put
         // there. A person who approves a client moves a file into `trusted`,

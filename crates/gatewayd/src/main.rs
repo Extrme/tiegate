@@ -93,6 +93,11 @@ fn configuration(path: &Path, format: LogFormat) -> Option<Config> {
                     _ => {}
                 }
             }
+            if let Some(opcua) = &config.opcua
+                && let Err(error) = gw_opcua::check_user_certificates(&opcua.users)
+            {
+                unusable.push(format!("opcua: {error}"));
+            }
             if unusable.is_empty() {
                 return Some(config);
             }

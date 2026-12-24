@@ -7,7 +7,8 @@
 set -eux
 
 umask 022
-apt-get install -y "$(realpath "$1")"
+package=$(realpath "$1")
+apt-get install -y "$package"
 [ "$(stat -c '%U:%G %a' /etc/tiegate)" = 'root:tiegate 750' ]
 
 cd /etc/tiegate
@@ -47,7 +48,8 @@ domain = "PARTNER_1"
 connect = "127.0.0.1:10102"
 insecure_without_tls = true
 CONFIGURATION
-gatewayd check --config gateway.toml
+# As the service's user, which finds the files it may not read.
+runuser -u tiegate -- gatewayd check --config /etc/tiegate/gateway.toml
 
 running() {
     for _ in $(seq 60); do
@@ -79,9 +81,10 @@ sleep 8
 running
 [ "$(systemctl show -p MainPID --value tiegate)" != "$first" ]
 
-# The score, in tenths, stays where it is: a right that is added shows here.
-# What is left is the network and the families of sockets it needs.
-systemd-analyze security --no-pager --threshold=12 tiegate.service
+# The score, in tenths, stays at what it is with the network and the families
+# of sockets it needs. A right that weighs 0.1 or more shows here; some weigh
+# less.
+systemd-analyze security --no-pager --threshold=11 tiegate.service
 
 # A configuration that cannot be started is not tried again and again.
 sed -i 's/TABLE_1//' gateway.toml
@@ -93,3 +96,12 @@ sleep 8
 apt-get remove -y tiegate
 test -d /var/lib/tiegate
 test -f /etc/tiegate/gateway.toml
+
+# Installed again it starts at boot again, unless the operator has said no.
+apt-get install -y "$package"
+systemctl is-enabled tiegate
+systemctl disable tiegate
+apt-get install -y --reinstall "$package"
+if systemctl is-enabled tiegate; then
+    exit 1
+fi

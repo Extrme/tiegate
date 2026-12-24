@@ -4,7 +4,10 @@
 #     gatewayd check --config local/gateway.toml
 #
 # Paths are relative to the folder of this file. Private keys are named by
-# path and never written here.
+# path and never written here. One exception: under the systemd service, what
+# the gateway writes (`buffer`, `pki`, the captures' `directory`) is relative to
+# /var/lib/tiegate, the only place it may write. A `gatewayd run` started by
+# hand keeps its own next to this file.
 
 # The point list: partner, domain, name, type (real, discrete or state).
 points = "points.example.csv"
@@ -18,8 +21,9 @@ state_changes = 10000
 
 # The outputs of `gatewayd run`. Leave a table out to do without that output;
 # take the comment signs away once the files are there. A partner with the wrong
-# table ID or version stays locked until a person sends the process SIGHUP,
-# which releases all locked partners.
+# table ID or version stays locked until a person sends the process SIGHUP (for
+# the service `systemctl kill -s HUP tiegate`), which releases all locked
+# partners.
 
 # The OPC UA server, read-only. `host` is what clients reach it by. A client's
 # certificate is first refused and kept in pki/rejected: move it to pki/trusted

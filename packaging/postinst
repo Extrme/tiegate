@@ -7,14 +7,19 @@ if [ "$1" = configure ]; then
     if [ ! -d /etc/tiegate ]; then
         install -d -o root -g tiegate -m 0750 /etc/tiegate
     fi
+    # As dh_installsystemd does: enabled at the first installation and after a
+    # removal, unless the operator has disabled it. It starts once there is a
+    # configuration.
+    deb-systemd-helper unmask tiegate.service > /dev/null
+    if deb-systemd-helper --quiet was-enabled tiegate.service; then
+        deb-systemd-helper enable tiegate.service > /dev/null
+    else
+        deb-systemd-helper update-state tiegate.service > /dev/null
+    fi
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
-    fi
-    if [ -z "$2" ]; then
-        # A first installation. The service starts once there is a
-        # configuration.
-        systemctl enable tiegate.service
-    elif [ -d /run/systemd/system ]; then
-        systemctl try-restart tiegate.service
+        if [ -n "$2" ]; then
+            systemctl try-restart tiegate.service
+        fi
     fi
 fi

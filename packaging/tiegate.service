@@ -17,7 +17,10 @@ Restart=on-failure
 RestartSec=5
 # A configuration that cannot be started does not get better by trying again.
 RestartPreventExitStatus=78
-TimeoutStopSec=30
+# A stop takes back what was set up at each partner, which may take three times
+# its setup_timeout_s and some seconds; killed before, reports are lost. Raise
+# this in a drop-in where setup_timeout_s is above 30.
+TimeoutStopSec=120
 
 # The buffer, the captures and the certificate store of OPC UA are kept in
 # /var/lib/tiegate: relative paths for them are below it. Everything else is
@@ -40,7 +43,7 @@ ProtectKernelModules=yes
 ProtectKernelTunables=yes
 
 # No rights beyond those of its user. Listening below port 1024 needs one more:
-# /usr/share/doc/tiegate/listen-low-port.conf
+# /usr/share/tiegate/listen-low-port.conf
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes

@@ -32,7 +32,7 @@ jobs:
           key: ${{ matrix.target }}
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-cyclonedx
+          tool: cargo-cyclonedx@0.5.10
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - run: cargo cyclonedx --format json --target ${{ matrix.target }}
       - run: scripts/build-deb.sh ${{ matrix.target }} dist

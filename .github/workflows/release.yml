@@ -8,12 +8,13 @@ permissions:
   contents: read
 
 jobs:
-  packages:
-    uses: ./.github/workflows/package.yml
+  # Everything CI does: the tests, the packages and the service test.
+  ci:
+    uses: ./.github/workflows/ci.yml
 
   release:
     name: publish the release
-    needs: packages
+    needs: ci
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -29,6 +30,7 @@ jobs:
           pattern: package-*
           path: dist
           merge-multiple: true
+      - run: cd dist && sha256sum -- * > SHA256SUMS
       - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
         env:
           GH_TOKEN: ${{ github.token }}

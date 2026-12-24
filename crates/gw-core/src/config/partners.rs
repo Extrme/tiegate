@@ -18,7 +18,8 @@ use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
 use super::{
-    Endpoint, Partner, PartnerLimits, Problems, STATE_CHANGE_LIMIT, Security, Tase2Version,
+    Endpoint, Mqtt, OpcUa, Partner, PartnerLimits, Problems, STATE_CHANGE_LIMIT, Security,
+    Tase2Version, outputs,
 };
 
 /// What the file says, as far as it could be read.
@@ -32,17 +33,19 @@ pub(super) struct File {
     pub all_named: bool,
     pub point_list: Option<PathBuf>,
     pub state_change_limit: usize,
+    pub opcua: Option<OpcUa>,
+    pub mqtt: Option<Mqtt>,
 }
 
-struct Document<'t, 'p> {
+pub(super) struct Document<'t, 'p> {
     text: &'t str,
-    folder: &'t Path,
+    pub(super) folder: &'t Path,
     problems: &'p mut Problems,
 }
 
 /// The keys of one table, to be taken one by one. What is left over at the end
 /// is unknown, such as a misspelled key.
-struct Table<'a, 'i> {
+pub(super) struct Table<'a, 'i> {
     entries: &'a DeTable<'i>,
     taken: Vec<&'static str>,
     /// Where the table starts, for what is missing in it.
@@ -54,7 +57,7 @@ struct Table<'a, 'i> {
 type Value<'a, 'i> = &'a Spanned<DeValue<'i>>;
 
 impl<'a, 'i> Table<'a, 'i> {
-    fn take(&mut self, key: &'static str) -> Option<Value<'a, 'i>> {
+    pub(super) fn take(&mut self, key: &'static str) -> Option<Value<'a, 'i>> {
         self.taken.push(key);
         self.entries
             .iter()
@@ -69,18 +72,18 @@ impl<'t> Document<'t, '_> {
         before.bytes().filter(|&byte| byte == b'\n').count() as u64 + 1
     }
 
-    fn wrong(&mut self, table: &Table<'_, '_>, value: Value<'_, '_>, message: &str) {
+    pub(super) fn wrong(&mut self, table: &Table<'_, '_>, value: Value<'_, '_>, message: &str) {
         let line = self.line(value.span());
         self.problems
             .add(Some(line), format!("{}{message}", table.context));
     }
 
-    fn missing(&mut self, table: &Table<'_, '_>, message: &str) {
+    pub(super) fn missing(&mut self, table: &Table<'_, '_>, message: &str) {
         self.problems
             .add(Some(table.line), format!("{}{message}", table.context));
     }
 
-    fn finish(&mut self, table: Table<'_, '_>) {
+    pub(super) fn finish(&mut self, table: Table<'_, '_>) {
         for (name, _) in table.entries {
             if !table.taken.iter().any(|taken| name.get_ref() == taken) {
                 let line = self.line(name.span());
@@ -90,7 +93,7 @@ impl<'t> Document<'t, '_> {
         }
     }
 
-    fn table<'a, 'i>(
+    pub(super) fn table<'a, 'i>(
         &mut self,
         parent: &Table<'a, 'i>,
         key: &str,
@@ -108,7 +111,7 @@ impl<'t> Document<'t, '_> {
         })
     }
 
-    fn string<'a, 'i>(
+    pub(super) fn string<'a, 'i>(
         &mut self,
         table: &mut Table<'a, 'i>,
         key: &'static str,
@@ -124,7 +127,7 @@ impl<'t> Document<'t, '_> {
     }
 
     /// A string that has to be there and say something.
-    fn required<'a, 'i>(
+    pub(super) fn required<'a, 'i>(
         &mut self,
         table: &mut Table<'a, 'i>,
         key: &'static str,
@@ -143,7 +146,7 @@ impl<'t> Document<'t, '_> {
     }
 
     /// A whole number within `range`, or `default` if the key is not there.
-    fn number(
+    pub(super) fn number(
         &mut self,
         table: &mut Table<'_, '_>,
         key: &'static str,
@@ -201,6 +204,8 @@ pub(super) fn read(
     };
     file.point_list = points.map(|(_, path)| PathBuf::from(path));
     file.state_change_limit = queues(&mut document, &mut top);
+    file.opcua = outputs::opcua(&mut document, &mut top);
+    file.mqtt = outputs::mqtt(&mut document, &mut top);
 
     match top.take("partner") {
         None => document.missing(&top, "there is no [[partner]]"),
@@ -486,7 +491,7 @@ fn security(document: &mut Document<'_, '_>, partner: &mut Table<'_, '_>) -> Opt
 }
 
 /// The path of a PEM file that is there and holds what it should.
-fn pem(
+pub(super) fn pem(
     document: &mut Document<'_, '_>,
     table: &mut Table<'_, '_>,
     key: &'static str,

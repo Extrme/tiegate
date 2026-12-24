@@ -1,0 +1,102 @@
+//! The tables `[opcua]` and `[mqtt]`: what the gateway publishes to. Either may
+//! be left out.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::{NonZeroU16, NonZeroU32};
+use std::path::PathBuf;
+
+use super::partners::{Document, Table, pem};
+use super::{Mqtt, OpcUa};
+
+const OPC_UA_PORT: u16 = 4840;
+const MQTT_PORT: i64 = 8883;
+const BUFFER_MB: i64 = 512;
+
+/// Where the users' certificates are; each has to be a file that is there.
+fn users(document: &mut Document<'_, '_>, table: &mut Table<'_, '_>) -> Vec<PathBuf> {
+    let Some(value) = table.take("users") else {
+        document.missing(table, "users is missing: without one, nobody can log in");
+        return Vec::new();
+    };
+    let listed = value.get_ref().as_array().filter(|list| !list.is_empty());
+    let paths: Option<Vec<PathBuf>> = listed.and_then(|list| {
+        list.iter()
+            .map(|entry| Some(document.folder.join(entry.get_ref().as_str()?)))
+            .collect()
+    });
+    let Some(paths) = paths else {
+        document.wrong(table, value, "users is a list of certificate files");
+        return Vec::new();
+    };
+    for path in &paths {
+        if !path.is_file() {
+            let message = format!("users: {} is not a file", path.display());
+            document.wrong(table, value, &message);
+        }
+    }
+    paths
+}
+
+pub(super) fn opcua(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) -> Option<OpcUa> {
+    let value = top.take("opcua")?;
+    let mut table = document.table(top, "opcua", value)?;
+    let mut listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), OPC_UA_PORT);
+    if let Some((value, text)) = document.string(&mut table, "listen") {
+        match text.parse() {
+            Ok(address) => listen = address,
+            Err(_) => document.wrong(&table, value, "listen must be an IP address and a port"),
+        }
+    }
+    let host = document.required(&mut table, "host").map(|(value, host)| {
+        // The server takes a name or an IPv4 address.
+        if host.contains(':') || host.contains(char::is_whitespace) {
+            document.wrong(&table, value, "host is a name or an IPv4 address");
+        }
+        host.to_owned()
+    });
+    let pki = document.string(&mut table, "pki");
+    let pki = pki.map_or("pki", |(_, path)| path);
+    let pki = document.folder.join(pki);
+    let users = users(document, &mut table);
+    document.finish(table);
+    Some(OpcUa {
+        listen,
+        host: host?,
+        pki,
+        users,
+    })
+}
+
+pub(super) fn mqtt(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) -> Option<Mqtt> {
+    let value = top.take("mqtt")?;
+    let mut table = document.table(top, "mqtt", value)?;
+    let host = document.required(&mut table, "host");
+    let host = host.map(|(_, host)| host.to_owned());
+    let port = document.number(&mut table, "port", 1..=65535, MQTT_PORT);
+    let client_id = document.string(&mut table, "client_id");
+    let client_id = client_id.map_or("tiegate", |(_, id)| id).to_owned();
+    let ca = pem(document, &mut table, "ca", "CERTIFICATE-----");
+    let certificate = pem(document, &mut table, "certificate", "CERTIFICATE-----");
+    let key = pem(document, &mut table, "key", "PRIVATE KEY-----");
+    let buffer = document.string(&mut table, "buffer");
+    let buffer = buffer.map_or("buffer.redb", |(_, path)| path);
+    let buffer = document.folder.join(buffer);
+    let megabytes = document.number(&mut table, "buffer_limit_mb", 1..=1_000_000, BUFFER_MB);
+    let rate = document.number(&mut table, "replay_per_second", 1..=1_000_000, 1_000);
+    let unanswered = document.number(&mut table, "replay_unanswered", 1..=65535, 16);
+    document.finish(table);
+    let rate = u32::try_from(rate).ok().and_then(NonZeroU32::new);
+    let unanswered = u16::try_from(unanswered).ok().and_then(NonZeroU16::new);
+    Some(Mqtt {
+        host: host?,
+        port: u16::try_from(port).ok()?,
+        client_id,
+        ca: ca?,
+        certificate: certificate?,
+        key: key?,
+        buffer,
+        buffer_limit: megabytes.unsigned_abs() * 1024 * 1024,
+        replay_per_second: rate?,
+        replay_unanswered: unanswered?,
+    })
+}

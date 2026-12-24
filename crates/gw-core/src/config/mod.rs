@@ -6,11 +6,13 @@
 //! Private keys and passwords are named by path, never written into the
 //! files.
 
+mod outputs;
 mod partners;
 mod points;
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,6 +30,38 @@ pub struct Config {
     /// How many state changes may wait for an output beyond one per point;
     /// what goes past it is lost and counted.
     pub state_change_limit: usize,
+    /// The OPC UA server, if there is to be one.
+    pub opcua: Option<OpcUa>,
+    /// The MQTT broker to publish to, if any.
+    pub mqtt: Option<Mqtt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpcUa {
+    pub listen: SocketAddr,
+    /// The name or address clients reach the server by.
+    pub host: String,
+    /// The folder of the certificates.
+    pub pki: PathBuf,
+    /// Certificates of the users who may log in.
+    pub users: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mqtt {
+    pub host: String,
+    pub port: u16,
+    pub client_id: String,
+    /// PEM files.
+    pub ca: PathBuf,
+    pub certificate: PathBuf,
+    pub key: PathBuf,
+    /// Where changes wait while the broker is away, and how many bytes of each
+    /// partner it holds at most.
+    pub buffer: PathBuf,
+    pub buffer_limit: u64,
+    pub replay_per_second: NonZeroU32,
+    pub replay_unanswered: NonZeroU16,
 }
 
 /// The limit of state changes if none is set.
@@ -247,6 +281,8 @@ fn read(path: &Path, points_needed: bool) -> Result<Config, Vec<Problem>> {
             partners: file.partners,
             points,
             state_change_limit: file.state_change_limit,
+            opcua: file.opcua,
+            mqtt: file.mqtt,
         })
     } else {
         Err(found)

@@ -1081,8 +1081,21 @@ dependencies = [
 name = "gatewayd"
 version = "0.1.0"
 dependencies = [
+ "async-opcua",
  "clap",
  "gw-core",
+ "gw-mqtt",
+ "gw-opcua",
+ "jiff",
+ "rcgen",
+ "rumqttc-next",
+ "serde_json",
+ "tase2-client",
+ "tase2-mms",
+ "tase2-sim",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

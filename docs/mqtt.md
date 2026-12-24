@@ -27,19 +27,13 @@ Within a name, `%`, `/`, `+`, `#` and NUL are written as `%25`, `%2F`, `%2B`,
   saying so: at once if its process dies, after 15 s if the network does. A
   gateway that stops says it itself; if the broker does not confirm that in
   time, the gateway drops the connection and leaves it to the last will.
-- On every connection the gateway sends the status, then what changed while
-  there was no connection, then the latest of every point, since the broker may
-  have lost what it retained. What is late has `"hist": true` and is not
-  retained, so it never stands in place of what is newer.
-- While the broker is away, changes wait in memory. Changes of measured points
-  are merged, those of state points kept up to 10,000 for each partner; a
-  buffer on disk, which survives a restart, is T-46. Until then a message on
-  its way when the connection ends may be lost, and only the latest is sent
-  again.
+- On every connection the gateway sends the status, then the latest of every
+  point, since the broker may have lost what it retained, then what waits in the
+  buffer, oldest first. What was there before the connection has `"hist": true`
+  and is not retained, so it never stands in place of what is newer.
 - A message the broker refuses, by its rights or because it is too large for
-  it, is counted and logged as an error. It is not sent again before the next
-  connection.
-- `seq` starts again at 0 with the gateway until T-47.
+  it, is counted and logged as an error. It stays in the buffer and is sent
+  again on the next connection, until the room is needed for others.
 - The gateway subscribes to nothing.
 
 The last will has limits that come with MQTT. A broker that itself is killed or
@@ -48,6 +42,29 @@ included, until a gateway connects again. So does a broker whose rights do not
 let the gateway write its status. A broker that stops reading without saying
 how many messages it takes at once (`max_inflight_messages 0` in Mosquitto) may
 not be noticed until its own keep alive ends the connection.
+
+## The buffer
+
+Every change of a point is written to a file on disk, one for all partners, and
+taken out of it only when the broker has confirmed it. It survives a restart of
+the gateway and holds the partners' data, so it is made readable for the
+gateway's user alone.
+
+- Each partner has a limit of its own, in bytes of records. The file is larger
+  than the limits add up to, and keeps the size it has reached.
+- At the limit, what the broker has refused is discarded first, then the oldest
+  measured values, then the oldest state changes. All are counted, and logged
+  as a warning.
+- While the file cannot be written, such as on a full disk, that is logged,
+  nothing is published from it, and up to 10,000 state changes per partner wait
+  in memory. The buffer is opened again with every new attempt.
+- Changes are gathered for 50 ms before they are written. A gateway that is
+  killed loses what was not yet written; one that is stopped writes it first.
+- A record that was sent but not confirmed, or confirmed just before the
+  gateway ended, is sent again, with the same `seq`.
+- While the broker takes less than arrives, a change waits behind all that is
+  older. Should the buffer overflow even so, the retained value of a point may
+  stay old until it changes again or the gateway reconnects.
 
 ### Rights at the broker
 
@@ -89,7 +106,7 @@ topic write tase2/v1/#
 | `rx` | When the gateway received the value |
 | `av` | Why the value stands or does not: `WAITING` (none has arrived since the gateway started), `CURRENT`, `DISCONNECTED`, `NOT_AT_PARTNER` |
 | `since` | Since when `av` is so, by the gateway's clock |
-| `seq` | A number that grows with every message of the gateway |
+| `seq` | The number of the state the message carries, over all points and restarts. The same state sent again has the same number |
 | `hist` | `true` for a message that is sent late, from the buffer |
 
 `src`, `tq`, `nv` and `rx` are `null` while no value has arrived. Such a

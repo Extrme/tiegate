@@ -10,10 +10,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::rustls::client::Resumption;
@@ -142,14 +142,34 @@ impl Tls {
         Ok(Stream::Tls(Box::new(secured.into())))
     }
 
-    async fn within<T>(&self, handshake: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-        let Ok(done) = timeout(self.handshake, handshake).await else {
+    /// As [`accept`](Self::accept), and waits for the caller to say something,
+    /// all within the time of the handshake. Nothing of it is taken.
+    pub(crate) async fn accept_speaking(&self, stream: TcpStream) -> io::Result<Stream> {
+        let speaking = async {
+            let mut secured = self.acceptor.accept(stream).await?;
+            if secured.fill_buf().await?.is_empty() {
+                let reason = "the caller hung up without a word";
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, reason));
+            }
+            Ok(secured)
+        };
+        let secured = self.within(speaking).await?;
+        Ok(Stream::Tls(Box::new(secured.into())))
+    }
+
+    async fn within<T>(&self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        let Ok(done) = timeout(self.handshake, work).await else {
             let seconds = self.handshake.as_secs();
-            let reason = format!("TLS: the handshake did not finish within {seconds} s");
+            let reason = format!("TLS: not done within {seconds} s");
             return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
         };
-        done.map_err(|error| io::Error::new(error.kind(), format!("TLS: {error}")))
+        done.map_err(of_tls)
     }
+}
+
+/// Says that an error is one of TLS, so that nothing else is blamed for it.
+fn of_tls(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("TLS: {error}"))
 }
 
 /// A connection to a partner, with or without TLS.
@@ -178,7 +198,13 @@ impl AsyncRead for Stream {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Stream::Plain(stream) => Pin::new(stream).poll_read(context, buffer),
-            Stream::Tls(stream) => Pin::new(stream).poll_read(context, buffer),
+            // A partner that closes without saying so in TLS has closed, as
+            // over TCP alone. What cuts a message short is found by its
+            // length, above.
+            Stream::Tls(stream) => match ready!(Pin::new(stream).poll_read(context, buffer)) {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Poll::Ready(Ok(())),
+                done => Poll::Ready(done.map_err(of_tls)),
+            },
         }
     }
 }
@@ -191,14 +217,14 @@ impl AsyncWrite for Stream {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Stream::Plain(stream) => Pin::new(stream).poll_write(context, bytes),
-            Stream::Tls(stream) => Pin::new(stream).poll_write(context, bytes),
+            Stream::Tls(stream) => Pin::new(stream).poll_write(context, bytes).map_err(of_tls),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Stream::Plain(stream) => Pin::new(stream).poll_flush(context),
-            Stream::Tls(stream) => Pin::new(stream).poll_flush(context),
+            Stream::Tls(stream) => Pin::new(stream).poll_flush(context).map_err(of_tls),
         }
     }
 

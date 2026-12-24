@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use certificates::{Authority, Issued};
 use tase2_client::session::Transport;
-use tase2_client::tls::{Tls, TlsError};
+use tase2_client::tls::{Stream, Tls, TlsError};
 use tase2_client::transport::Listen;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
@@ -203,6 +203,91 @@ async fn callers_who_prove_nothing_are_not_in_the_way() {
     let both = async { tokio::join!(calling, taking) };
     let (_stream, said) = timeout(LIMIT, both).await.expect("in time");
     assert_eq!(said, b'p');
+}
+
+/// Connects to `address` and says one byte.
+async fn says(tls: &Tls, address: SocketAddr, byte: u8) -> Stream {
+    let stream = TcpStream::connect(address).await.unwrap();
+    let mut stream = tls.connect(stream, &address.to_string()).await.unwrap();
+    stream.write_all(&[byte]).await.unwrap();
+    stream.flush().await.unwrap();
+    stream
+}
+
+#[tokio::test]
+async fn a_caller_who_says_nothing_after_the_handshake_does_not_take_over() {
+    let authority = Authority::new();
+    let gateway = Files::new("mute-gateway", &authority.issue("127.0.0.1"), &authority);
+    let partner = Files::new("mute-partner", &authority.issue("127.0.0.1"), &authority);
+    let (listener, address) = listening().await;
+    let mut listen = Listen::new(listener, Some(gateway.load().unwrap()));
+    let partner = partner.load().unwrap();
+
+    let _good = says(&partner, address, b'g').await;
+    sleep(Duration::from_millis(200)).await;
+    // Proves who it is and then nothing.
+    let stream = TcpStream::connect(address).await.unwrap();
+    let _mute = partner.connect(stream, &address.to_string()).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+
+    let mut taken = timeout(LIMIT, listen.open()).await.unwrap().unwrap();
+    let said = timeout(LIMIT, taken.read_u8()).await.unwrap().unwrap();
+    assert_eq!(said, b'g');
+}
+
+/// The partner is still in its handshake while the port is flooded from
+/// elsewhere.
+#[tokio::test]
+async fn a_flood_from_one_address_does_not_push_out_the_partner() {
+    let authority = Authority::new();
+    let gateway = Files::new("flood-gateway", &authority.issue("127.0.0.1"), &authority);
+    let partner = Files::new("flood-partner", &authority.issue("127.0.0.1"), &authority);
+    let (listener, address) = listening().await;
+    let mut listen = Listen::new(listener, Some(gateway.load().unwrap()));
+    let partner = partner.load().unwrap();
+
+    let slow = TcpStream::connect(address).await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+    let mut flood = Vec::new();
+    for _ in 0..200 {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+        flood.push(socket.connect(address).await.unwrap());
+    }
+    sleep(Duration::from_millis(200)).await;
+
+    let mut stream = partner.connect(slow, &address.to_string()).await.unwrap();
+    stream.write_all(b"p").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut taken = timeout(LIMIT, listen.open()).await.unwrap().unwrap();
+    let said = timeout(LIMIT, taken.read_u8()).await.unwrap().unwrap();
+    assert_eq!(said, b'p');
+}
+
+/// As over TCP alone, so that a partner that does not bother with a goodbye in
+/// TLS has still only closed.
+#[tokio::test]
+async fn a_connection_closed_without_a_word_of_tls_has_ended() {
+    let authority = Authority::new();
+    let gateway = Files::new("end-gateway", &authority.issue("127.0.0.1"), &authority);
+    let partner = Files::new("end-partner", &authority.issue("127.0.0.1"), &authority);
+    let (gateway, partner) = (gateway.load().unwrap(), partner.load().unwrap());
+    let (listener, address) = listening().await;
+
+    let calling = says(&partner, address, b'p');
+    let answering = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        gateway.accept(stream).await.unwrap()
+    };
+    let (called, mut answered) = timeout(LIMIT, async { tokio::join!(calling, answering) })
+        .await
+        .unwrap();
+    // Closes the socket, with nothing of TLS before.
+    drop(called);
+    let mut all = Vec::new();
+    let read = timeout(LIMIT, answered.read_to_end(&mut all)).await;
+    read.expect("in time").expect("an end, not a fault");
+    assert_eq!(all, b"p");
 }
 
 #[test]

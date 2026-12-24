@@ -273,7 +273,8 @@ async fn silent_and_abandoned_calls_are_not_in_the_way() {
         settle().await;
     }
     let mut silent = Vec::new();
-    for _ in 0..40 {
+    // More than the listener keeps waiting.
+    for _ in 0..100 {
         silent.push(TcpStream::connect(&address).await.unwrap());
     }
     let caller = call(&address).await;

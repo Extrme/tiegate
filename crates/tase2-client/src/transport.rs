@@ -1,9 +1,10 @@
 //! The TCP connections to a partner: we dial, or we wait to be called. With TLS
 //! on them unless the configuration says otherwise.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -16,13 +17,16 @@ use tracing::{debug, warn};
 use crate::session::Transport;
 use crate::tls::{Stream, Tls};
 
-/// How many callers may be silent at once; the one that has waited longest
-/// makes way for a new one.
-const SILENT: usize = 16;
+/// How many callers may be proving themselves at once. For a new one, the
+/// longest waiting of the address that has the most of them makes way, so that
+/// whoever floods the port mostly pushes out their own.
+const WAITING: usize = 64;
 
-/// Refused callers are warned about this often at most; anyone who reaches the
-/// port can cause one.
+/// An address whose callers are turned away is warned about this often at most,
+/// and no more than [`WARNED`] addresses in that time; anyone who reaches the
+/// port can cause it.
 const WARN_EVERY: Duration = Duration::from_secs(10);
+const WARNED: usize = 16;
 
 /// Connects to the partner.
 #[derive(Debug)]
@@ -80,14 +84,14 @@ impl Latest {
     }
 }
 
-/// A caller once it has proved itself: with TLS by a certificate we accept,
-/// without it by sending something. `None` for one that hangs up first without
+/// A caller once it has proved itself: by sending something, with TLS after
+/// showing a certificate we accept. `None` for one that hangs up first without
 /// TLS.
 async fn proves(stream: TcpStream, tls: Option<Tls>) -> Option<io::Result<Stream>> {
     // Refused by a caller already gone only.
     let _ = stream.set_nodelay(true);
     if let Some(tls) = tls {
-        return Some(tls.accept(stream).await);
+        return Some(tls.accept_speaking(stream).await);
     }
     let mut first = [0];
     match stream.peek(&mut first).await {
@@ -96,44 +100,69 @@ async fn proves(stream: TcpStream, tls: Option<Tls>) -> Option<io::Result<Stream
     }
 }
 
+/// The callers proving themselves, oldest first; some may have done so or gone
+/// by now.
+#[derive(Default)]
+struct Waiting(VecDeque<(SocketAddr, AbortHandle)>);
+
+impl Waiting {
+    /// Hangs a caller up if there is no room for another, and says which.
+    fn make_room(&mut self) -> Option<SocketAddr> {
+        self.0.retain(|(_, caller)| !caller.is_finished());
+        if self.0.len() < WAITING {
+            return None;
+        }
+        let mut callers: HashMap<IpAddr, usize> = HashMap::new();
+        for (from, _) in &self.0 {
+            *callers.entry(from.ip()).or_default() += 1;
+        }
+        let most = callers.values().copied().max()?;
+        let has_most = |(from, _): &(SocketAddr, _)| callers.get(&from.ip()) == Some(&most);
+        let at = self.0.iter().position(has_most)?;
+        let (from, caller) = self.0.remove(at)?;
+        caller.abort();
+        Some(from)
+    }
+}
+
 /// Says why callers are turned away, without letting them fill the log.
 #[derive(Default)]
 struct Refusals {
-    last: Option<Instant>,
+    /// The addresses warned about lately, oldest first.
+    warned: VecDeque<(IpAddr, Instant)>,
     unsaid: u64,
 }
 
 impl Refusals {
-    fn note(&mut self, from: SocketAddr, error: &io::Error) {
-        if self.last.is_some_and(|last| last.elapsed() < WARN_EVERY) {
+    fn note(&mut self, from: SocketAddr, reason: &dyn fmt::Display) {
+        self.warned.retain(|(_, at)| at.elapsed() < WARN_EVERY);
+        let lately = self.warned.iter().any(|(ip, _)| *ip == from.ip());
+        if lately || self.warned.len() >= WARNED {
             self.unsaid += 1;
-            debug!(%from, %error, "a caller was refused");
+            debug!(%from, %reason, "a caller was refused");
             return;
         }
         let others = std::mem::take(&mut self.unsaid);
-        warn!(%from, %error, others, "a caller was refused");
-        self.last = Some(Instant::now());
+        warn!(%from, %reason, others, "a caller was refused");
+        self.warned.push_back((from.ip(), Instant::now()));
     }
 }
 
 /// Takes every call as it comes.
 async fn answer(listener: TcpListener, latest: Arc<Latest>, tls: Option<Tls>) {
     let mut listening = JoinSet::new();
-    // Oldest first; some may have proved themselves or gone by now.
-    let mut waiting: VecDeque<AbortHandle> = VecDeque::new();
+    let mut waiting = Waiting::default();
     let mut refusals = Refusals::default();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, from)) => {
-                    waiting.retain(|caller| !caller.is_finished());
-                    if waiting.len() >= SILENT
-                        && let Some(oldest) = waiting.pop_front()
-                    {
-                        oldest.abort();
+                    if let Some(oldest) = waiting.make_room() {
+                        refusals.note(oldest, &"too many callers at once");
                     }
                     let proving = proves(stream, tls.clone());
-                    waiting.push_back(listening.spawn(async move { (from, proving.await) }));
+                    let handle = listening.spawn(async move { (from, proving.await) });
+                    waiting.0.push_back((from, handle));
                 }
                 Err(error) => {
                     latest.put(Err(error));

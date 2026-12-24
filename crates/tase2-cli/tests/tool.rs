@@ -1,23 +1,78 @@
-//! The tool against the scripted partner, over TCP. All names and values are
-//! invented.
+//! The tool against the scripted partner, over TCP; run again over TLS by
+//! `tool_tls.rs`. All names and values are invented.
 
+#[allow(dead_code)]
+#[path = "../../tase2-sim/tests/common/certificates.rs"]
+mod certificates;
 #[path = "../../tase2-client/tests/peer/mod.rs"]
 mod peer;
 
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use certificates::{Authority, Issued};
 use clap::Parser;
 use peer::{DOMAIN, Peer, TABLE};
 use tase2_cli::{Arguments, Failure, run};
+use tase2_client::tls::{Stream, Tls};
 use tase2_mms::data::{Data, Float};
 use tase2_mms::variable::ObjectName;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
 
 const LIMIT: Duration = Duration::from_secs(20);
+
+fn over_tls() -> bool {
+    env!("CARGO_CRATE_NAME").ends_with("_tls")
+}
+
+/// What the tool and the partner show each other.
+struct Certificates {
+    authority: Authority,
+    tool: Issued,
+    partner: Issued,
+}
+
+static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
+    let authority = Authority::new();
+    let (tool, partner) = (authority.issue("127.0.0.1"), authority.issue("127.0.0.1"));
+    Certificates {
+        authority,
+        tool,
+        partner,
+    }
+});
+
+/// The TLS of the partner, if this test program uses any.
+fn partner_tls() -> Option<Tls> {
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    over_tls().then(|| {
+        let made = MADE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("tase2-cli-{}-partner-{made}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        CERTIFICATES.authority.write_ca(&folder, "ca.pem");
+        CERTIFICATES.partner.write(&folder, "own");
+        let file = |name: &str| folder.join(name);
+        let (certificate, key) = (file("own.pem"), file("own.key"));
+        let tls = Tls::load(&certificate, &key, &file("ca.pem"), LIMIT).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        tls
+    })
+}
+
+/// What the profile says of TLS, with its files put into `folder`.
+fn security(folder: &Path) -> &'static str {
+    if !over_tls() {
+        return "insecure_without_tls = true";
+    }
+    CERTIFICATES.authority.write_ca(folder, "ca.pem");
+    CERTIFICATES.tool.write(folder, "tool");
+    "tls = { certificate = \"tool.pem\", key = \"tool.key\", ca = \"ca.pem\" }"
+}
 
 /// What the tool has written so far.
 #[derive(Clone, Default)]
@@ -44,11 +99,17 @@ impl Written {
 async fn listening(peer: Peer) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
+    let tls = partner_tls();
     tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
+        while let Ok((stream, _)) = listener.accept().await {
             let mut behind = peer.accept();
+            let tls = tls.clone();
             tokio::spawn(async move {
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut behind).await;
+                let mut stream = match tls {
+                    Some(tls) => tls.accept(stream).await?,
+                    None => Stream::Plain(stream),
+                };
+                tokio::io::copy_bidirectional(&mut stream, &mut behind).await
             });
         }
     });
@@ -88,6 +149,7 @@ fn profile_reached(test: &str, reached: &str, table: &str, points: Option<&str>)
         std::fs::write(folder.join("points.csv"), list).unwrap();
         text.push_str("points = \"points.csv\"\n");
     }
+    let security = security(&folder);
     text.push_str(&format!(
         "[[partner]]\n\
          name = \"test\"\n\
@@ -95,7 +157,7 @@ fn profile_reached(test: &str, reached: &str, table: &str, points: Option<&str>)
          bilateral_table_id = \"{table}\"\n\
          domain = \"{DOMAIN}\"\n\
          {reached}\n\
-         insecure_without_tls = true\n"
+         {security}\n"
     ));
     let path = folder.join("partner.toml");
     std::fs::write(&path, text).unwrap();
@@ -322,12 +384,17 @@ async fn a_partner_that_calls_can_be_read() {
     drop(free);
     let reached = format!("listen = \"{address}\"");
     let profile = profile_reached("called", &reached, TABLE, None);
+    let tls = partner_tls();
     let partner = tokio::spawn(async move {
-        let mut stream = loop {
+        let stream = loop {
             match TcpStream::connect(address).await {
                 Ok(stream) => break stream,
                 Err(_) => sleep(Duration::from_millis(10)).await,
             }
+        };
+        let mut stream = match tls {
+            Some(tls) => tls.connect(stream, &address.to_string()).await.unwrap(),
+            None => Stream::Plain(stream),
         };
         let mut behind = peer.call();
         let _ = tokio::io::copy_bidirectional(&mut stream, &mut behind).await;

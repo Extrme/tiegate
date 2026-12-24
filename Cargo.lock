@@ -2497,6 +2497,7 @@ dependencies = [
  "clap",
  "gw-core",
  "jiff",
+ "rcgen",
  "tase2-ber",
  "tase2-client",
  "tase2-mms",

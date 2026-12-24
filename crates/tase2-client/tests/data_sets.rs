@@ -7,7 +7,8 @@ use std::time::Duration;
 use peer::{DOMAIN, Peer, points, settings};
 use tase2_ber::BitString;
 use tase2_client::data_sets::{DataSet, Prefix, REPORT_VARIABLES, split};
-use tase2_client::session::{Event, Session, Settings, start};
+use tase2_client::point::PointKind;
+use tase2_client::session::{Event, Mapped, Session, Settings, start};
 use tase2_mms::data::{Data, Float};
 use tase2_mms::pdu::Pdu;
 use tase2_mms::report::{InformationReport, report_service};
@@ -170,6 +171,7 @@ async fn many_points_in_small_messages_survive_restarts() {
         let mut listed = names.clone();
         listed.extend(REPORT_VARIABLES.map(str::to_owned));
         holds.lists.insert(Some(DOMAIN.into()), listed);
+        holds.transfer_sets = (1..=40).map(|n| (format!("T_{n}"), None)).collect();
         // More leftovers than the run will create, and what only looks ours.
         let left = (1..=30).map(|n| format!("TieGate_{n}"));
         for name in left.chain(NOT_OURS.map(str::to_owned)) {
@@ -179,7 +181,13 @@ async fn many_points_in_small_messages_survive_restarts() {
         }
     });
     let mut small = settings();
-    small.points = mapped.clone();
+    small.points = mapped
+        .iter()
+        .map(|name| Mapped {
+            name: name.clone(),
+            kind: PointKind::Real,
+        })
+        .collect();
     small.limits.max_message = 1024;
     for _ in 0..3 {
         let created = run_once(&peer, small.clone()).await;

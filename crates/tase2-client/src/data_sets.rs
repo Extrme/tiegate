@@ -90,6 +90,8 @@ pub struct DataSet {
     pub report_variables: Vec<ObjectName>,
     /// The points that follow, in the order their values come in.
     pub points: Vec<ObjectName>,
+    /// The points are state points, whose every change counts.
+    pub states: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -185,24 +187,32 @@ async fn remove_ours(handle: &Handle, domain: &str, prefix: &Prefix) -> Result<(
     all(removals).await
 }
 
-/// Replaces our data sets in `domain` by ones that hold `points`.
+/// Replaces our data sets in `domain` by ones that hold `values` and `states`.
+/// State points have data sets of their own, because each of their changes is
+/// to be reported.
 pub async fn set_up(
     handle: &Handle,
     domain: &str,
     prefix: &Prefix,
-    points: &[ObjectName],
+    values: &[ObjectName],
+    states: &[ObjectName],
 ) -> Result<Vec<DataSet>, DataSetError> {
     remove_ours(handle, domain, prefix).await?;
-    if points.is_empty() {
+    if values.is_empty() && states.is_empty() {
         return Ok(Vec::new());
     }
     let report_variables = report_variables(handle, domain).await?;
     // What the report variables and a long domain take beside the points.
     let beside: usize = report_variables.iter().map(cost).sum::<usize>() + 2 * domain.len();
     let room = handle.max_message().saturating_sub(beside);
+    let mut groups = Vec::new();
+    for (points, states) in [(values, false), (states, true)] {
+        let parts = split(points, room);
+        groups.extend(parts.into_iter().map(|part| (part, states)));
+    }
     let mut data_sets = Vec::new();
     let mut definitions = JoinSet::new();
-    for (number, group) in (1..).zip(split(points, room)) {
+    for (number, (group, states)) in (1..).zip(groups) {
         let item = format!("{prefix}{number}");
         let name = ObjectName::domain(domain, &item);
         let members: Vec<ObjectName> = report_variables.iter().chain(group).cloned().collect();
@@ -215,6 +225,7 @@ pub async fn set_up(
             name,
             report_variables: report_variables.clone(),
             points: group.to_vec(),
+            states,
         });
     }
     all(definitions).await?;

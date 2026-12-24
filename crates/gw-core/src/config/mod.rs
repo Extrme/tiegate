@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tase2_client::data_sets::Prefix;
+use tase2_client::transfer_sets::ReportSettings;
 use tase2_osi::association::OsiAddress;
 
 use crate::point::PointId;
@@ -42,6 +43,8 @@ pub struct Partner {
     pub domain: String,
     /// What the names of our data sets on the partner's server begin with.
     pub data_set_prefix: Prefix,
+    /// When the partner sends reports.
+    pub reports: ReportSettings,
     /// Who opens the TCP connection; it does not say who is the client.
     pub endpoint: Endpoint,
     pub local: OsiAddress,
@@ -126,6 +129,20 @@ impl Config {
             if partner.security == Security::Plain {
                 warnings.push(format!(
                     "partner {}: TASE.2 runs without TLS, neither encrypted nor authenticated",
+                    partner.name
+                ));
+            }
+            let reports = &partner.reports;
+            if reports.buffer_time > reports.time_limit {
+                warnings.push(format!(
+                    "partner {}: buffer_time_s is longer than time_limit_s, so reports may \
+                     be given up before they are sent",
+                    partner.name
+                ));
+            }
+            if !reports.interval.is_zero() && reports.interval < reports.buffer_time {
+                warnings.push(format!(
+                    "partner {}: interval_s is shorter than buffer_time_s",
                     partner.name
                 ));
             }

@@ -1,7 +1,7 @@
 //! What the process image says about a point, as OPC UA values: the value with
 //! its status code and source time, and the partner's quality in words.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use gw_core::image::{Availability, PointState};
 use gw_core::point::{Origin, PointUpdate, Timestamp, Validity, Value};
@@ -48,14 +48,17 @@ fn status(state: &PointState) -> StatusCode {
     }
 }
 
+/// Judged by the time of receipt, so that it stays the same for a value.
 fn ahead(update: &PointUpdate) -> bool {
-    let limit = SystemTime::now() + AHEAD;
+    let limit = update.received_at + AHEAD;
     update.source_time.is_some_and(|time| time > limit)
 }
 
-/// The value of a point. A source time only goes with a value that stands:
-/// that it no longer does is our own finding, and with the old time a
-/// historian would file it in the place of the good value.
+/// The value of a point. A value that stands has the partner's time, if it
+/// gave one. That a value no longer stands is our own finding, and has the time
+/// we made it: with the old time a historian would file it in the place of the
+/// good value, and with none the library may report an older value after it
+/// (docs/opcua.md).
 pub(crate) fn value(state: &PointState, now: DateTime) -> DataValue {
     let value = state
         .last
@@ -65,17 +68,21 @@ pub(crate) fn value(state: &PointState, now: DateTime) -> DataValue {
             Value::Discrete(value) => Variant::Int32(value),
             Value::State(state) => Variant::Byte(state.bits()),
         });
-    let source_time = state
-        .last
-        .as_ref()
-        .filter(|update| state.availability == Availability::Current && !ahead(update))
-        .and_then(|update| update.source_time)
-        .map(date_time);
-    data_value(value, status(state), source_time, now)
+    let source_time = match state.availability {
+        Availability::Current => state
+            .last
+            .as_ref()
+            .filter(|update| !ahead(update))
+            .and_then(|update| update.source_time),
+        Availability::Disconnected | Availability::NotAtPartner => Some(state.since),
+        Availability::Waiting => None,
+    };
+    data_value(value, status(state), source_time.map(date_time), now)
 }
 
 /// The quality the partner gave with the last value: validity and origin, then
 /// what else there is to say. A status code alone does not tell them apart.
+/// Once the value no longer stands, the words stay and the status says why.
 pub(crate) fn quality(state: &PointState, now: DateTime) -> DataValue {
     let Some(update) = &state.last else {
         let waiting = StatusCode::BadWaitingForInitialData;
@@ -102,7 +109,11 @@ pub(crate) fn quality(state: &PointState, now: DateTime) -> DataValue {
     for (_, flag) in flags.iter().filter(|(set, _)| *set) {
         words.push_str(flag);
     }
-    data_value(Variant::from(words), StatusCode::Good, None, now)
+    let stands = match state.availability {
+        Availability::Disconnected | Availability::NotAtPartner => status(state),
+        Availability::Current | Availability::Waiting => StatusCode::Good,
+    };
+    data_value(Variant::from(words), stands, None, now)
 }
 
 /// OPC UA counts in 100 ns from 1601; this is 1970.

@@ -62,6 +62,25 @@ place. Nothing marks what was dropped.
   what follows it until the server's clock has passed it (checked). A value
   without a source time is never held back (checked).
 
+### A client that asks for -1 can be left with an old value
+
+This is a fault, not just sampling. With -1 the library parks a value until the
+next publishing tick, and does not drop it when a newer one makes it
+obsolete. Within one publishing interval:
+
+- a value that goes **there and back** (a breaker 1 → 2 → 1) is reported as the
+  one in between, and stays so for that client until the point changes again
+  (checked);
+- a value **without a source time** (the partner does not vouch for it, or
+  `TIME_AHEAD`) that follows one with a time is reported before the older one
+  (from the library's source).
+
+Reads are right, and so are clients that ask for 0 or for an interval of their
+own. A lost partner is not affected, since it has the time of the loss as
+source time (checked). Until the library is mended, **clients must not ask for
+-1**; .NET clients do unless told otherwise. It cannot be mended from outside:
+the library has to be changed or patched, which is not decided.
+
 For an exact behaviour independent of the client, the library would have to be
 changed.
 
@@ -83,16 +102,20 @@ clients.
 
 A status code does not tell all of the quality apart, so each point has a
 property `Quality`, text such as `VALID, CALCULATED`, followed where it applies
-by `NORMAL_VALUE`, `TIME_INVALID` and `TIME_AHEAD`.
+by `NORMAL_VALUE`, `TIME_INVALID` and `TIME_AHEAD`. When the connection is lost
+or the point is missing, the words stay and the status of the property is that
+of the value.
 
-A value has **no source time**:
+The **source time** of a value that stands is the partner's. When the
+connection is lost or the point is missing, it is when the gateway found out:
+with the old time a historian would file the loss over the good value.
+
+A value that stands has **no source time**:
 
 - when the partner does not vouch for its time,
-- when the connection is lost or the point is missing: that is our finding,
-  and with the old time a historian would file it over the good value,
-- when the partner's time is more than 1 s ahead of the gateway's clock
-  (`TIME_AHEAD`): a sampling client would else see nothing new until the
-  gateway's clock had passed it.
+- when the partner's time was more than 1 s ahead of the gateway's clock on
+  receipt (`TIME_AHEAD`): a sampling client would else see nothing new until
+  the gateway's clock had passed it.
 
 To see **every change of a state point**, a client asks for a sampling interval
 of 0 and a queue (at most 10).

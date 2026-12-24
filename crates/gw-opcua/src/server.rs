@@ -179,15 +179,21 @@ impl Server {
         let manager = Arc::clone(&self.manager);
         let subscriptions = Arc::clone(self.handle.subscriptions());
         let index = self.index;
-        let feed = tokio::spawn(async move {
+        let before = self.feed.take();
+        if let Some(before) = &before {
+            before.abort();
+        }
+        self.feed = Some(tokio::spawn(async move {
+            // It may be writing still, and must not do so after the new one.
+            if let Some(before) = before {
+                let _ = before.await;
+            }
             while let Some(states) = subscription.recv_all().await {
                 let mut space = manager.address_space().write();
                 nodes::publish(&mut space, &subscriptions, index, &states);
             }
-        });
-        if let Some(before) = self.feed.replace(feed) {
-            before.abort();
-        }
+            error!("the process image is gone: the values no longer follow it");
+        }));
     }
 
     /// Ends the server. Once this returns, the port is free.

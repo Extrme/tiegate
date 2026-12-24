@@ -219,16 +219,15 @@ async fn every_row_of_the_mapping_is_read_with_value_status_and_time() {
     let got = gateway
         .read_once(lost, StatusCode::BadNoCommunication)
         .await;
-    assert_eq!(
-        (got.value, got.source_timestamp),
-        (Some(Variant::Float(7.0)), None)
-    );
+    assert_eq!(got.value, Some(Variant::Float(7.0)));
+    // The time of the loss, not the partner's.
+    assert!(got.source_timestamp.unwrap() > then_opcua(), "{got:?}");
     assert!(gateway.image.not_at_partner(missing));
     let got = gateway
         .read_once(missing, StatusCode::BadConfigurationError)
         .await;
     assert!(matches!(got.value, None | Some(Variant::Empty)), "{got:?}");
-    assert_eq!(got.source_timestamp, None);
+    assert!(got.source_timestamp.unwrap() > then_opcua(), "{got:?}");
     gateway.server.stop().await;
 }
 
@@ -252,6 +251,103 @@ async fn every_change_of_a_state_point_reaches_a_client_that_asks_for_all() {
     }
 }
 
+/// Everything that arrives until a second passes without anything.
+async fn until_quiet(values: &mut Values) -> Vec<(NodeId, DataValue)> {
+    let mut received = Vec::new();
+    while let Ok(Some(value)) = timeout(Duration::from_secs(1), values.recv()).await {
+        received.push(value);
+    }
+    received
+}
+
+fn last_of(received: &[(NodeId, DataValue)], node: &NodeId) -> DataValue {
+    let found = received.iter().rev().find(|(of, _)| of == node);
+    found
+        .unwrap_or_else(|| panic!("nothing of {node}"))
+        .1
+        .clone()
+}
+
+/// The sampling intervals clients ask for: the publishing interval, none, and
+/// one of their own.
+const SAMPLING: [f64; 3] = [-1.0, 0.0, 250.0];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscriber_ends_on_what_the_nodes_read() {
+    let points = [point("a", "breaker", PointKind::State)];
+    let gateway = gateway("subscribers", &points).await;
+    let id = &points[0].id;
+    let (node, quality) = (gateway.node(id), gateway.quality_node(id));
+    let nodes = [node.clone(), quality.clone()];
+    for sampling in SAMPLING {
+        gateway.image.connected("a");
+        gateway.image.apply([switch(id, 1)]);
+        gateway.read_once(id, StatusCode::Good).await;
+        let mut values = follow(&gateway.session, &nodes, 10, sampling).await;
+        until_quiet(&mut values).await;
+
+        // A change, and the partner is lost before it has been sent out.
+        gateway.image.apply([switch(id, 2)]);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        gateway.image.disconnected("a");
+        let received = until_quiet(&mut values).await;
+        let got = last_of(&received, &node);
+        assert_eq!(
+            got.status,
+            Some(StatusCode::BadNoCommunication),
+            "{sampling}"
+        );
+        assert_eq!(got.value, Some(Variant::Byte(2)), "{sampling}");
+        // When we lost it, not when the partner measured it.
+        let lost = got.source_timestamp.expect("the time of the loss");
+        assert!(lost > then_opcua(), "{sampling}: {lost}");
+        let got = last_of(&received, &quality);
+        assert_eq!(
+            got.status,
+            Some(StatusCode::BadNoCommunication),
+            "{sampling}"
+        );
+        assert_eq!(words(&got), "VALID, TELEMETERED");
+
+        // Back again, with a time older than that of the loss.
+        gateway.image.connected("a");
+        gateway.image.apply([switch(id, 3)]);
+        let received = until_quiet(&mut values).await;
+        let got = last_of(&received, &node);
+        assert_eq!(got.status.unwrap_or(StatusCode::Good), StatusCode::Good);
+        assert_eq!(
+            (got.value, got.source_timestamp),
+            (Some(Variant::Byte(3)), Some(then_opcua())),
+            "{sampling}"
+        );
+        let got = last_of(&received, &quality);
+        assert_eq!(got.status.unwrap_or(StatusCode::Good), StatusCode::Good);
+    }
+}
+
+/// A fault of the library that we cannot mend from outside (docs/opcua.md). A
+/// version that has it mended fails here.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_publishing_interval_as_sampling_can_end_on_an_old_value() {
+    let points = [point("a", "breaker", PointKind::State)];
+    let gateway = gateway("returns", &points).await;
+    let id = &points[0].id;
+    let node = gateway.node(id);
+    gateway.image.apply([switch(id, 1)]);
+    gateway.read_once(id, StatusCode::Good).await;
+    let nodes = std::slice::from_ref(&node);
+    let mut values = follow(&gateway.session, nodes, 10, -1.0).await;
+    until_quiet(&mut values).await;
+
+    // There and back within one publishing interval.
+    gateway.image.apply([switch(id, 2), switch(id, 1)]);
+    let received = until_quiet(&mut values).await;
+    let got = last_of(&received, &node);
+    assert_eq!(got.value, Some(Variant::Byte(2)));
+    let got = gateway.read(node).await;
+    assert_eq!(got.value, Some(Variant::Byte(1)));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_partner_clock_ahead_holds_nothing_back() {
     let points = [point("a", "breaker", PointKind::State)];
@@ -259,7 +355,7 @@ async fn a_partner_clock_ahead_holds_nothing_back() {
     let id = &points[0].id;
     let node = gateway.node(id);
     let nodes = std::slice::from_ref(&node);
-    // As clients do that were not told otherwise.
+    // With samples of its own, which the library takes by the source time.
     let mut sampled = follow(&gateway.session, nodes, 10, 250.0).await;
     next(&mut sampled).await;
 

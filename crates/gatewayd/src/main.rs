@@ -1,6 +1,7 @@
 //! The TieGate gateway binary.
 #![forbid(unsafe_code)]
 
+mod captures;
 mod metrics;
 mod run;
 

@@ -532,6 +532,40 @@ fn the_outputs_are_read_with_their_defaults() {
     assert_eq!(mqtt.replay_per_second.get(), 1_000);
     assert_eq!(mqtt.replay_unanswered.get(), 16);
     assert_eq!(config.metrics, None);
+    assert_eq!(config.capture, None);
+}
+
+#[test]
+fn captures_are_kept_within_what_is_set() {
+    let load = |test: &str, outputs: &str| {
+        let files = [
+            ("gateway.toml", with_outputs(outputs)),
+            ("points.csv", ONE_POINT.to_owned()),
+        ];
+        let files = files.each_ref().map(|(name, text)| (*name, text.as_str()));
+        let folder = folder(test, &files);
+        (config::load(&folder.join("gateway.toml")).unwrap(), folder)
+    };
+    let (by_default, folder) = load("capture-default", "[capture]\n");
+    let expected = config::Capture {
+        directory: folder.join("captures"),
+        keep: Duration::from_secs(72 * 3_600),
+        buffer: 4_096 * 1024,
+        files: 20,
+        pause: Duration::from_secs(600),
+    };
+    assert_eq!(by_default.capture, Some(expected));
+    let set = "[capture]\ndirectory = \"seen\"\nkeep_hours = 1\nbuffer_kb = 64\n\
+               files = 2\npause_s = 0\n";
+    let (set, folder) = load("capture-set", set);
+    let expected = config::Capture {
+        directory: folder.join("seen"),
+        keep: Duration::from_secs(3_600),
+        buffer: 64 * 1024,
+        files: 2,
+        pause: Duration::ZERO,
+    };
+    assert_eq!(set.capture, Some(expected));
 }
 
 #[test]

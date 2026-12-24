@@ -8,6 +8,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+pub use tase2_osi::capture::Ring;
+use tase2_osi::capture::{Direction, Recording, Tap};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinSet};
@@ -250,5 +252,42 @@ impl Transport for Listen {
 
     fn replaced(&self) -> Replaced {
         self.replaced.clone()
+    }
+}
+
+/// Another transport, with what its streams carry kept in a [`Ring`]: above
+/// TLS, so that it can be read.
+#[derive(Debug)]
+pub struct Recorded<T> {
+    transport: T,
+    /// `None` where nothing is to be kept.
+    ring: Option<Ring>,
+}
+
+impl<T> Recorded<T> {
+    pub fn new(transport: T, ring: Option<Ring>) -> Self {
+        Self { transport, ring }
+    }
+}
+
+impl<T: Transport> Transport for Recorded<T> {
+    type Stream = Tap<T::Stream, Option<Recording>>;
+
+    async fn open(&mut self) -> io::Result<Self::Stream> {
+        let stream = self.transport.open().await?;
+        let outgoing = match self.transport.called_by_partner() {
+            true => Direction::FromResponder,
+            false => Direction::FromInitiator,
+        };
+        let recording = self.ring.as_ref().map(Ring::connection);
+        Ok(Tap::new(stream, recording, outgoing))
+    }
+
+    fn called_by_partner(&self) -> bool {
+        self.transport.called_by_partner()
+    }
+
+    fn replaced(&self) -> Replaced {
+        self.transport.replaced()
     }
 }

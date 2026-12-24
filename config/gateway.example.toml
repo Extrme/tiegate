@@ -51,6 +51,18 @@ state_changes = 10000
 # [metrics]
 # listen = "127.0.0.1:9464"            # the default
 
+# The latest messages of each partner, kept in memory above TLS and written as a
+# PCAP file when the connection or a message goes wrong, and on SIGUSR1. The
+# files hold partner data: they are for the gateway's user alone and are removed
+# after a while, as long as the gateway runs with this table. Wireshark 4.2 gives
+# up on longer MMS captures ("recursion_depth"); 4.4 reads them.
+# [capture]
+# directory = "captures"               # the default
+# keep_hours = 72                      # the default
+# buffer_kb = 4096                     # in memory, for each partner; the default
+# files = 20                           # at most, for each partner; the default
+# pause_s = 600                        # between captures for faults; the default
+
 [[partner]]
 name = "north"
 tase2_version = "2000-08"              # or "1996-08"

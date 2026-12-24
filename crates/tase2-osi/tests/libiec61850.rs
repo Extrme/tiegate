@@ -47,7 +47,7 @@ const CONCLUDE_RESPONSE: &[u8] = &[0x8c, 0x00];
 const PATIENCE: Duration = Duration::from_secs(10);
 
 type Capture = Arc<Mutex<PcapWriter<Vec<u8>>>>;
-type Tapped = Tap<TcpStream, Vec<u8>>;
+type Tapped = Tap<TcpStream, Capture>;
 
 /// A program that is stopped when the test ends, however it ends.
 struct Peer(Child);

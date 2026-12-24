@@ -11,13 +11,22 @@ publish.workspace = true
 gw-core = { path = "../gw-core" }
 # Times in the payloads are written as RFC 3339.
 jiff = { version = "0.2", default-features = false, features = ["std"] }
+# Before version 1.0, so pinned exactly; used in `link.rs` only. With its
+# default features TLS is rustls with aws-lc-rs.
+rumqttc = { package = "rumqttc-next", version = "=0.35.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 # Without fetching schemas from anywhere.
 jsonschema = { version = "0.67", default-features = false }
 proptest.workspace = true
+# Certificates for the broker of the tests.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "process", "test-util"] }
 
 [lints]
 workspace = true

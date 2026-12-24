@@ -1,14 +1,16 @@
 //! The TieGate gateway binary.
 #![forbid(unsafe_code)]
 
+mod metrics;
 mod run;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use gw_core::config::{self, Config, Security};
 use gw_core::feed;
+use tracing::{error, warn};
 
 #[derive(Parser)]
 #[command(
@@ -31,16 +33,36 @@ enum Command {
     Run {
         #[arg(long, default_value = "gateway.toml")]
         config: PathBuf,
+        /// How the log on standard error is written
+        #[arg(long, value_enum, default_value = "text")]
+        log_format: LogFormat,
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LogFormat {
+    /// One line of text for people
+    Text,
+    /// One JSON object per line for programs
+    Json,
+}
+
 /// The one way to a configuration, for checking and for starting alike: what
-/// is rejected here is never run.
-fn configuration(path: &Path) -> Option<Config> {
+/// is rejected here is never run. What there is to say is plain text, or goes
+/// into the log where that is to be read by programs.
+fn configuration(path: &Path, format: LogFormat) -> Option<Config> {
+    let warning = |text: &str| match format {
+        LogFormat::Text => eprintln!("warning: {text}"),
+        LogFormat::Json => warn!("{text}"),
+    };
+    let problem = |text: &str| match format {
+        LogFormat::Text => eprintln!("{text}"),
+        LogFormat::Json => error!("{text}"),
+    };
     let problems = match config::load(path) {
         Ok(config) => {
-            for warning in config.warnings() {
-                eprintln!("warning: {warning}");
+            for text in config.warnings() {
+                warning(&text);
             }
             // Whether the certificate files of a partner can be used.
             let mut unusable = Vec::new();
@@ -49,8 +71,8 @@ fn configuration(path: &Path) -> Option<Config> {
                 match (feed::tls(partner), &partner.security) {
                     (Err(error), _) => unusable.push(format!("partner {name}: {error}")),
                     (Ok(Some(tls)), Security::Tls { warn_before, .. }) => {
-                        for warning in tls.warnings(*warn_before) {
-                            eprintln!("warning: partner {name}: {warning}");
+                        for text in tls.warnings(*warn_before) {
+                            warning(&format!("partner {name}: {text}"));
                         }
                     }
                     _ => {}
@@ -63,21 +85,34 @@ fn configuration(path: &Path) -> Option<Config> {
         }
         Err(problems) => problems.iter().map(ToString::to_string).collect(),
     };
-    for problem in &problems {
-        eprintln!("{problem}");
+    for text in &problems {
+        problem(text);
     }
-    eprintln!("the configuration has {} problem(s)", problems.len());
+    problem(&format!(
+        "the configuration has {} problem(s)",
+        problems.len()
+    ));
     None
 }
 
+/// The log of the running gateway.
+fn log(format: LogFormat) {
+    let logs = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(std::io::stderr)
+        .with_ansi(false);
+    match format {
+        LogFormat::Text => logs.init(),
+        LogFormat::Json => logs.json().init(),
+    }
+}
+
 fn main() -> ExitCode {
-    let arguments = Arguments::parse();
-    let (Command::Check { config: path } | Command::Run { config: path }) = &arguments.command;
-    let Some(config) = configuration(path) else {
-        return ExitCode::FAILURE;
-    };
-    match arguments.command {
-        Command::Check { .. } => {
+    match Arguments::parse().command {
+        Command::Check { config: path } => {
+            let Some(config) = configuration(&path, LogFormat::Text) else {
+                return ExitCode::FAILURE;
+            };
             println!(
                 "the configuration is in order: {} partner(s), {} point(s)",
                 config.partners.len(),
@@ -85,19 +120,24 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Command::Run { .. } => {
-            tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::INFO)
-                .with_writer(std::io::stderr)
-                .with_ansi(false)
-                .init();
+        Command::Run {
+            config: path,
+            log_format,
+        } => {
+            log(log_format);
+            let Some(config) = configuration(&path, log_format) else {
+                return ExitCode::FAILURE;
+            };
             let done = tokio::runtime::Runtime::new()
                 .map_err(|error| error.to_string())
                 .and_then(|runtime| runtime.block_on(run::run(config)));
             match done {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(reason) => {
-                    eprintln!("error: {reason}");
+                    match log_format {
+                        LogFormat::Text => eprintln!("error: {reason}"),
+                        LogFormat::Json => error!("{reason}"),
+                    }
                     ExitCode::FAILURE
                 }
             }

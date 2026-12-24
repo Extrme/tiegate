@@ -19,7 +19,9 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
-use tracing::{error, info, warn};
+use tracing::{Instrument, error, info, info_span, warn};
+
+use crate::metrics::{self, Sources};
 
 /// What ending a session takes beyond its waits for the partner.
 const MARGIN: Duration = Duration::from_secs(5);
@@ -275,15 +277,30 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
         warn!("neither [opcua] nor [mqtt] is configured: values are only received");
     }
     let mut ways = Vec::new();
-    // Ends with this function.
+    // Ends with this function, as does serving the metrics.
     let mut watching = JoinSet::new();
+    let mut certificates = Vec::new();
     for partner in &config.partners {
         let (way, watched) = way(partner).await?;
         ways.push(way);
+        certificates.push(watched.as_ref().map(|watched| watched.tls.clone()));
         if let Some(watched) = watched {
-            watching.spawn(watch_certificates(partner.name.clone(), watched));
+            let watch = watch_certificates(partner.name.clone(), watched);
+            let span = info_span!("certificates", partner = %partner.name);
+            watching.spawn(watch.instrument(span));
         }
     }
+    // Before anything is started: a port that is taken ends the start.
+    let metrics = match config.metrics {
+        Some(address) => {
+            let listener = TcpListener::bind(address)
+                .await
+                .map_err(|error| format!("metrics: cannot listen at {address}: {error}"))?;
+            info!(%address, "metrics are served");
+            Some(listener)
+        }
+        None => None,
+    };
     let ids = config.points.iter().map(|point| point.id.clone());
     let image = ProcessImage::new(ids);
     let buffer = match &config.mqtt {
@@ -311,8 +328,31 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
         }
         if let (Some(mqtt), Some(buffer)) = (&config.mqtt, &buffer) {
             let limit = config.state_change_limit;
+            let _partner = info_span!("mqtt", partner = status.partner()).entered();
             publishers.push(publish(mqtt, limit, buffer, &image, status)?);
         }
+    }
+    if let Some(listener) = metrics {
+        let partners = statuses.iter().zip(certificates).enumerate();
+        let sources = Sources {
+            partners: partners
+                .map(|(place, (status, tls))| metrics::Partner {
+                    status: status.clone(),
+                    tls,
+                    refused: publishers.get(place).map(Publisher::refusals),
+                })
+                .collect(),
+            image: Arc::clone(&image),
+            buffer: buffer.clone(),
+            outputs: [
+                server.is_some().then_some("opcua"),
+                buffer.is_some().then_some("mqtt"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        };
+        watching.spawn(metrics::serve(listener, sources));
     }
 
     let (end, ending) = watch::channel(false);
@@ -328,10 +368,12 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
         // It stops the reports, removes the data sets and says goodbye.
         let patience = partner.limits.setup_timeout * 3 + MARGIN;
         let ending = ending.clone();
-        partners.spawn(async move {
+        let span = info_span!("partner", partner = %name);
+        let following = async move {
             follow(session, feed, ending, name.clone(), patience).await;
             name
-        });
+        };
+        partners.spawn(following.instrument(span));
     }
     info!(
         partners = partners.len(),

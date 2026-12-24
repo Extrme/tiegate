@@ -13,7 +13,7 @@ use gw_core::status::{PartnerStatus, Status};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
-use tracing::{error, warn};
+use tracing::{Instrument, error, warn};
 
 use crate::buffer::{Buffer, BufferError, Discarded, Record};
 use crate::encoding::{Encoding, Message};
@@ -100,11 +100,10 @@ impl Publisher {
         let (stored, watermark) = watch::channel(None);
         let latest = Arc::new(Latest::default());
         let refused = Arc::new(AtomicU64::new(0));
-        let name = format!("mqtt {partner}");
         let recorder = Recorder {
             partner: Arc::clone(&partner),
             buffer: Arc::clone(&buffer),
-            subscription: image.subscribe_partner(&name, &partner, options.state_changes),
+            subscription: image.subscribe_partner("mqtt", &partner, options.state_changes),
             latest: Arc::clone(&latest),
             stored,
             stopped: stopped.clone(),
@@ -126,8 +125,8 @@ impl Publisher {
             buffer,
             stop,
             refused,
-            recording: tokio::spawn(recorder.run()),
-            sending: tokio::spawn(worker.run(link)),
+            recording: tokio::spawn(recorder.run().in_current_span()),
+            sending: tokio::spawn(worker.run(link).in_current_span()),
         }
     }
 
@@ -140,6 +139,12 @@ impl Publisher {
     /// How many messages the broker has refused.
     pub fn refused(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
+    }
+
+    /// The count behind [`refused`](Self::refused), for whoever watches it
+    /// without holding the publisher.
+    pub fn refusals(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.refused)
     }
 
     /// How many records of this partner have been given up to stay within the
@@ -292,12 +297,13 @@ impl Worker {
         let mut connection = link.connection();
         let mut statuses = self.status.follow();
         let (receipts, sent) = mpsc::channel(UNANSWERED);
-        let answering = tokio::spawn(answers(
+        let answering = answers(
             sent,
             Arc::clone(&self.buffer),
             Arc::clone(&self.partner),
             Arc::clone(&self.refused),
-        ));
+        );
+        let answering = tokio::spawn(answering.in_current_span());
         // The connection that has been told everything.
         let mut told = None;
         let mut position = Position::default();

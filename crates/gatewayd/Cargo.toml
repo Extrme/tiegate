@@ -12,10 +12,14 @@ clap.workspace = true
 gw-core = { path = "../gw-core" }
 gw-mqtt = { path = "../gw-mqtt" }
 gw-opcua = { path = "../gw-opcua" }
+# The metrics are served over HTTP.
+http-body-util = "0.1"
+hyper = { version = "1.11", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 tase2-client.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 tracing.workspace = true
-tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt", "std"] }
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt", "json", "std"] }
 
 [dev-dependencies]
 # The clients are for tests only.

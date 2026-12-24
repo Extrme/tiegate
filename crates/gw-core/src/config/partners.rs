@@ -35,6 +35,7 @@ pub(super) struct File {
     pub state_change_limit: usize,
     pub opcua: Option<OpcUa>,
     pub mqtt: Option<Mqtt>,
+    pub metrics: Option<SocketAddr>,
 }
 
 pub(super) struct Document<'t, 'p> {
@@ -206,6 +207,7 @@ pub(super) fn read(
     file.state_change_limit = queues(&mut document, &mut top);
     file.opcua = outputs::opcua(&mut document, &mut top);
     file.mqtt = outputs::mqtt(&mut document, &mut top);
+    file.metrics = outputs::metrics(&mut document, &mut top);
 
     match top.take("partner") {
         None => document.missing(&top, "there is no [[partner]]"),

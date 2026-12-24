@@ -360,6 +360,22 @@ impl Buffer {
         })
     }
 
+    /// How many bytes of the limit the records of `partner` take.
+    pub fn used(&self, partner: &str) -> Result<u64, BufferError> {
+        let names = Names::of(partner);
+        self.with(|database| {
+            let transaction = database.begin_read()?;
+            let counts = transaction.open_table(COUNTS)?;
+            let used = counts.get(names.bytes.as_str())?;
+            Ok(used.map_or(0, |used| used.value()))
+        })
+    }
+
+    /// The most the records of one partner may take.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
     /// What has been discarded of `partner` since the buffer was made.
     pub fn discarded(&self, partner: &str) -> Result<Discarded, BufferError> {
         let names = Names::of(partner);
@@ -404,6 +420,19 @@ mod tests {
     fn bytes(buffer: &Buffer, partner: &str) -> Vec<u8> {
         let records = buffer.read(partner, 0, 100).unwrap();
         records.into_iter().map(|record| record.data[0]).collect()
+    }
+
+    #[test]
+    fn what_a_partner_takes_of_the_limit_is_told() {
+        let buffer = Buffer::open(&path("used"), 1_000).unwrap();
+        assert_eq!(buffer.used("a").unwrap(), 0);
+        assert_eq!(buffer.limit(), 1_000);
+        let numbers = buffer.store("a", &[record(Kind::State, 0)]).unwrap().first;
+        let one = buffer.used("a").unwrap();
+        assert!(one > 0);
+        assert_eq!(buffer.used("b").unwrap(), 0);
+        buffer.remove("a", &[numbers]).unwrap();
+        assert_eq!(buffer.used("a").unwrap(), 0);
     }
 
     #[test]

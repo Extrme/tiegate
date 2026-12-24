@@ -1,5 +1,5 @@
-//! The tables `[opcua]` and `[mqtt]`: what the gateway publishes to. Either may
-//! be left out.
+//! The tables `[opcua]`, `[mqtt]` and `[metrics]`: what the gateway publishes
+//! to, and where operators look at it. Each may be left out.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU32};
@@ -9,6 +9,7 @@ use super::partners::{Document, Table, pem};
 use super::{Mqtt, OpcUa};
 
 const OPC_UA_PORT: u16 = 4840;
+const METRICS_PORT: u16 = 9464;
 const MQTT_PORT: i64 = 8883;
 const BUFFER_MB: i64 = 512;
 
@@ -65,6 +66,24 @@ pub(super) fn opcua(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) ->
         pki,
         users,
     })
+}
+
+pub(super) fn metrics(
+    document: &mut Document<'_, '_>,
+    top: &mut Table<'_, '_>,
+) -> Option<SocketAddr> {
+    let value = top.take("metrics")?;
+    let mut table = document.table(top, "metrics", value)?;
+    // Only for this host unless said otherwise: nobody is asked who they are.
+    let mut listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), METRICS_PORT);
+    if let Some((value, text)) = document.string(&mut table, "listen") {
+        match text.parse() {
+            Ok(address) => listen = address,
+            Err(_) => document.wrong(&table, value, "listen must be an IP address and a port"),
+        }
+    }
+    document.finish(table);
+    Some(listen)
 }
 
 pub(super) fn mqtt(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) -> Option<Mqtt> {

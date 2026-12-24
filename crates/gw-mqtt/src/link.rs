@@ -15,7 +15,7 @@ use rumqttc::{
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
-use tracing::{info, warn};
+use tracing::{Instrument, info, warn};
 
 use crate::encoding::Message;
 
@@ -137,7 +137,7 @@ impl Rumqtt {
         let largest = Arc::new(AtomicU32::new(u32::MAX));
         let leaving = Arc::new(AtomicBool::new(false));
         let (limit, left) = (Arc::clone(&largest), Arc::clone(&leaving));
-        let task = tokio::spawn(async move {
+        let polling = async move {
             let mut connections = 0;
             let mut wait = Duration::from_secs(1);
             let mut complained = false;
@@ -169,7 +169,8 @@ impl Rumqtt {
                     }
                 }
             }
-        });
+        };
+        let task = tokio::spawn(polling.in_current_span());
         Ok(Self {
             client,
             connection,

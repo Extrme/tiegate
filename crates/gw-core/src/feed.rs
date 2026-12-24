@@ -252,7 +252,10 @@ impl Feed {
             }
             Event::Reported => {
                 let now = Timestamp::now();
-                self.status.change(|status| status.last_report = Some(now));
+                self.status.change(|status| {
+                    status.last_report = Some(now);
+                    status.reports += 1;
+                });
             }
             Event::Updates(updates) => {
                 let now = Timestamp::now();

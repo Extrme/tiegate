@@ -1,0 +1,354 @@
+//! What operators can watch without reading the log: `GET /metrics`, in the
+//! text form Prometheus reads. A caller is not asked who they are, so this is
+//! served to this host only unless the configuration says otherwise. It names
+//! partners and says how they stand, never a point or a value.
+
+use std::convert::Infallible;
+use std::fmt::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use gw_core::image::ProcessImage;
+use gw_core::status::{ConnectionState, PartnerStatus};
+use gw_mqtt::Buffer;
+use http_body_util::Full;
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{ALLOW, CONTENT_TYPE};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use tase2_client::tls::{Dated, Tls};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio::time::{sleep, timeout};
+use tracing::error;
+
+/// How many may ask at the same time, and how long one may take.
+const CALLERS: usize = 8;
+const PATIENCE: Duration = Duration::from_secs(10);
+
+const STATES: [ConnectionState; 7] = [
+    ConnectionState::Disconnected,
+    ConnectionState::Connecting,
+    ConnectionState::CheckingTable,
+    ConnectionState::TransferSets,
+    ConnectionState::Sync,
+    ConnectionState::Active,
+    ConnectionState::Locked,
+];
+
+/// What there is to know of one partner.
+pub(crate) struct Partner {
+    pub(crate) status: PartnerStatus,
+    pub(crate) tls: Option<Tls>,
+    /// Messages the broker has refused, where there is one.
+    pub(crate) refused: Option<Arc<AtomicU64>>,
+}
+
+/// Where the figures come from.
+pub(crate) struct Sources {
+    pub(crate) partners: Vec<Partner>,
+    pub(crate) image: Arc<ProcessImage>,
+    pub(crate) buffer: Option<Arc<Buffer>>,
+    /// The outputs there are, by the names they follow the image with.
+    pub(crate) outputs: Vec<&'static str>,
+}
+
+/// One family of figures, written in the order Prometheus wants them.
+struct Family {
+    text: String,
+    name: &'static str,
+}
+
+impl Family {
+    fn new(name: &'static str, kind: &str, help: &str) -> Self {
+        let text = format!("# HELP {name} {help}\n# TYPE {name} {kind}\n");
+        Self { text, name }
+    }
+
+    fn add(&mut self, labels: &[(&str, &str)], value: impl std::fmt::Display) {
+        self.text.push_str(self.name);
+        for (place, (label, value)) in labels.iter().enumerate() {
+            let mark = if place == 0 { '{' } else { ',' };
+            let value = value
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n");
+            // Writing into a string cannot fail.
+            let _ = write!(self.text, "{mark}{label}=\"{value}\"");
+        }
+        if !labels.is_empty() {
+            self.text.push('}');
+        }
+        let _ = writeln!(self.text, " {value}");
+    }
+}
+
+/// Seconds from now until `then`; negative once it has passed.
+fn seconds_until(then: SystemTime) -> i64 {
+    let now = SystemTime::now();
+    let seconds = |span: Duration| i64::try_from(span.as_secs()).unwrap_or(i64::MAX);
+    match then.duration_since(now) {
+        Ok(left) => seconds(left),
+        Err(past) => -seconds(past.duration()),
+    }
+}
+
+fn kind(of: Dated) -> &'static str {
+    match of {
+        Dated::OurCertificate => "own",
+        Dated::AuthorityCertificate => "authority",
+        Dated::PartnerCertificate => "partner",
+        Dated::RevocationList => "revocation_list",
+    }
+}
+
+/// The figures of the connections.
+fn connections(sources: &Sources) -> [Family; 6] {
+    let mut state = Family::new(
+        "tiegate_partner_state",
+        "gauge",
+        "1 for the state the connection is in",
+    );
+    let mut age_of = Family::new(
+        "tiegate_partner_last_report_age_seconds",
+        "gauge",
+        "Since the last report arrived",
+    );
+    let mut reports = Family::new("tiegate_partner_reports_total", "counter", "Reports taken");
+    let mut failed = Family::new(
+        "tiegate_partner_failed_connects_total",
+        "counter",
+        "Attempts that did not get as far as ACTIVE",
+    );
+    let mut lost = Family::new(
+        "tiegate_partner_lost_connections_total",
+        "counter",
+        "Ends of an active connection",
+    );
+    let mut bad = Family::new(
+        "tiegate_partner_bad_messages_total",
+        "counter",
+        "Messages of the partner that could not be taken",
+    );
+    for partner in &sources.partners {
+        let name = partner.status.partner();
+        let status = partner.status.get();
+        for each in STATES {
+            let labels = [("partner", name), ("state", each.name())];
+            state.add(&labels, u8::from(status.state == each));
+        }
+        let labels = [("partner", name)];
+        if let Some(then) = status.last_report {
+            let age = SystemTime::now().duration_since(then);
+            age_of.add(&labels, age.unwrap_or_default().as_secs_f64());
+        }
+        reports.add(&labels, status.reports);
+        failed.add(&labels, status.errors.failed_connects);
+        lost.add(&labels, status.errors.lost_connections);
+        bad.add(&labels, status.errors.bad_messages);
+    }
+    [state, age_of, reports, failed, lost, bad]
+}
+
+/// What overload has done, for every partner and output, also where nothing.
+fn merged(sources: &Sources) -> [Family; 2] {
+    let mut replaced = Family::new(
+        "tiegate_replaced_values_total",
+        "counter",
+        "Values overtaken by newer ones before an output took them",
+    );
+    let mut lost = Family::new(
+        "tiegate_lost_state_changes_total",
+        "counter",
+        "State changes an output will never get: an alarm",
+    );
+    let merged = sources.image.merged();
+    for partner in &sources.partners {
+        let name = partner.status.partner();
+        for output in &sources.outputs {
+            let found = merged
+                .iter()
+                .find(|each| each.partner == name && each.output == *output);
+            let labels = [("partner", name), ("output", *output)];
+            replaced.add(&labels, found.map_or(0, |each| each.replaced));
+            lost.add(&labels, found.map_or(0, |each| each.lost));
+        }
+    }
+    [replaced, lost]
+}
+
+/// The figures of the MQTT buffer. Reads the disk.
+fn buffer(sources: &Sources) -> [Family; 5] {
+    let mut usable = Family::new(
+        "tiegate_mqtt_buffer_usable",
+        "gauge",
+        "0 while the buffer cannot be read",
+    );
+    let mut used = Family::new(
+        "tiegate_mqtt_buffer_bytes",
+        "gauge",
+        "What waits for the broker",
+    );
+    let mut limit = Family::new(
+        "tiegate_mqtt_buffer_limit_bytes",
+        "gauge",
+        "The most that may wait",
+    );
+    let mut discarded = Family::new(
+        "tiegate_mqtt_discarded_total",
+        "counter",
+        "Records given up to stay within the limit, since the buffer was made",
+    );
+    let mut refused = Family::new(
+        "tiegate_mqtt_refused_total",
+        "counter",
+        "Messages the broker has refused",
+    );
+    for partner in &sources.partners {
+        let Some(buffer) = &sources.buffer else {
+            break;
+        };
+        let name = partner.status.partner();
+        let labels = [("partner", name)];
+        let read = buffer.used(name).and_then(|bytes| {
+            let gone = buffer.discarded(name)?;
+            Ok((bytes, gone))
+        });
+        usable.add(&labels, u8::from(read.is_ok()));
+        limit.add(&labels, buffer.limit());
+        if let Ok((bytes, gone)) = read {
+            used.add(&labels, bytes);
+            for (kind, count) in [("measured", gone.measured), ("state", gone.states)] {
+                discarded.add(&[("partner", name), ("kind", kind)], count);
+            }
+        }
+        if let Some(count) = &partner.refused {
+            refused.add(&labels, count.load(Ordering::Relaxed));
+        }
+    }
+    [usable, used, limit, discarded, refused]
+}
+
+fn certificates(sources: &Sources) -> Family {
+    let mut left = Family::new(
+        "tiegate_certificate_validity_seconds",
+        "gauge",
+        "Until a certificate ends or the next revocation list is due; negative after that",
+    );
+    for partner in &sources.partners {
+        let Some(tls) = &partner.tls else {
+            continue;
+        };
+        let dates = tls.dates();
+        for of in [
+            Dated::OurCertificate,
+            Dated::AuthorityCertificate,
+            Dated::PartnerCertificate,
+            Dated::RevocationList,
+        ] {
+            // Of several of a kind, the one that ends first.
+            let of_it = dates.iter().filter(|(what, _)| *what == of);
+            let Some(first) = of_it.map(|(_, at)| *at).min() else {
+                continue;
+            };
+            let labels = [
+                ("partner", partner.status.partner()),
+                ("certificate", kind(of)),
+            ];
+            left.add(&labels, seconds_until(first));
+        }
+    }
+    left
+}
+
+/// Everything, as one page.
+fn page(sources: &Sources) -> String {
+    let families = connections(sources)
+        .into_iter()
+        .chain(merged(sources))
+        .chain(buffer(sources))
+        .chain([certificates(sources)]);
+    families.map(|family| family.text).collect()
+}
+
+async fn answer(
+    sources: Arc<Sources>,
+    request: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let reply = |status: StatusCode, body: String| {
+        let mut response = Response::new(Full::new(Bytes::from(body)));
+        *response.status_mut() = status;
+        response
+    };
+    if request.uri().path() != "/metrics" {
+        return Ok(reply(StatusCode::NOT_FOUND, String::new()));
+    }
+    if request.method() != Method::GET {
+        let mut response = reply(StatusCode::METHOD_NOT_ALLOWED, String::new());
+        let allow = hyper::header::HeaderValue::from_static("GET");
+        response.headers_mut().insert(ALLOW, allow);
+        return Ok(response);
+    }
+    // The buffer is on disk.
+    let Ok(body) = tokio::task::spawn_blocking(move || page(&sources)).await else {
+        error!("the metrics could not be put together");
+        return Ok(reply(StatusCode::INTERNAL_SERVER_ERROR, String::new()));
+    };
+    let mut response = reply(StatusCode::OK, body);
+    let form = hyper::header::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8");
+    response.headers_mut().insert(CONTENT_TYPE, form);
+    Ok(response)
+}
+
+/// Answers whoever asks, until dropped. More than [`CALLERS`] at once are
+/// hung up on.
+pub(crate) async fn serve(listener: TcpListener, sources: Sources) {
+    let sources = Arc::new(sources);
+    let room = Arc::new(Semaphore::new(CALLERS));
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            // Out of file handles, say: not to be tried without a pause.
+            sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let Ok(place) = Arc::clone(&room).try_acquire_owned() else {
+            continue;
+        };
+        let sources = Arc::clone(&sources);
+        tokio::spawn(async move {
+            let service = service_fn(move |request| answer(Arc::clone(&sources), request));
+            let connection = http1::Builder::new()
+                .keep_alive(false)
+                .max_buf_size(8 * 1024)
+                .serve_connection(TokioIo::new(stream), service);
+            // What goes wrong with a caller is the caller's concern.
+            let _ = timeout(PATIENCE, connection).await;
+            drop(place);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Family;
+
+    #[test]
+    fn names_with_quotes_and_the_like_stay_within_their_label() {
+        let mut family = Family::new("invented_total", "counter", "Invented");
+        family.add(&[("partner", "a\"b\\c\nd"), ("kind", "x")], 3);
+        family.add(&[], 4);
+        let lines: Vec<_> = family.text.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "# HELP invented_total Invented",
+                "# TYPE invented_total counter",
+                "invented_total{partner=\"a\\\"b\\\\c\\nd\",kind=\"x\"} 3",
+                "invented_total 4",
+            ]
+        );
+    }
+}

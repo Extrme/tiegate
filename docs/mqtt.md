@@ -41,13 +41,16 @@ Within a name, `%`, `/`, `+`, `#` and NUL are written as `%25`, `%2F`, `%2B`,
 | `tq` | `INVALID` if the partner does not vouch for its time |
 | `nv` | The partner's normal value flag |
 | `rx` | When the gateway received the value |
-| `av` | Why the value stands or does not: `CURRENT`, `DISCONNECTED`, `NOT_AT_PARTNER` |
+| `av` | Why the value stands or does not: `WAITING` (none has arrived since the gateway started), `CURRENT`, `DISCONNECTED`, `NOT_AT_PARTNER` |
 | `since` | Since when `av` is so, by the gateway's clock |
 | `seq` | A number that grows with every message of the gateway |
 | `hist` | `true` for a message that is sent late, from the buffer |
 
-`src`, `tq`, `nv` and `rx` are `null` while no value has ever arrived. Nothing
-is published for a point before there is something to say about it.
+`src`, `tq`, `nv` and `rx` are `null` while no value has arrived. Such a
+message takes the place of what a broker still holds from an earlier run of the
+gateway. The gateway does not clear the topics of a point that has been taken
+out of the point list: their last message stays at the broker until someone
+removes it there.
 
 ## Connection
 

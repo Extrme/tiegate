@@ -17,7 +17,7 @@
     "tq": { "enum": ["VALID", "INVALID", null] },
     "nv": { "type": ["boolean", "null"] },
     "rx": { "$ref": "#/$defs/time" },
-    "av": { "enum": ["CURRENT", "DISCONNECTED", "NOT_AT_PARTNER"] },
+    "av": { "enum": ["WAITING", "CURRENT", "DISCONNECTED", "NOT_AT_PARTNER"] },
     "since": { "$ref": "#/$defs/time" },
     "seq": { "type": "integer", "minimum": 0 },
     "hist": { "type": "boolean" }
@@ -29,14 +29,40 @@
       "then": { "properties": { "ts": { "type": "null" } } }
     },
     {
-      "$comment": "A value that no longer stands is not valid.",
-      "if": { "properties": { "av": { "enum": ["DISCONNECTED", "NOT_AT_PARTNER"] } } },
+      "$comment": "A value that no longer stands, or never did, is not valid.",
+      "if": { "properties": { "av": { "enum": ["WAITING", "DISCONNECTED", "NOT_AT_PARTNER"] } } },
       "then": { "properties": { "q": { "const": "NOTVALID" } } }
+    },
+    {
+      "$comment": "Nothing has arrived for a point that is waiting.",
+      "if": { "properties": { "av": { "const": "WAITING" } } },
+      "then": { "properties": { "v": { "type": "null" } } }
     },
     {
       "$comment": "What is current has a value.",
       "if": { "properties": { "av": { "const": "CURRENT" } } },
-      "then": { "properties": { "v": { "not": { "type": "null" } }, "src": { "type": "string" } } }
+      "then": { "properties": { "v": { "not": { "type": "null" } } } }
+    },
+    {
+      "$comment": "A value comes with all that is known about it, and without one there is nothing to know.",
+      "if": { "properties": { "v": { "type": "null" } } },
+      "then": {
+        "properties": {
+          "src": { "type": "null" },
+          "ts": { "type": "null" },
+          "tq": { "type": "null" },
+          "nv": { "type": "null" },
+          "rx": { "type": "null" }
+        }
+      },
+      "else": {
+        "properties": {
+          "src": { "type": "string" },
+          "tq": { "type": "string" },
+          "nv": { "type": "boolean" },
+          "rx": { "type": "string" }
+        }
+      }
     }
   ],
   "$defs": {

@@ -66,7 +66,7 @@ fn update(value: Value) -> PointUpdate {
 #[test]
 fn a_current_value_is_written_with_all_there_is_to_say() {
     let current = state(Availability::Current, Some(update(Value::Real(49.98))));
-    let message = Json.point(&current, 18_231, false).unwrap();
+    let message = Json.point(&current, 18_231, false);
     assert_eq!(message.topic, "tase2/v1/centre/D/frequency");
     let expected = json!({
         "v": 49.98,
@@ -96,7 +96,7 @@ fn what_json_has_no_number_for_is_named() {
     ];
     for (value, word) in cases {
         let current = state(Availability::Current, Some(update(Value::Real(value))));
-        let payload = checked(&schema, &Json.point(&current, 1, false).unwrap());
+        let payload = checked(&schema, &Json.point(&current, 1, false));
         assert_eq!(payload["v"], word);
         assert_eq!(payload["q"], "VALID");
     }
@@ -108,7 +108,7 @@ fn a_missing_partner_time_stays_empty() {
     untimed.source_time = None;
     untimed.quality.time_valid = false;
     let current = state(Availability::Current, Some(untimed));
-    let payload = checked(&points(), &Json.point(&current, 1, false).unwrap());
+    let payload = checked(&points(), &Json.point(&current, 1, false));
     assert_eq!(
         (&payload["v"], &payload["ts"], &payload["tq"]),
         (&json!(2), &JsonValue::Null, &json!("INVALID"))
@@ -116,11 +116,87 @@ fn a_missing_partner_time_stays_empty() {
 }
 
 #[test]
+fn every_quality_of_the_partner_is_passed_on_as_it_is() {
+    let schema = points();
+    let validities = [
+        (Validity::Valid, "VALID"),
+        (Validity::Held, "HELD"),
+        (Validity::Suspect, "SUSPECT"),
+        (Validity::NotValid, "NOTVALID"),
+    ];
+    let origins = [
+        (Origin::Telemetered, "TELEMETERED"),
+        (Origin::Calculated, "CALCULATED"),
+        (Origin::Entered, "ENTERED"),
+        (Origin::Estimated, "ESTIMATED"),
+    ];
+    for (validity, q) in validities {
+        for (origin, src) in origins {
+            for normal_value in [false, true] {
+                let mut with = update(Value::Real(1.0));
+                with.quality.validity = validity;
+                with.quality.origin = origin;
+                with.quality.normal_value = normal_value;
+                let current = state(Availability::Current, Some(with));
+                let payload = checked(&schema, &Json.point(&current, 1, false));
+                assert_eq!(
+                    (&payload["q"], &payload["src"], &payload["nv"]),
+                    (&json!(q), &json!(src), &json!(normal_value))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn before_a_first_value_a_point_says_that_it_waits() {
+    let waiting = state(Availability::Waiting, None);
+    let payload = checked(&points(), &Json.point(&waiting, 4, false));
+    let expected = json!({
+        "v": null,
+        "q": "NOTVALID",
+        "src": null,
+        "ts": null,
+        "tq": null,
+        "nv": null,
+        "rx": null,
+        "av": "WAITING",
+        "since": "2023-11-14T22:13:22.000Z",
+        "seq": 4,
+        "hist": false,
+    });
+    assert_eq!(payload, expected);
+}
+
+#[test]
+fn the_schema_refuses_payloads_that_contradict_themselves() {
+    let schema = points();
+    let current = state(Availability::Current, Some(update(Value::Real(1.0))));
+    let good = checked(&schema, &Json.point(&current, 1, false));
+    let changes = [
+        vec![("tq", JsonValue::Null)],
+        vec![("nv", JsonValue::Null)],
+        vec![("rx", JsonValue::Null)],
+        vec![("src", JsonValue::Null)],
+        vec![("v", JsonValue::Null)],
+        vec![("av", json!("WAITING")), ("q", json!("NOTVALID"))],
+        vec![("av", json!("DISCONNECTED"))],
+    ];
+    for change in changes {
+        let mut payload = good.clone();
+        for (field, value) in &change {
+            payload[*field] = value.clone();
+        }
+        assert!(!schema.is_valid(&payload), "{change:?}");
+    }
+}
+
+#[test]
 fn a_value_that_no_longer_stands_is_not_valid_and_stays_readable() {
     let schema = points();
     let last = update(Value::Discrete(-3));
     let lost = state(Availability::Disconnected, Some(last));
-    let payload = checked(&schema, &Json.point(&lost, 2, true).unwrap());
+    let payload = checked(&schema, &Json.point(&lost, 2, true));
     assert_eq!(payload["v"], -3);
     assert_eq!(payload["q"], "NOTVALID");
     assert_eq!(payload["av"], "DISCONNECTED");
@@ -128,14 +204,10 @@ fn a_value_that_no_longer_stands_is_not_valid_and_stays_readable() {
     // Also a point that never had a value.
     for availability in [Availability::Disconnected, Availability::NotAtPartner] {
         let never = state(availability, None);
-        let payload = checked(&schema, &Json.point(&never, 3, false).unwrap());
+        let payload = checked(&schema, &Json.point(&never, 3, false));
         assert_eq!(payload["v"], JsonValue::Null);
         assert_eq!(payload["q"], "NOTVALID");
     }
-    assert_eq!(
-        Json.point(&state(Availability::Waiting, None), 4, false),
-        None
-    );
 }
 
 #[test]
@@ -150,8 +222,32 @@ fn the_status_of_a_connection_and_its_end_are_written() {
     let message = Json.status("centre", &status);
     assert_eq!(message.topic, "tase2/v1/centre/$status");
     let payload = checked(&schema, &message);
-    assert_eq!(payload["state"], "ACTIVE");
-    assert_eq!(payload["connection"]["table_id"], "BT-7");
+    let expected = json!({
+        "state": "ACTIVE",
+        "connection": {
+            "last_report": "2023-11-14T22:13:20.000Z",
+            "table_id": "BT-7",
+            "failed_connects": 0,
+            "lost_connections": 0,
+            "bad_messages": 0,
+        },
+    });
+    assert_eq!(payload, expected);
+
+    let mut troubled = status.clone();
+    troubled.errors.failed_connects = 1;
+    troubled.errors.lost_connections = 2;
+    troubled.errors.bad_messages = 3;
+    let payload = checked(&schema, &Json.status("centre", &troubled));
+    let connection = &payload["connection"];
+    assert_eq!(
+        (
+            &connection["failed_connects"],
+            &connection["lost_connections"],
+            &connection["bad_messages"]
+        ),
+        (&json!(1), &json!(2), &json!(3))
+    );
 
     let gone = Json.offline("centre");
     assert_eq!(gone.topic, message.topic);
@@ -202,7 +298,9 @@ fn updates() -> impl Strategy<Value = PointUpdate> {
         prop::sample::select(vec![Telemetered, Calculated, Entered, Estimated]),
         any::<[bool; 2]>(),
     );
-    (value, quality, prop::option::of(times()), times()).prop_map(
+    // Our own clock is not outside of the years that can be written.
+    let received = (0..200_000_000_000_u64).prop_map(at);
+    (value, quality, prop::option::of(times()), received).prop_map(
         |(value, (validity, origin, [normal_value, time_valid]), source_time, received_at)| {
             PointUpdate {
                 quality: Quality {
@@ -232,7 +330,7 @@ proptest! {
         seq in any::<u64>(),
         history in any::<bool>(),
     ) {
-        let message = Json.point(&state(availability, Some(last)), seq, history).unwrap();
+        let message = Json.point(&state(availability, Some(last)), seq, history);
         checked(&points(), &message);
     }
 }

@@ -20,8 +20,9 @@ pub struct Message {
 
 pub trait Encoding: Send + Sync {
     /// The message for a point as it stands, with the number `seq`; `history`
-    /// says that it is sent late. `None` while there is nothing to say.
-    fn point(&self, state: &PointState, seq: u64, history: bool) -> Option<Message>;
+    /// says that it is sent late. There is one also before a first value: it
+    /// takes the place of what the broker may still hold from an earlier run.
+    fn point(&self, state: &PointState, seq: u64, history: bool) -> Message;
 
     /// The message about the connection to a partner.
     fn status(&self, partner: &str, status: &Status) -> Message;
@@ -104,9 +105,9 @@ fn message(topic: String, payload: &impl Serialize) -> Message {
 }
 
 impl Encoding for Json {
-    fn point(&self, state: &PointState, seq: u64, history: bool) -> Option<Message> {
+    fn point(&self, state: &PointState, seq: u64, history: bool) -> Message {
         let av = match state.availability {
-            Availability::Waiting => return None,
+            Availability::Waiting => "WAITING",
             Availability::Current => "CURRENT",
             Availability::Disconnected => "DISCONNECTED",
             Availability::NotAtPartner => "NOT_AT_PARTNER",
@@ -138,7 +139,7 @@ impl Encoding for Json {
             seq,
             hist: history,
         };
-        Some(message(topic::value(&state.point), &payload))
+        message(topic::value(&state.point), &payload)
     }
 
     fn status(&self, partner: &str, status: &Status) -> Message {

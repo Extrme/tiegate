@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use gw_core::image::ProcessImage;
 use gw_core::status::{ConnectionState, PartnerStatus};
-use gw_mqtt::{Encoding, Json, Message, Publisher, Rumqtt, Sequence, Settings};
+use gw_mqtt::{Encoding, Json, Link, Message, Publisher, Rumqtt, Sequence, Settings};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rumqttc::{
     AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS, TlsConfiguration, Transport,
@@ -87,14 +87,24 @@ struct Broker {
     folder: PathBuf,
 }
 
+/// An empty folder of the test's own, with certificates.
+fn folder(test: &str) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    certificates(&folder);
+    folder
+}
+
 impl Broker {
     fn start(test: &str) -> Self {
-        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        certificates(&folder);
-        std::fs::write(folder.join("mosquitto.conf"), CONFIGURATION).unwrap();
-        std::fs::write(folder.join("acl"), ACCESS).unwrap();
+        Self::start_with(test, CONFIGURATION, ACCESS)
+    }
+
+    fn start_with(test: &str, configuration: &str, access: &str) -> Self {
+        let folder = folder(test);
+        std::fs::write(folder.join("mosquitto.conf"), configuration).unwrap();
+        std::fs::write(folder.join("acl"), access).unwrap();
         let container = format!("tiegate-test-{test}-{}", std::process::id());
         let volume = format!("{}:/mosquitto/config:ro", folder.display());
         docker(&[
@@ -147,11 +157,18 @@ fn settings(folder: &Path, port: u16, name: &str) -> Settings {
 
 /// Publishes the two points of the partner `centre`.
 fn gateway(settings: &Settings) -> (Arc<ProcessImage>, PartnerStatus, Publisher) {
-    let points = [point("a"), point("b")];
+    gateway_of(settings, &["a", "b"])
+}
+
+fn gateway_of(
+    settings: &Settings,
+    names: &[&str],
+) -> (Arc<ProcessImage>, PartnerStatus, Publisher) {
+    let points: Vec<_> = names.iter().map(|name| point(name)).collect();
     let image = ProcessImage::new(points.clone());
     let status = PartnerStatus::new("centre");
     let will = Json.offline("centre");
-    let link = Rumqtt::connect(settings, "gateway-centre", will).unwrap();
+    let link = Rumqtt::connect(settings, "centre", will).unwrap();
     let publisher = Publisher::start(
         &image,
         points,
@@ -202,6 +219,7 @@ impl Reader {
                         let message = Message {
                             topic: String::from_utf8(publish.topic.to_vec()).unwrap(),
                             payload: publish.payload.to_vec(),
+                            retain: publish.retain,
                         };
                         let payload = checked(&message);
                         self.latest.insert(message.topic, payload);
@@ -287,4 +305,74 @@ async fn killing_the_gateway_sets_the_status_offline() {
     gateway.kill().unwrap();
     gateway.wait().unwrap();
     reader.until(state_is("OFFLINE")).await;
+    drop(reader);
+    // It is retained: whoever comes now learns it too.
+    Reader::new(&broker).await.until(state_is("OFFLINE")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker"]
+async fn what_the_broker_does_not_take_is_counted_and_holds_up_nothing() {
+    let configuration = format!("{CONFIGURATION}max_packet_size 500\n");
+    // The gateway may write its status and two of its three points.
+    let long = "n".repeat(300);
+    let access = format!(
+        "user gateway\ntopic write tase2/v1/centre/$status\n\
+         topic write tase2/v1/centre/D/a\ntopic write tase2/v1/centre/D/{long}\n\n\
+         user reader\ntopic read tase2/v1/#\n"
+    );
+    let broker = Broker::start_with("refused", &configuration, &access);
+    let names = [long.as_str(), "b", "a"];
+    let (image, status, publisher) = gateway_of(&broker.settings("gateway"), &names);
+    status.change(|status| status.state = ConnectionState::Active);
+    image.apply([update("a", 1.0), update("b", 2.0), update(&long, 3.0)]);
+
+    let mut reader = Reader::new(&broker).await;
+    reader
+        .until(|latest| latest.contains_key("tase2/v1/centre/D/a") && state_is("ACTIVE")(latest))
+        .await;
+    image.apply([update("a", 4.0)]);
+    reader
+        .until(|latest| latest["tase2/v1/centre/D/a"]["v"] == 4.0)
+        .await;
+    assert_eq!(reader.latest.len(), 2, "{:?}", reader.latest.keys());
+    // Both the point it may not write and the one that is too large.
+    let both = async {
+        while publisher.refused() < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    timeout(Duration::from_secs(10), both).await.unwrap();
+    publisher.stop().await;
+    reader.until(state_is("OFFLINE")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker"]
+async fn a_broker_that_is_not_the_one_named_gets_nothing() {
+    let broker = Broker::start("impostor");
+    let right = broker.settings("gateway");
+    // Signed by an authority the gateway does not know.
+    let strangers = folder("strangers");
+    let unknown = Settings {
+        ca: strangers.join("ca.pem"),
+        ..right.clone()
+    };
+    // Its certificate is for the address, not for this name.
+    let misnamed = Settings {
+        host: "localhost".to_owned(),
+        ..right.clone()
+    };
+    let connections: Vec<_> = [right, unknown, misnamed]
+        .iter()
+        .map(|settings| Rumqtt::connect(settings, "centre", Json.offline("centre")).unwrap())
+        .collect();
+    let mut states: Vec<_> = connections.iter().map(Link::connection).collect();
+    timeout(Duration::from_secs(30), states[0].wait_for(Option::is_some))
+        .await
+        .expect("the right settings connect")
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(*states[1].borrow(), None);
+    assert_eq!(*states[2].borrow(), None);
 }

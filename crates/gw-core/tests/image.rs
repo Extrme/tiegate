@@ -63,6 +63,29 @@ fn numbers(states: &[PointState]) -> Vec<(&str, Option<u64>)> {
 }
 
 #[test]
+fn a_subscriber_of_one_partner_has_its_room_to_itself() {
+    let image = ProcessImage::new([point("a", 1), point("b", 1)]);
+    let mut subscription = image.subscribe_partner("test", "a", 2);
+    assert_eq!(drain(&mut subscription).len(), 1);
+    assert!(!subscription.waits_for(&point("a", 1)));
+
+    // Far more of the other partner than there is room for.
+    for turn in 0..10 {
+        image.apply([switch(point("b", 1), turn)]);
+    }
+    assert!(!subscription.waits_for(&point("b", 1)));
+    for turn in 0..3 {
+        image.apply([switch(point("a", 1), turn)]);
+    }
+    assert!(subscription.waits_for(&point("a", 1)));
+    assert_eq!(
+        numbers(&drain(&mut subscription)),
+        [("p1", Some(0)), ("p1", Some(1)), ("p1", Some(2))]
+    );
+    assert_eq!(subscription.overload().lost, 0);
+}
+
+#[test]
 fn a_subscriber_gets_the_image_and_then_the_changes() {
     let image = ProcessImage::new([point("a", 1), point("a", 2)]);
     image.apply([switch(point("a", 1), 10)]);

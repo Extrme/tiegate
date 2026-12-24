@@ -4,11 +4,13 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use rumqttc::{
-    AsyncClient, Event, LastWill, MqttOptions, Packet, PublishOptions, QoS, TlsConfiguration,
-    Transport,
+    AsyncClient, Event, LastWill, MqttOptions, Packet, PublishNoticeError, PublishOptions, QoS,
+    TlsConfiguration, Transport,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -17,17 +19,26 @@ use tracing::{info, warn};
 
 use crate::encoding::Message;
 
-/// Resolves once the broker has a message, to `true`, or once it is clear that
-/// this attempt will not tell, to `false`.
-pub type Receipt = Pin<Box<dyn Future<Output = bool> + Send>>;
+/// What became of a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivery {
+    /// The broker has it.
+    Confirmed,
+    /// The broker does not take it, for the reason given.
+    Refused(String),
+    /// The connection ended before the broker said.
+    Unknown,
+}
+
+/// Resolves once it is clear what became of a message.
+pub type Receipt = Pin<Box<dyn Future<Output = Delivery> + Send>>;
 
 /// The link takes no more messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the link to the broker is closed")]
 pub struct Closed;
 
-/// One connection to a broker. It only publishes: what goes over it has QoS 1
-/// and is retained.
+/// One connection to a broker. It only publishes: what goes over it has QoS 1.
 pub trait Link: Send + Sync + 'static {
     /// `None` while the broker is not there, else the number of the
     /// connection, so that a new one can be told from the one before.
@@ -38,6 +49,7 @@ pub trait Link: Send + Sync + 'static {
     fn publish(&self, message: Message) -> impl Future<Output = Result<Receipt, Closed>> + Send;
 
     /// Takes leave, so that the broker does not send out the last will.
+    /// Dropping the link instead leaves it to the last will.
     fn close(self) -> impl Future<Output = ()> + Send;
 }
 
@@ -45,11 +57,12 @@ pub trait Link: Send + Sync + 'static {
 pub struct Settings {
     pub host: String,
     pub port: u16,
-    /// Each connection appends the name of its partner.
+    /// Each connection appends `-` and the name of its partner.
     pub client_id: String,
     /// The certificate authority that signed the broker's certificate, PEM.
     pub ca: PathBuf,
-    /// The gateway's certificate and its key, PEM.
+    /// The gateway's certificate and its key, PEM. All three are read when
+    /// connecting starts.
     pub certificate: PathBuf,
     pub key: PathBuf,
 }
@@ -80,17 +93,17 @@ const QUEUE: usize = 100;
 pub struct Rumqtt {
     client: AsyncClient,
     connection: watch::Receiver<Option<u64>>,
+    /// The largest packet the broker takes, as it said on connecting.
+    largest: Arc<AtomicU32>,
+    leaving: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
 impl Rumqtt {
-    /// Starts to connect, and goes on connecting until closed. The broker sends
-    /// out `last_will`, retained, if the connection ends without leave.
-    pub fn connect(
-        settings: &Settings,
-        client_id: &str,
-        last_will: Message,
-    ) -> Result<Self, Error> {
+    /// Starts to connect for `partner`, and goes on connecting until closed.
+    /// The broker sends out `last_will`, retained, if the connection ends
+    /// without leave.
+    pub fn connect(settings: &Settings, partner: &str, last_will: Message) -> Result<Self, Error> {
         let read = |path: &PathBuf| {
             std::fs::read(path).map_err(|source| Error::Read {
                 path: path.clone(),
@@ -102,7 +115,9 @@ impl Rumqtt {
             alpn: None,
             client_auth: Some((read(&settings.certificate)?, read(&settings.key)?)),
         };
-        let mut options = MqttOptions::new(client_id, (settings.host.as_str(), settings.port));
+        let name = format!("{}-{partner}", settings.client_id);
+        let broker = (settings.host.as_str(), settings.port);
+        let mut options = MqttOptions::new(name.as_str(), broker);
         options
             .set_transport(Transport::Tls(tls))
             .set_keep_alive(KEEP_ALIVE)
@@ -119,15 +134,19 @@ impl Rumqtt {
             .map_err(|error| Error::Build(error.to_string()))?;
 
         let (changes, connection) = watch::channel(None);
-        let name = client_id.to_owned();
+        let largest = Arc::new(AtomicU32::new(u32::MAX));
+        let leaving = Arc::new(AtomicBool::new(false));
+        let (limit, left) = (Arc::clone(&largest), Arc::clone(&leaving));
         let task = tokio::spawn(async move {
             let mut connections = 0;
             let mut wait = Duration::from_secs(1);
             let mut complained = false;
             loop {
                 match events.poll().await {
-                    Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                    Ok(Event::Incoming(Packet::ConnAck(ack))) => {
                         info!(client = name, "connected to the broker");
+                        let size = ack.properties.and_then(|p| p.max_packet_size);
+                        limit.store(size.unwrap_or(u32::MAX), Ordering::Relaxed);
                         connections += 1;
                         wait = Duration::from_secs(1);
                         complained = false;
@@ -136,6 +155,10 @@ impl Rumqtt {
                     Ok(_) => {}
                     Err(error) => {
                         changes.send_replace(None);
+                        // The end that was asked for.
+                        if left.load(Ordering::Relaxed) {
+                            break;
+                        }
                         // Once for each outage, not for each attempt.
                         if !complained {
                             warn!(client = name, %error, "no connection to the broker");
@@ -150,6 +173,8 @@ impl Rumqtt {
         Ok(Self {
             client,
             connection,
+            largest,
+            leaving,
             task,
         })
     }
@@ -162,24 +187,58 @@ impl Drop for Rumqtt {
     }
 }
 
+/// The size of the packet that carries `message` with QoS 1.
+fn packet_size(message: &Message) -> u64 {
+    // The topic with its length, the packet number, an empty list of
+    // properties and the payload.
+    let rest = (2 + message.topic.len() + 2 + 1 + message.payload.len()) as u64;
+    // One byte for the kind, then the length in groups of seven bits.
+    let mut size = 1 + rest + 1;
+    let mut left = rest >> 7;
+    while left > 0 {
+        size += 1;
+        left >>= 7;
+    }
+    size
+}
+
 impl Link for Rumqtt {
     fn connection(&self) -> watch::Receiver<Option<u64>> {
         self.connection.clone()
     }
 
     async fn publish(&self, message: Message) -> Result<Receipt, Closed> {
-        let options = PublishOptions::at_least_once().retained();
+        // The library ends the connection over a packet that is too large for
+        // the broker, so that one is not handed over.
+        if packet_size(&message) > self.largest.load(Ordering::Relaxed).into() {
+            let why = format!("{} is larger than the broker takes", message.topic);
+            return Ok(Box::pin(async { Delivery::Refused(why) }));
+        }
+        let mut options = PublishOptions::at_least_once();
+        if message.retain {
+            options = options.retained();
+        }
         let notice = self
             .client
             .publish_tracked(message.topic, message.payload, options)
             .await
             .map_err(|_| Closed)?;
         Ok(Box::pin(async move {
-            notice.wait_completion_async().await.is_ok()
+            match notice.wait_completion_async().await {
+                Ok(()) => Delivery::Confirmed,
+                Err(PublishNoticeError::V5PubAck(reason)) => {
+                    Delivery::Refused(format!("{reason:?}"))
+                }
+                Err(error @ PublishNoticeError::RetainNotSupported) => {
+                    Delivery::Refused(error.to_string())
+                }
+                Err(_) => Delivery::Unknown,
+            }
         }))
     }
 
     async fn close(mut self) {
+        self.leaving.store(true, Ordering::Relaxed);
         let leave = async {
             if self.client.disconnect().await.is_ok() {
                 // The task goes on until what was queued is written.
@@ -191,5 +250,27 @@ impl Link for Rumqtt {
             }
         };
         let _ = timeout(LEAVING, leave).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_size_of_a_packet_counts_all_of_it() {
+        let size = |topic: usize, payload: usize| {
+            packet_size(&Message {
+                topic: "t".repeat(topic),
+                payload: vec![0; payload],
+                retain: true,
+            })
+        };
+        // 2 + 1 + 2 + 1 + 1 after a header of two bytes.
+        assert_eq!(size(1, 1), 9);
+        // The length takes a second byte from 128 on.
+        assert_eq!(size(2, 120), 129);
+        assert_eq!(size(2, 121), 131);
+        assert_eq!(size(200, 221), 429);
     }
 }

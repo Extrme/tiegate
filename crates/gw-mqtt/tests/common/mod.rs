@@ -3,7 +3,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use gw_core::point::{Cause, Origin, PointId, PointUpdate, Quality, Validity, Value};
+use gw_core::point::{Cause, Origin, PointId, PointUpdate, Quality, State, Validity, Value};
 use gw_mqtt::Message;
 use jsonschema::Validator;
 use serde_json::Value as JsonValue;
@@ -43,5 +43,13 @@ pub fn update(name: &str, value: f32) -> PointUpdate {
         source_time: Some(SystemTime::now() - Duration::from_secs(1)),
         received_at: SystemTime::now(),
         cause: Cause::Change,
+    }
+}
+
+/// The change of a state point.
+pub fn switch(name: &str, bits: u8) -> PointUpdate {
+    PointUpdate {
+        value: Value::State(State::new(bits).unwrap()),
+        ..update(name, 0.0)
     }
 }

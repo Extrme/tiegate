@@ -16,6 +16,9 @@ use crate::topic;
 pub struct Message {
     pub topic: String,
     pub payload: Vec<u8>,
+    /// Whether the broker keeps it for who subscribes later. Not for what is
+    /// sent late: it must not stand in place of what is newer.
+    pub retain: bool,
 }
 
 pub trait Encoding: Send + Sync {
@@ -101,7 +104,11 @@ fn time(time: Timestamp) -> Option<String> {
 fn message(topic: String, payload: &impl Serialize) -> Message {
     // Nothing in the payloads can fail to be written.
     let payload = serde_json::to_vec(payload).unwrap_or_default();
-    Message { topic, payload }
+    Message {
+        topic,
+        payload,
+        retain: true,
+    }
 }
 
 impl Encoding for Json {
@@ -139,7 +146,10 @@ impl Encoding for Json {
             seq,
             hist: history,
         };
-        message(topic::value(&state.point), &payload)
+        Message {
+            retain: !history,
+            ..message(topic::value(&state.point), &payload)
+        }
     }
 
     fn status(&self, partner: &str, status: &Status) -> Message {

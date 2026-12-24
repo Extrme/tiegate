@@ -8,5 +8,5 @@ mod publisher;
 pub mod topic;
 
 pub use encoding::{Encoding, Json, Message};
-pub use link::{Closed, Error, Link, Receipt, Rumqtt, Settings};
+pub use link::{Closed, Delivery, Error, Link, Receipt, Rumqtt, Settings};
 pub use publisher::{Publisher, Sequence};

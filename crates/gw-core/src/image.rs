@@ -69,6 +69,8 @@ struct Inner {
 struct Queue {
     /// Of the output, for the log.
     name: String,
+    /// The one partner it follows; `None` for all.
+    partner: Option<String>,
     waiting: Mutex<Waiting>,
     ready: Notify,
     limit: usize,
@@ -244,7 +246,7 @@ impl Inner {
                 return false;
             };
             let mut waiting = lock(&queue.waiting);
-            for state in states {
+            for state in states.iter().filter(|state| queue.follows(&state.point)) {
                 waiting.push(state, queue.limit);
             }
             let lost = waiting.alarm();
@@ -391,19 +393,40 @@ impl ProcessImage {
     /// them beyond one per point over all points; past that the latest is kept
     /// and the loss counted.
     pub fn subscribe(&self, name: &str, limit: usize) -> Subscription {
+        self.follow(name, None, limit)
+    }
+
+    /// As [`subscribe`](Self::subscribe), for the points of `partner` only:
+    /// what happens to other partners takes none of its room.
+    pub fn subscribe_partner(&self, name: &str, partner: &str, limit: usize) -> Subscription {
+        self.follow(name, Some(partner.to_owned()), limit)
+    }
+
+    fn follow(&self, name: &str, partner: Option<String>, limit: usize) -> Subscription {
         let mut inner = lock(&self.inner);
-        let mut waiting = Waiting::default();
-        for state in inner.points.values() {
-            waiting.push(state, limit);
-        }
         let queue = Arc::new(Queue {
             name: name.to_owned(),
-            waiting: Mutex::new(waiting),
+            partner,
+            waiting: Mutex::default(),
             ready: Notify::new(),
             limit,
         });
+        let mut waiting = lock(&queue.waiting);
+        let states = inner.points.values();
+        for state in states.filter(|state| queue.follows(&state.point)) {
+            waiting.push(state, limit);
+        }
+        drop(waiting);
         inner.subscribers.push(Arc::downgrade(&queue));
         Subscription { queue }
+    }
+}
+
+impl Queue {
+    fn follows(&self, point: &PointId) -> bool {
+        self.partner
+            .as_deref()
+            .is_none_or(|partner| point.partner() == partner)
     }
 }
 
@@ -424,6 +447,11 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    /// Whether a state of `point` waits to be read.
+    pub fn waits_for(&self, point: &PointId) -> bool {
+        lock(&self.queue.waiting).points.contains_key(point)
+    }
+
     /// The next state, if one waits.
     pub fn try_recv(&mut self) -> Option<PointState> {
         let mut waiting = lock(&self.queue.waiting);

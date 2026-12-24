@@ -36,8 +36,12 @@ Start from the examples. Every key is explained in the example configuration.
 ```sh
 sudo cp /usr/share/tiegate/gateway.example.toml /etc/tiegate/gateway.toml
 sudo cp /usr/share/tiegate/points.example.csv /etc/tiegate/points.csv
-sudo chgrp -R tiegate /etc/tiegate
+sudo install -d -o root -g tiegate -m 750 /etc/tiegate/certs
 ```
+
+Edit the files with `sudoedit`. In `gateway.toml`, the line `points = ...` has to
+name your point list, `points = "points.csv"`: the example names the example
+list. Then replace the example partner with yours (section 2).
 
 Paths in the configuration are relative to `/etc/tiegate`, with one exception:
 what the gateway writes (`buffer`, `pki`, the capture `directory`) is relative to
@@ -51,8 +55,8 @@ sudo chown root:tiegate /etc/tiegate/certs/gateway.key
 sudo chmod 640 /etc/tiegate/certs/gateway.key
 ```
 
-The service starts at boot once `gateway.toml` exists. Start it now with
-`sudo systemctl start tiegate`.
+The service starts at boot once `gateway.toml` exists. Start it when the partner
+is set up (section 2.5).
 
 **If a partner connects to us on port 102** (or any port below 1024), the service
 needs one more right:
@@ -65,7 +69,8 @@ sudo systemctl daemon-reload && sudo systemctl restart tiegate
 
 **If a partner's `setup_timeout_s` is above 30,** give a stop more time, or the
 service is killed while it still takes back what it set up at the partner, and
-reports are lost. `sudo systemctl edit tiegate`, then:
+reports are lost. Allow three times the largest `setup_timeout_s` and 30 s more.
+`sudo systemctl edit tiegate`, then, for `setup_timeout_s = 90`:
 
 ```ini
 [Service]
@@ -138,24 +143,26 @@ sudo tase2-cli --profile /etc/tiegate/gateway.toml --partner north watch
 - `watch` sets up data sets and transfer sets and shows the reports until
   Ctrl-C, which removes them again. Ask the partner to change a value.
 
-A failure says at which layer it happened and, where the partner refuses, which
-setting to check:
+Most failures say at which layer they happened and, where the partner refuses,
+which setting to check:
 
-| Message begins | Look at |
+| Message contains | Look at |
 |---|---|
-| `layer=TCP` | Address, port, firewall; with `listen`, whether they call us |
-| `layer=TLS` | Certificates, keys, names, dates (section 7) |
+| `layer=TCP TLS:` | Certificates, keys, names, dates (section 7) |
+| `layer=TCP`, `did not answer within` | Address, port, firewall; with `listen`, whether they call us |
 | `layer=TPKT`, `layer=COTP` | `t_selector`; whether this is a TASE.2 port at all |
 | `layer=Session` | `s_selector` |
 | `layer=Presentation` | `p_selector` |
 | `layer=ACSE` | `ap_title`, `ae_qualifier` |
 | `layer=MMS` | The connection works; the partner refuses or does not know a name |
+| `Bilateral_Table_ID of the partner cannot be read` | `domain`: it is probably not the partner's domain with the table |
+| `the setup did not end in time` | The partner is slow or silent; `setup_timeout_s` |
 
 A wrong table ID or TASE.2 version is told as such. Put it right before you start
 the gateway, which would lock the connection.
 
-If the partner reports something the tool cannot decode, or values come out
-swapped, try `discrete_time_first = true`.
+If a discrete point with a time of whole seconds comes out with value and time
+swapped, set `discrete_time_first = true`. It changes nothing else.
 
 ### 2.4 The outputs
 
@@ -183,11 +190,13 @@ An **OPC UA client** is refused the first time, and its certificate is kept. Aft
 you have checked the thumbprint with whoever runs the client:
 
 ```sh
-ls /var/lib/tiegate/pki/rejected      # with sudo
-sudo mv /var/lib/tiegate/pki/rejected/<file> /var/lib/tiegate/pki/trusted/
+sudo ls /var/lib/tiegate/pki/rejected
+sudo mv "/var/lib/tiegate/pki/rejected/<name> [<thumbprint>].der" /var/lib/tiegate/pki/trusted/
 ```
 
-No restart is needed. Clients must not ask for a sampling interval of -1 (see
+The quotes are needed: the file names hold spaces and brackets. No restart is
+needed. The server keeps at most 200 rejected certificates; if a new client's
+does not appear, empty `rejected`. Clients must not ask for a sampling interval of -1 (see
 [opcua.md](opcua.md)); to get every change of a state point, a client asks for 0
 and a queue.
 
@@ -195,7 +204,8 @@ and a queue.
 
 `tase2-sim` plays a partner from the gateway's own configuration. It is not part
 of the package; build it from the source with `cargo build -p tase2-sim`
-(the version of Rust is in `rust-toolchain.toml`).
+(the version of Rust is in `rust-toolchain.toml`). The program is then
+`target/debug/tase2-sim`.
 
 On the gateway host, or with `gatewayd` and `tase2-cli` from the same build:
 
@@ -257,9 +267,28 @@ It takes commands on its input: `set TEST/voltage 231.5`,
 
 **4. Commission it** as in section 2: `gatewayd check`, then `tase2-cli ... list`,
 `read voltage` and `watch`, then `gatewayd run --config gateway.toml` (or the
-service, with the files in `/etc/tiegate`).
+service, with the files in `/etc/tiegate`). If the service already runs on this
+host, stop it first: both would serve the metrics on port 9464.
 
-**5. Practise replacing a certificate** as in section 7, while the gateway runs.
+**5. Practise replacing a certificate** while the gateway runs. Make a new
+certificate for the gateway, signed by the same test authority. Do not repeat
+step 1: it makes a new authority, which the test partner does not know.
+
+```sh
+cd certs
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -subj "/CN=gateway" -keyout new.key -out new.csr
+openssl x509 -req -in new.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+    -days 90 -extfile names.ext -out new.pem
+```
+
+Then put `new.pem` and `new.key` in place as in section 7. Where the files are
+your own and not in `/etc/tiegate`, that is:
+
+```sh
+cp new.pem gateway.pem.new && cp new.key gateway.key.new
+mv gateway.pem.new gateway.pem && mv gateway.key.new gateway.key
+```
 
 ## 4. Daily operation
 
@@ -269,9 +298,10 @@ journalctl -u tiegate --since today # what happened
 sudo systemctl restart tiegate
 ```
 
-A configuration that cannot be started ends the service with status 78, and it is
-not started again until you start it. After any other failure it is started again
-after 5 seconds.
+A configuration that `gatewayd check` rejects ends the service with status 78,
+and it is not started again until you start it. After any other failure it is
+started again after 5 seconds, over and over: some mistakes are only found then,
+such as a port that is taken (section 5, captures and start).
 
 The state of each connection is shown by the OPC UA nodes under `%status`, by the
 MQTT topic `tase2/v1/<partner>/$status` and by the metrics. Values of a partner
@@ -284,6 +314,7 @@ With `[metrics]`, `http://127.0.0.1:9464/metrics` has among others:
 | `tiegate_partner_state` | 1 for the current state; alarm when `ACTIVE` is not 1 |
 | `tiegate_partner_last_report_age_seconds` | Older than `integrity_s` allows |
 | `tiegate_lost_state_changes_total` | Any increase |
+| `tiegate_partner_bad_messages_total` | Any increase; lost reports are counted here |
 | `tiegate_mqtt_buffer_usable` | 0 |
 | `tiegate_mqtt_buffer_bytes`, `..._limit_bytes` | The buffer filling up |
 | `tiegate_mqtt_discarded_total`, `tiegate_mqtt_refused_total` | Any increase |
@@ -299,8 +330,16 @@ later. They hold partner data: hand them out only as agreed.
 ## 5. Alarms
 
 The log names each as below. `journalctl -u tiegate -p warning` does not filter
-them, as the service writes all lines at one priority: search for `WARN` and
-`ERROR`.
+them, as the service writes all lines at one priority. Search for `WARN`,
+`ERROR`, and for what is said at the start: `warning:`, `error:` and
+`problem(s)`:
+
+```sh
+journalctl -u tiegate | grep -E 'WARN|ERROR|warning:|error:|problem'
+```
+
+The certificates of MQTT and of the OPC UA server get no line in the log when
+they are about to end: watch the metric.
 
 ### Connection to a partner
 
@@ -308,8 +347,9 @@ them, as the service writes all lines at one priority: search for `WARN` and
 |---|---|---|
 | `connecting failed` | The reason names the layer | The table in section 2.3. The gateway tries again by itself, at longer intervals |
 | `the connection ended` (information) | The partner or the network ended it | Nothing, if it comes back. Ask the partner if it repeats |
-| `the connection is locked` | Wrong bilateral table ID or TASE.2 version at the partner | Section 6 |
-| `the partner is not trusted any more` | Their certificate was revoked or has run out | Ask the partner for a valid certificate; check the revocation list |
+| `the connection is locked`, `locked until a person releases it` | Wrong bilateral table ID or TASE.2 version at the partner | Section 6 |
+| `the partner is not trusted any more` | After our files were replaced, their certificate no longer passes: our new `ca` file does not cover it, or the new `crl` revokes it | Check the `ca` file first; then ask the partner for a valid certificate |
+| `the setup did not end in time` | The partner is slow or silent | See `setup_timeout_s` |
 | `a caller was refused` | Somebody connected to our `listen` port and was not let in | Check that it is the partner: certificate, name, address. Unknown callers: firewall |
 | `the partner lacks points of the mapping` | Points of the list are not at the partner; they read as configuration error | Compare names with `tase2-cli ... list` |
 | `the partner does not list blocks the client needs` | The partner may not support data sets or transfer sets | Ask the partner which TASE.2 blocks they offer |
@@ -324,11 +364,12 @@ them, as the service writes all lines at one priority: search for `WARN` and
 | Log message | Cause | What to do |
 |---|---|---|
 | `... expires in N days`, `... has expired`, `... is not valid yet` | A certificate, ours, theirs or the authority's | Section 7 |
-| `the revocation list is overdue` | The `crl` file is past its next update | Put the new list in place |
+| `a revocation list is overdue` | The `crl` file is past its next update | Put the new list in place |
 | `the expiry date of ... cannot be read` | An unusual certificate | Check it with `openssl x509 -noout -dates` |
 | `the new certificate files are not used: ...` | A replaced file cannot be used; the old ones stay | Read the reason; section 7 |
 | `this user certificate is outside of its time` | An OPC UA user's certificate | Section 7 |
 | `login refused: ...` | An OPC UA user with an unknown or expired certificate | Add it to `users`, or nothing if it should not get in |
+| `... is unknown and untrusted`, `... resides in the rejected directory` | A new OPC UA client, not yet approved | Section 2.5 |
 | `the partner's times cannot be right` | Their clock, or ours, is off by more than `time_tolerance_s`. The times are passed on unchanged | Check `timedatectl` here; then ask the partner |
 | `the gateway's clock is off` | The host's clock is more than `max_offset_ms` from the NTP server | Put the host's time service right |
 | `the gateway's clock cannot be checked` | The NTP server does not answer | Check `ntp_server` and that UDP port 123 gets through |
@@ -344,16 +385,24 @@ them, as the service writes all lines at one priority: search for `WARN` and
 | `changes cannot be stored for the broker`, `the buffer cannot be read`, `the buffer cannot be emptied`, `a record in the buffer cannot be read and is dropped` | The disk is full or failing | `df /var/lib/tiegate`; see the system log for disk errors |
 | `too much waits for this output: state changes are being lost` | An output did not keep up, `state_changes` was reached | Check the named output. Subscribers should read the current states anew |
 | `the broker did not confirm that the gateway is going` | At the end, the broker did not answer | Nothing |
-| `the OPC UA server has ended`, `the MQTT publisher has failed`, `the link to the broker is closed`, `the process image is gone`, `nobody keeps the status of this partner any more`, `a partner has failed`, `the connection task failed`, `the session failed` | A part of the gateway stopped | The service is started again. Report it with the log |
+| `the OPC UA server has ended`, `the MQTT publisher has failed`, `the link to the broker is closed`, `the process image is gone`, `nobody keeps the status of this partner any more`, `a partner has failed`, `the session failed` | A part of the gateway stopped | The service is started again. Report it with the log |
+| `the connection task failed` | A fault in one connection | It is made anew. Report it with the log |
 | `the session did not stop in time`, `the session did not end in time`, `asked again: ending at once` | Ending took too long or was forced | Nothing |
 
 ### Captures and start
 
 | Log message | Cause | What to do |
 |---|---|---|
-| `a capture was not written`, `... captures were not removed` | Disk full or rights in the capture folder | `ls -l` the folder; it belongs to `tiegate` |
+| `a capture was not written`, `an old capture was not removed`, `old captures were not removed`, `older captures were not removed` | Disk full or rights in the capture folder | `sudo ls -l` the folder; it belongs to `tiegate` |
 | `the configuration has N problem(s)` | See the lines before it | Put them right, then `systemctl start tiegate` |
-| `cannot listen at` | The port is taken, or below 1024 without the extra right | Section 1 |
+| `cannot listen at`, `cannot listen on` | The port is taken, or below 1024 without the extra right | Section 1 |
+| `the buffer ... cannot be used` | The buffer file is damaged, or not the service's | `sudo ls -l /var/lib/tiegate`. A damaged file can be moved away; what waited in it is lost |
+| `the certificate and key of the server ... cannot be made or used` | Only one of the two files is there, or they do not belong together | Section 7, OPC UA server certificate: remove both |
+| `capture: cannot make`, `... cannot be read` | A folder or file the service may not reach | Owner and rights (section 1) |
+| `listen without remote.ap_title` | Whoever calls with a valid certificate is taken for the partner | Set `ap_title` in `[partner.remote]` |
+| `metrics are served to other hosts` | `[metrics] listen` is not local | Make sure only who may can reach it |
+| `no points`, `there are no points` | A partner without points, or an empty list | Check the point list |
+| `buffer_time_s is longer than time_limit_s`, `interval_s is shorter than buffer_time_s` | The report times do not fit each other | Correct `[partner.reports]` |
 | `without TLS` | `insecure_without_tls` is set | Only for a test bench |
 | `neither [opcua] nor [mqtt] is configured` | No output | Configure one |
 | `captures are not set up` | SIGUSR1 without `[capture]` | Add `[capture]` |
@@ -381,8 +430,22 @@ Check any certificate with
 
 ### TASE.2: ours, the partner's authority, the revocation list
 
-These files are read again while the gateway runs, every `reload_s` (30 s). The
-connection is rebuilt with the new ones; no restart.
+These files are read again while the gateway runs: looked at every `reload_s`
+(30 s), and taken once they are the same at two looks, so within about a minute.
+With a new certificate or authority the connection is rebuilt; a new revocation
+list rebuilds it only if it revokes the partner. No restart.
+
+A new certificate of ours is asked for with a key and a request, which the
+authority you agreed on signs. The key never leaves the host:
+
+```sh
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -subj "/CN=<our name>" -keyout new.key -out new.csr
+# Send new.csr to the authority; it returns new.pem.
+```
+
+The certificate it returns must list both server and client authentication, if it
+lists uses, and name what the partner checks.
 
 1. Agree the date with the partner. A new certificate of ours from a **new**
    authority must be trusted by the partner **before** you install it.
@@ -392,8 +455,8 @@ connection is rebuilt with the new ones; no restart.
    ```sh
    sudo install -o root -g tiegate -m 644 new.pem /etc/tiegate/certs/gateway.pem.new
    sudo install -o root -g tiegate -m 640 new.key /etc/tiegate/certs/gateway.key.new
-   cd /etc/tiegate/certs
-   sudo mv gateway.pem.new gateway.pem && sudo mv gateway.key.new gateway.key
+   sudo mv /etc/tiegate/certs/gateway.pem.new /etc/tiegate/certs/gateway.pem
+   sudo mv /etc/tiegate/certs/gateway.key.new /etc/tiegate/certs/gateway.key
    ```
 
 3. The log says `new certificate files were taken` and then
@@ -439,12 +502,17 @@ Every client has to trust the new certificate.
 
 - `/etc/tiegate` – configuration, point list, certificates and keys
 - `/var/lib/tiegate/pki` – the OPC UA identity and the trusted clients
+- `/etc/systemd/system/tiegate.service.d/`, if it exists – the right for low
+  ports, the longer stop
 
 The buffer holds what the broker has not taken yet; a copy of it is of no use
-later. Captures are for finding faults.
+later. Captures are for finding faults. With a new buffer the numbers `seq` of
+the MQTT messages start at 0 again: tell the subscribers to forget the numbers
+they have seen (see [mqtt.md](mqtt.md)).
 
-**Restore** on a new host: install the package, copy `/etc/tiegate` back, copy
-`pki` into `/var/lib/tiegate/` and give it to the service:
+**Restore** on a new host: install the package, copy `/etc/tiegate` and the
+drop-ins back (`sudo systemctl daemon-reload`), copy `pki` into
+`/var/lib/tiegate/` and give it to the service:
 
 ```sh
 sudo chown -R root:tiegate /etc/tiegate

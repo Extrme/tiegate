@@ -16,6 +16,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 tase2-ber = { path = "../crates/tase2-ber" }
+tase2-client = { path = "../crates/tase2-client" }
 tase2-mms = { path = "../crates/tase2-mms" }
 tase2-osi = { path = "../crates/tase2-osi" }
 tokio = { version = "1", features = ["io-util", "rt"] }
@@ -25,6 +26,13 @@ bytes = "1"
 [[bin]]
 name = "ber"
 path = "fuzz_targets/ber.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tase2_point"
+path = "fuzz_targets/tase2_point.rs"
 test = false
 doc = false
 bench = false

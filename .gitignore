@@ -17,6 +17,9 @@
 
 # Rust (Cargo.lock is committed: this workspace ships a binary)
 target/
+# SBOMs and packages
+*.cdx.json
+/dist/
 *.rs.bk
 
 # MQTT buffer

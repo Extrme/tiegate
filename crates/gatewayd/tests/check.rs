@@ -42,6 +42,26 @@ connect = "192.0.2.10:102"
 insecure_without_tls = true
 "#;
 
+/// The server would not start with it: a service that tried would be started
+/// over and over.
+#[test]
+fn a_user_of_opc_ua_who_could_never_log_in_is_found_by_check() {
+    let opcua = "[opcua]\nhost = \"localhost\"\nusers = [\"operator.pem\"]\n\n[[partner]]";
+    let text = GOOD.replace("[[partner]]", opcua);
+    let folder = folder("user", &[("gateway.toml", &text), ("points.csv", POINTS)]);
+    // An elliptic curve key, where RSA is asked for.
+    Authority::new()
+        .issue("operator.invalid")
+        .write(&folder, "operator");
+
+    for (command, status) in [("check", 1), ("run", 78)] {
+        let refused = gatewayd(command, &folder);
+        assert_eq!(refused.status.code(), Some(status), "{command}");
+        let errors = String::from_utf8_lossy(&refused.stderr);
+        assert!(errors.contains("RSA"), "{command}: {errors}");
+    }
+}
+
 #[test]
 fn certificates_that_cannot_be_used_are_found_before_anything_starts() {
     let tls = "tls = { certificate = \"own.pem\", key = \"own.key\", ca = \"ca.pem\" }";
@@ -102,7 +122,8 @@ fn what_check_rejects_is_not_run() {
     let check = gatewayd("check", &folder);
     let run = gatewayd("run", &folder);
     assert_eq!(check.status.code(), Some(1));
-    assert_eq!(run.status.code(), Some(1));
+    // A status of its own, so that a service is not started over for it.
+    assert_eq!(run.status.code(), Some(78));
     assert_eq!(run.stderr, check.stderr);
     let errors = String::from_utf8_lossy(&check.stderr);
     assert!(errors.contains("gateway.toml:6:"), "{errors}");

@@ -60,7 +60,7 @@ pub(super) fn opcua(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) ->
     });
     let pki = document.string(&mut table, "pki");
     let pki = pki.map_or("pki", |(_, path)| path);
-    let pki = document.folder.join(pki);
+    let pki = document.written.join(pki);
     let users = users(document, &mut table);
     document.finish(table);
     Some(OpcUa {
@@ -94,7 +94,7 @@ pub(super) fn capture(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) 
     let mut table = document.table(top, "capture", value)?;
     let directory = document.string(&mut table, "directory");
     let directory = directory.map_or("captures", |(_, path)| path);
-    let directory = document.folder.join(directory);
+    let directory = document.written.join(directory);
     let hours = document.number(&mut table, "keep_hours", 1..=8_760, 72);
     let kilobytes = document.number(&mut table, "buffer_kb", 64..=1_048_576, 4_096);
     let files = document.number(&mut table, "files", 1..=1_000, 20);
@@ -161,7 +161,7 @@ pub(super) fn mqtt(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) -> 
     let key = pem(document, &mut table, "key", "PRIVATE KEY-----");
     let buffer = document.string(&mut table, "buffer");
     let buffer = buffer.map_or("buffer.redb", |(_, path)| path);
-    let buffer = document.folder.join(buffer);
+    let buffer = document.written.join(buffer);
     let megabytes = document.number(&mut table, "buffer_limit_mb", 1..=1_000_000, BUFFER_MB);
     let rate = document.number(&mut table, "replay_per_second", 1..=1_000_000, 1_000);
     let unanswered = document.number(&mut table, "replay_unanswered", 1..=65535, 16);

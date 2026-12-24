@@ -1,0 +1,25 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    systemd-sysusers tiegate.conf
+    # The configuration and the files it names, keys among them: written by
+    # root, read by the service.
+    if [ ! -d /etc/tiegate ]; then
+        install -d -o root -g tiegate -m 0750 /etc/tiegate
+    fi
+    # As dh_installsystemd does: enabled at the first installation and after a
+    # removal, unless the operator has disabled it. It starts once there is a
+    # configuration.
+    deb-systemd-helper unmask tiegate.service > /dev/null
+    if deb-systemd-helper --quiet was-enabled tiegate.service; then
+        deb-systemd-helper enable tiegate.service > /dev/null
+    else
+        deb-systemd-helper update-state tiegate.service > /dev/null
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        if [ -n "$2" ]; then
+            systemctl try-restart tiegate.service
+        fi
+    fi
+fi

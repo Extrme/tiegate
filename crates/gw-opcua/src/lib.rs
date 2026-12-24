@@ -14,4 +14,4 @@ mod users;
 mod values;
 
 pub use nodes::{NAMESPACE, identifier};
-pub use server::{Error, Server, Settings};
+pub use server::{Error, Server, Settings, check_user_certificates};

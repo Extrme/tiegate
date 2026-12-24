@@ -43,6 +43,8 @@ pub(super) struct File {
 pub(super) struct Document<'t, 'p> {
     text: &'t str,
     pub(super) folder: &'t Path,
+    /// What the gateway writes is relative to this.
+    pub(super) written: &'t Path,
     problems: &'p mut Problems,
 }
 
@@ -176,6 +178,7 @@ impl<'t> Document<'t, '_> {
 pub(super) fn read(
     text: &str,
     folder: &Path,
+    written: &Path,
     points_needed: bool,
     problems: &mut Problems,
 ) -> File {
@@ -183,6 +186,7 @@ pub(super) fn read(
     let mut document = Document {
         text,
         folder,
+        written,
         problems,
     };
     let mut file = File::default();

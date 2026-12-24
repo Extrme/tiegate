@@ -5,6 +5,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Before a release (release.yml).
+  workflow_call:
 
 permissions:
   contents: read
@@ -107,19 +109,18 @@ jobs:
       - run: cargo audit
 
   build:
-    name: build ${{ matrix.target }}
+    name: packages
+    uses: ./.github/workflows/package.yml
+
+  install:
+    name: the package runs as a service
+    needs: build
     runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
-    env:
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-      - run: rustup show && rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v8
         with:
-          key: ${{ matrix.target }}
-      - run: cargo build --locked --release --target ${{ matrix.target }}
+          name: package-x86_64-unknown-linux-gnu
+          path: dist
+      - run: sudo scripts/try-package.sh dist/*.deb

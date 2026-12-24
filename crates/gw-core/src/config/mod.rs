@@ -301,16 +301,23 @@ impl Problems {
 /// Reads the configuration at `path` and the point list it names. Paths in it
 /// are relative to its folder. Nothing is connected to.
 pub fn load(path: &Path) -> Result<Config, Vec<Problem>> {
-    read(path, true)
+    read(path, None, true)
+}
+
+/// Like [`load`], for a gateway that may not write next to its configuration:
+/// what it writes (the MQTT buffer, captures, the certificate store of OPC UA)
+/// is relative to `state` instead.
+pub fn load_writing_to(path: &Path, state: &Path) -> Result<Config, Vec<Problem>> {
+    read(path, Some(state), true)
 }
 
 /// Like [`load`], but a point list need not be named: enough to reach a partner
 /// before the gateway is configured.
 pub fn load_profile(path: &Path) -> Result<Config, Vec<Problem>> {
-    read(path, false)
+    read(path, None, false)
 }
 
-fn read(path: &Path, points_needed: bool) -> Result<Config, Vec<Problem>> {
+fn read(path: &Path, state: Option<&Path>, points_needed: bool) -> Result<Config, Vec<Problem>> {
     let mut problems = Problems::new(path);
     let folder = path.parent().unwrap_or(Path::new(""));
     let text = match std::fs::read_to_string(path) {
@@ -320,7 +327,8 @@ fn read(path: &Path, points_needed: bool) -> Result<Config, Vec<Problem>> {
             return Err(problems.found);
         }
     };
-    let file = partners::read(&text, folder, points_needed, &mut problems);
+    let written = state.unwrap_or(folder);
+    let file = partners::read(&text, folder, written, points_needed, &mut problems);
     let mut found = problems.found;
 
     let mut points = Vec::new();

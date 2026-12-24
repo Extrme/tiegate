@@ -70,6 +70,10 @@ backoff_longest_s = 30
 max_message = 8192
 max_outstanding = 3
 
+[partner.reports]
+interval_s = 30
+buffer_time_s = 0
+
 [[partner]]
 name = "south"
 tase2_version = "2000-08"
@@ -118,6 +122,9 @@ insecure_without_tls = true
     assert_eq!(north.limits.backoff_first, Duration::from_secs(1));
     assert_eq!(north.limits.max_message, 8192);
     assert_eq!(north.limits.max_outstanding, 3);
+    assert_eq!(north.reports.interval, Duration::from_secs(30));
+    assert_eq!(north.reports.buffer_time, Duration::ZERO);
+    assert_eq!(north.reports.integrity, Duration::from_secs(300));
 
     let south = &config.partners[1];
     assert_eq!(

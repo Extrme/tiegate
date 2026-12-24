@@ -21,6 +21,8 @@ use tracing::{info, warn};
 
 use crate::check::{CheckError, Checked, Expected, Refusal, check};
 use crate::data_sets::{DataSet, DataSetError, Prefix, set_up};
+use crate::point::PointKind;
+use crate::transfer_sets::{self, ReportSettings, TransferSet, TransferSetError};
 
 /// Events that may wait to be read before the session waits for its reader.
 const EVENTS: usize = 64;
@@ -34,6 +36,13 @@ pub trait Transport: Send + 'static {
     fn open(&mut self) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 }
 
+/// A point of the mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapped {
+    pub name: ObjectName,
+    pub kind: PointKind,
+}
+
 /// What a session needs to know of its partner.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -41,9 +50,10 @@ pub struct Settings {
     pub partner: String,
     pub expected: Expected,
     /// The points of the mapping.
-    pub points: Vec<ObjectName>,
+    pub points: Vec<Mapped>,
     /// What the names of our data sets begin with.
     pub prefix: Prefix,
+    pub reports: ReportSettings,
     pub association: AssociationConfig,
     pub limits: Limits,
     pub options: Options,
@@ -102,6 +112,8 @@ struct Open {
     connection: Connection,
     checked: Checked,
     data_sets: Vec<DataSet>,
+    /// What sends them.
+    transfer_sets: Vec<TransferSet>,
 }
 
 struct Driver<T> {
@@ -121,6 +133,8 @@ enum Attempt {
     Check(#[from] CheckError),
     #[error(transparent)]
     DataSets(#[from] DataSetError),
+    #[error(transparent)]
+    TransferSets(#[from] TransferSetError),
 }
 
 impl From<MmsError> for Attempt {
@@ -134,18 +148,46 @@ async fn prepare(
     handle: &Handle,
     settings: &Settings,
     events: &mpsc::Sender<Event>,
-) -> Result<(Checked, Vec<DataSet>), Attempt> {
-    let checked = check(handle, &settings.expected, &settings.points).await?;
+) -> Result<(Checked, Vec<DataSet>, Vec<TransferSet>), Attempt> {
+    let names: Vec<ObjectName> = settings.points.iter().map(|p| p.name.clone()).collect();
+    let checked = check(handle, &settings.expected, &names).await?;
     let _ = events.try_send(Event::State(State::TransferSets));
     let missing: HashSet<&ObjectName> = checked.missing.iter().collect();
-    let points = settings.points.iter();
-    let listed: Vec<ObjectName> = points
-        .filter(|point| !missing.contains(point))
-        .cloned()
-        .collect();
+    // State points apart from the rest.
+    let listed = |states: bool| -> Vec<ObjectName> {
+        let points = settings.points.iter();
+        points
+            .filter(|point| (point.kind == PointKind::State) == states)
+            .filter(|point| !missing.contains(&point.name))
+            .map(|point| point.name.clone())
+            .collect()
+    };
+    let (values, states) = (listed(false), listed(true));
     let domain = &settings.expected.domain;
-    let data_sets = set_up(handle, domain, &settings.prefix, &listed).await?;
-    Ok((checked, data_sets))
+    let data_sets = set_up(handle, domain, &settings.prefix, &values, &states).await?;
+    let mut started = Vec::with_capacity(data_sets.len());
+    for data_set in &data_sets {
+        let set = transfer_sets::start(handle, domain, data_set, &settings.reports).await?;
+        started.push(set);
+    }
+    Ok((checked, data_sets, started))
+}
+
+/// Ends the reports before the association goes. A partner that does not
+/// answer is not asked about the others.
+async fn stop(handle: &Handle, sets: &[TransferSet], reports: &ReportSettings) {
+    for set in sets {
+        match transfer_sets::stop(handle, set, reports).await {
+            Ok(()) => {}
+            Err(TransferSetError::Refused { name, code }) => {
+                warn!(%name, code, "a transfer set was not stopped");
+            }
+            Err(error) => {
+                warn!(%error, "the transfer sets were not stopped");
+                return;
+            }
+        }
+    }
 }
 
 /// Says goodbye and sees to it that the association is gone before anything
@@ -212,10 +254,11 @@ impl<T: Transport> Driver<T> {
             Err(_) => Err(Attempt::Slow),
         };
         match prepared {
-            Ok((checked, data_sets)) => Ok(Ok(Open {
+            Ok((checked, data_sets, transfer_sets)) => Ok(Ok(Open {
                 connection,
                 checked,
                 data_sets,
+                transfer_sets,
             })),
             Err(error) => {
                 // The verdict stands; how the goodbye goes does not change it.
@@ -232,6 +275,7 @@ impl<T: Transport> Driver<T> {
             connection,
             checked,
             data_sets,
+            transfer_sets,
         } = open;
         let partner = self.settings.partner.clone();
         if !checked.missing.is_empty() {
@@ -253,6 +297,7 @@ impl<T: Transport> Driver<T> {
         let ended = loop {
             tokio::select! {
                 () = self.events.closed() => {
+                    stop(&handle, &transfer_sets, &self.settings.reports).await;
                     let _ = handle.conclude().await;
                     return Err(Stopped);
                 }

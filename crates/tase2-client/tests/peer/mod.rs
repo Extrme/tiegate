@@ -1,6 +1,9 @@
 //! A partner as far as the client needs one in its own tests. It answers over
 //! a pipe, and can be told what it holds. All names and values are invented.
 
+// Each test file uses a part of it.
+#![allow(dead_code)]
+
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -8,7 +11,9 @@ use std::time::Duration;
 
 use tase2_client::check::{Expected, Version};
 use tase2_client::data_sets::Prefix;
-use tase2_client::session::{Settings, Transport};
+use tase2_client::point::PointKind;
+use tase2_client::session::{Mapped, Settings, Transport};
+use tase2_client::transfer_sets::ReportSettings;
 use tase2_mms::ServiceError;
 use tase2_mms::connection::Options;
 use tase2_mms::data::Data;
@@ -20,7 +25,8 @@ use tase2_mms::name_list::{
 };
 use tase2_mms::pdu::{Pdu, Service};
 use tase2_mms::variable::{
-    AccessResult, DataAccessError, ObjectName, Variables, parse_read_request, read_response,
+    AccessResult, DataAccessError, ObjectName, Variables, parse_read_request, parse_write_request,
+    read_response, write_response,
 };
 use tase2_mms::variable_list::{
     DeleteCount, define_response, delete_response, parse_define_request, parse_delete_request,
@@ -41,6 +47,9 @@ pub struct Holds {
     pub data_sets: BTreeMap<(String, String), Vec<ObjectName>>,
     /// Data sets it refuses to delete.
     pub kept: Vec<String>,
+    /// Its DS transfer sets, and what was last written to each.
+    pub transfer_sets: Vec<(String, Option<Data>)>,
+    pub refuses_writes: bool,
     /// Whether it answers requests at all.
     pub silent: bool,
     /// Ends the association after this many requests.
@@ -85,6 +94,8 @@ impl Default for Holds {
             lists,
             data_sets: BTreeMap::new(),
             kept: Vec::new(),
+            transfer_sets: (1..=8).map(|n| (format!("Transfers_{n}"), None)).collect(),
+            refuses_writes: false,
             silent: false,
             drop_after: None,
             mute: false,
@@ -102,6 +113,48 @@ pub struct Seen {
     /// Associations the client concluded.
     pub concluded: usize,
     pub reads: Vec<ObjectName>,
+    pub writes: usize,
+}
+
+/// The status among the fields of a transfer set.
+pub fn enabled(written: &Data) -> bool {
+    let Data::Structure(fields) = written else {
+        panic!("{written:?}");
+    };
+    fields[11] == Data::Boolean(true)
+}
+
+impl Holds {
+    /// The names of the transfer sets that send.
+    pub fn sending(&self) -> Vec<String> {
+        let sets = self.transfer_sets.iter();
+        sets.filter(|(_, written)| written.as_ref().is_some_and(enabled))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// What `Next_DSTransfer_Set` reads as: the first one that does not send,
+    /// or an empty name.
+    fn next_transfer_set(&self, domain: &str) -> Data {
+        let sending = self.sending();
+        let mut names = self.transfer_sets.iter().map(|(name, _)| name);
+        let free = names.find(|name| !sending.contains(name));
+        Data::Structure(vec![
+            Data::Integer(1),
+            Data::VisibleString(domain.into()),
+            Data::VisibleString(free.cloned().unwrap_or_default()),
+        ])
+    }
+}
+
+pub fn mapped() -> Vec<Mapped> {
+    let points = points().into_iter();
+    points
+        .map(|name| Mapped {
+            name,
+            kind: PointKind::Real,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -133,12 +186,42 @@ impl Peer {
         let results: Vec<AccessResult> = names
             .iter()
             .map(|name| {
-                let value = holds.variables.get(name).cloned();
+                let value = match name {
+                    ObjectName::Domain { domain, item } if item == "Next_DSTransfer_Set" => {
+                        Some(holds.next_transfer_set(domain))
+                    }
+                    _ => holds.variables.get(name).cloned(),
+                };
                 value.ok_or(DataAccessError(10))
             })
             .collect();
         self.seen.lock().unwrap().reads.extend(names);
         Ok(read_response(&results))
+    }
+
+    fn write(&self, service: &Service) -> Service {
+        let (Variables::Each(names), values) = parse_write_request(service).unwrap() else {
+            panic!("a list was written");
+        };
+        let mut holds = self.holds.lock().unwrap();
+        let results: Vec<Result<(), DataAccessError>> = names
+            .iter()
+            .zip(values)
+            .map(|(name, value)| {
+                let ObjectName::Domain { item, .. } = name else {
+                    panic!("{name:?} was written");
+                };
+                if holds.refuses_writes {
+                    return Err(DataAccessError(3));
+                }
+                let mut sets = holds.transfer_sets.iter_mut();
+                let (_, written) = sets.find(|(set, _)| set == item).expect("a transfer set");
+                *written = Some(value);
+                self.seen.lock().unwrap().writes += 1;
+                Ok(())
+            })
+            .collect();
+        write_response(&results)
     }
 
     fn names(&self, service: &Service) -> Result<Service, ServiceError> {
@@ -251,6 +334,7 @@ impl Peer {
                         }
                         .response()),
                         4 => self.read(&service),
+                        5 => Ok(self.write(&service)),
                         other => panic!("service {other}"),
                     };
                     match answer {
@@ -318,8 +402,9 @@ pub fn settings() -> Settings {
     Settings {
         partner: "test".into(),
         expected: expected(),
-        points: points(),
+        points: mapped(),
         prefix: Prefix::default(),
+        reports: ReportSettings::default(),
         association: AssociationConfig::default(),
         limits: Limits::default(),
         options: Options::default(),

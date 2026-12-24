@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tase2_ber::Oid;
 use tase2_client::data_sets::Prefix;
+use tase2_client::transfer_sets::ReportSettings;
 use tase2_osi::association::OsiAddress;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -320,6 +321,7 @@ fn partner(
         );
         document.missing(&table, &message);
     }
+    let reports = reports(document, &mut table);
     document.finish(table);
 
     let partner = Partner {
@@ -333,6 +335,7 @@ fn partner(
         remote,
         security: security?,
         limits,
+        reports,
     };
     (document.problems.found.len() == before).then_some(partner)
 }
@@ -535,4 +538,26 @@ fn limits(document: &mut Document<'_, '_>, partner: &mut Table<'_, '_>) -> Partn
     }
     document.finish(table);
     limits
+}
+
+fn reports(document: &mut Document<'_, '_>, partner: &mut Table<'_, '_>) -> ReportSettings {
+    let mut reports = ReportSettings::default();
+    let Some(value) = partner.take("reports") else {
+        return reports;
+    };
+    let Some(mut table) = document.table(partner, "reports", value) else {
+        return reports;
+    };
+    for (key, lowest, time) in [
+        ("interval_s", 0, &mut reports.interval),
+        ("time_limit_s", 1, &mut reports.time_limit),
+        ("buffer_time_s", 0, &mut reports.buffer_time),
+        ("integrity_s", 0, &mut reports.integrity),
+    ] {
+        let default = i64::try_from(time.as_secs()).unwrap_or(1);
+        let seconds = document.number(&mut table, key, lowest..=86_400, default);
+        *time = Duration::from_secs(seconds.unsigned_abs());
+    }
+    document.finish(table);
+    reports
 }

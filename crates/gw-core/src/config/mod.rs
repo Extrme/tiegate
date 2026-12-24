@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tase2_client::data_sets::Prefix;
+use tase2_client::transfer_sets::ReportSettings;
 use tase2_osi::association::OsiAddress;
 
 use crate::point::PointId;
@@ -42,6 +43,8 @@ pub struct Partner {
     pub domain: String,
     /// What the names of our data sets on the partner's server begin with.
     pub data_set_prefix: Prefix,
+    /// When the partner sends reports.
+    pub reports: ReportSettings,
     /// Who opens the TCP connection; it does not say who is the client.
     pub endpoint: Endpoint,
     pub local: OsiAddress,

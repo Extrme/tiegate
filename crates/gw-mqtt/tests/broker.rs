@@ -314,8 +314,9 @@ async fn killing_the_gateway_sets_the_status_offline() {
 #[ignore = "needs Docker"]
 async fn what_the_broker_does_not_take_is_counted_and_holds_up_nothing() {
     let configuration = format!("{CONFIGURATION}max_packet_size 500\n");
-    // The gateway may write its status and two of its three points.
-    let long = "n".repeat(300);
+    // The gateway may write its status and two of its three points. The name
+    // alone takes the third over the limit, however long its payload is.
+    let long = "n".repeat(500);
     let access = format!(
         "user gateway\ntopic write tase2/v1/centre/$status\n\
          topic write tase2/v1/centre/D/a\ntopic write tase2/v1/centre/D/{long}\n\n\

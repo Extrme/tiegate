@@ -37,6 +37,8 @@ pub struct Partner {
     pub name: String,
     pub version: Tase2Version,
     pub bilateral_table_id: String,
+    /// The partner's domain that holds the ID of the bilateral table.
+    pub domain: String,
     /// Who opens the TCP connection; it does not say who is the client.
     pub endpoint: Endpoint,
     pub local: OsiAddress,

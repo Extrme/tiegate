@@ -51,6 +51,7 @@ fn everything_a_partner_can_be_told_is_read() {
 name = "north"
 tase2_version = "1996-08"
 bilateral_table_id = "TABLE_1"
+domain = "PARTNER_1"
 listen = "0.0.0.0:102"
 local = { ap_title = "1.3.9999.1", ae_qualifier = 12, t_selector = "000A" }
 
@@ -73,6 +74,7 @@ max_outstanding = 3
 name = "south"
 tase2_version = "2000-08"
 bilateral_table_id = "TABLE_2"
+domain = "PARTNER_2"
 connect = "south.invalid:102"
 insecure_without_tls = true
 "#;
@@ -168,11 +170,13 @@ listen = "0.0.0.0:102"
     let expected = [
         ("gateway.toml", Some(6), "tase2_version is"),
         ("gateway.toml", Some(4), "bilateral_table_id is missing"),
+        ("gateway.toml", Some(4), "domain is missing"),
         ("gateway.toml", Some(7), "connect must be host:port"),
         ("gateway.toml", Some(9), "certificate:"),
         ("gateway.toml", Some(10), "no PEM file"),
         ("gateway.toml", Some(11), "not its content"),
         ("gateway.toml", Some(14), "used by another partner"),
+        ("gateway.toml", Some(13), "domain is missing"),
         (
             "gateway.toml",
             Some(13),
@@ -199,7 +203,7 @@ listen = "0.0.0.0:102"
 }
 
 const PLAIN_PARTNER: &str = "points = \"points.csv\"\n[[partner]]\nname = \"north\"\n\
-                             tase2_version = \"2000-08\"\nbilateral_table_id = \"T\"\n\
+                             tase2_version = \"2000-08\"\nbilateral_table_id = \"T\"\ndomain = \"D\"\n\
                              connect = \"a:102\"\ninsecure_without_tls = true\n";
 
 #[test]

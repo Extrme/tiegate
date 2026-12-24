@@ -1,0 +1,242 @@
+//! What is checked after connecting, before anything is set up: the TASE.2
+//! version, what the partner supports, the ID of the bilateral table and
+//! whether the partner has the points of the mapping.
+//!
+//! **Unverified:** the names, scopes and types of the three variables have not
+//! yet been checked against an independent TASE.2 peer (T-53).
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+
+use tase2_mms::MmsError;
+use tase2_mms::connection::Handle;
+use tase2_mms::data::Data;
+use tase2_mms::name_list::{NameClass, Scope};
+use tase2_mms::variable::ObjectName;
+
+const VERSION: &str = "TASE2_Version";
+const FEATURES: &str = "Supported_Features";
+const TABLE_ID: &str = "Bilateral_Table_ID";
+
+/// Longer IDs are cut where they are reported. TASE.2 allows 32 characters.
+const SHOWN: usize = 64;
+
+/// The edition of TASE.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Version {
+    V1996_08,
+    V2000_08,
+}
+
+impl Version {
+    /// The major and minor number as the partner tells them.
+    pub fn numbers(self) -> (i64, i64) {
+        match self {
+            Version::V1996_08 => (1996, 8),
+            Version::V2000_08 => (2000, 8),
+        }
+    }
+}
+
+/// What the configuration says about the partner.
+#[derive(Debug, Clone)]
+pub struct Expected {
+    pub version: Version,
+    pub table_id: String,
+    /// The partner's domain that holds the ID of the bilateral table.
+    pub domain: String,
+}
+
+/// The conformance blocks a partner says it supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Features(u16);
+
+impl Features {
+    /// The blocks the client needs: data sets and reports on change.
+    pub const NEEDED: [u8; 2] = [1, 2];
+
+    /// Whether block `number`, counted from 1, is among them.
+    pub fn has(self, number: u8) -> bool {
+        match number {
+            1..=16 => self.0 & (1 << (number - 1)) != 0,
+            _ => false,
+        }
+    }
+
+    fn missing(self) -> Vec<u8> {
+        let needed = Self::NEEDED.into_iter();
+        needed.filter(|&block| !self.has(block)).collect()
+    }
+}
+
+/// Why a connection is refused for good.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("the partner's bilateral table ID is {found:?}, not the configured one")]
+    WrongTable { found: String },
+    #[error("the partner speaks TASE.2 version {major}-{minor:02}, not the configured one")]
+    WrongVersion { major: i64, minor: i64 },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CheckError {
+    /// Trying again would not help: a person has to look.
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error("{name} of the partner cannot be read: {reason}")]
+    Unreadable { name: &'static str, reason: String },
+    #[error(transparent)]
+    Mms(#[from] MmsError),
+}
+
+/// What a passed check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    pub table_id: String,
+    /// `None` if the partner did not tell.
+    pub features: Option<Features>,
+    /// The points of the mapping the partner does not have.
+    pub missing: Vec<ObjectName>,
+}
+
+impl Checked {
+    /// The needed blocks the partner does not list.
+    pub fn missing_blocks(&self) -> Vec<u8> {
+        self.features.map(Features::missing).unwrap_or_default()
+    }
+}
+
+/// Reads one variable.
+async fn read(handle: &Handle, name: &'static str, at: ObjectName) -> Result<Data, CheckError> {
+    let results = handle.read(&[at]).await?;
+    let unreadable = |reason: String| CheckError::Unreadable { name, reason };
+    match results.into_iter().next() {
+        Some(Ok(data)) => Ok(data),
+        Some(Err(error)) => Err(unreadable(format!("access error {}", error.0))),
+        None => Err(unreadable("the answer holds no value".to_owned())),
+    }
+}
+
+fn number(data: &Data) -> Option<i64> {
+    match data {
+        Data::Integer(value) => Some(*value),
+        Data::Unsigned(value) => i64::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+async fn check_version(handle: &Handle, expected: Version) -> Result<(), CheckError> {
+    let data = read(handle, VERSION, ObjectName::Vmd(VERSION.to_owned())).await?;
+    let numbers = match &data {
+        Data::Structure(parts) => match parts.as_slice() {
+            [major, minor] => number(major).zip(number(minor)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((major, minor)) = numbers else {
+        return Err(CheckError::Unreadable {
+            name: VERSION,
+            reason: "it is not two numbers".to_owned(),
+        });
+    };
+    if (major, minor) == expected.numbers() {
+        Ok(())
+    } else {
+        Err(Refusal::WrongVersion { major, minor }.into())
+    }
+}
+
+async fn check_table(handle: &Handle, expected: &Expected) -> Result<String, CheckError> {
+    let at = ObjectName::domain(&expected.domain, TABLE_ID);
+    let data = read(handle, TABLE_ID, at).await?;
+    let Data::VisibleString(found) = data else {
+        return Err(CheckError::Unreadable {
+            name: TABLE_ID,
+            reason: "it is not a string".to_owned(),
+        });
+    };
+    if found == expected.table_id {
+        Ok(found)
+    } else {
+        let found = found.chars().take(SHOWN).collect();
+        Err(Refusal::WrongTable { found }.into())
+    }
+}
+
+async fn features(handle: &Handle) -> Result<Option<Features>, CheckError> {
+    let at = ObjectName::Vmd(FEATURES.to_owned());
+    match read(handle, FEATURES, at).await {
+        Ok(Data::BitString(bits)) => {
+            let mut blocks = 0_u16;
+            for block in 0..bits.len().min(16) {
+                blocks |= u16::from(bits.get(block)) << block;
+            }
+            Ok(Some(Features(blocks)))
+        }
+        Ok(_) | Err(CheckError::Unreadable { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The domain of a point, `None` for one known to the whole server, and its
+/// name.
+fn place(point: &ObjectName) -> (Option<&str>, &str) {
+    match point {
+        ObjectName::Vmd(item) | ObjectName::Association(item) => (None, item),
+        ObjectName::Domain { domain, item } => (Some(domain), item),
+    }
+}
+
+/// The points the partner does not list, in the order of the mapping.
+async fn missing(handle: &Handle, points: &[ObjectName]) -> Result<Vec<ObjectName>, CheckError> {
+    let mut listed: BTreeMap<Option<&str>, HashSet<String>> = BTreeMap::new();
+    let mut missing = Vec::new();
+    for point in points {
+        let (domain, item) = place(point);
+        let names = match listed.entry(domain) {
+            Entry::Occupied(listed) => listed.into_mut(),
+            Entry::Vacant(unlisted) => {
+                let scope = domain.map_or(Scope::Vmd, |domain| Scope::Domain(domain.to_owned()));
+                let names = match handle.name_list(NameClass::Variables, scope).await {
+                    Ok(names) => names.into_iter().collect(),
+                    // Such as a domain the partner does not have.
+                    Err(MmsError::Service(_)) => HashSet::new(),
+                    Err(error) => return Err(error.into()),
+                };
+                unlisted.insert(names)
+            }
+        };
+        if !names.contains(item) {
+            missing.push(point.clone());
+        }
+    }
+    Ok(missing)
+}
+
+/// Checks the partner of `handle`. The version and the table ID come first, so
+/// that nothing more is asked of a partner that is the wrong one.
+pub async fn check(
+    handle: &Handle,
+    expected: &Expected,
+    points: &[ObjectName],
+) -> Result<Checked, CheckError> {
+    check_version(handle, expected.version).await?;
+    let table_id = check_table(handle, expected).await?;
+    Ok(Checked {
+        table_id,
+        features: features(handle).await?,
+        missing: missing(handle, points).await?,
+    })
+}
+
+impl fmt::Display for Features {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let blocks: Vec<String> = (1..=16)
+            .filter(|&block| self.has(block))
+            .map(|block| block.to_string())
+            .collect();
+        f.write_str(&blocks.join(","))
+    }
+}

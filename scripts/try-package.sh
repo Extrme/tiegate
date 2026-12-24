@@ -8,7 +8,7 @@ set -eux
 
 umask 022
 apt-get install -y "$(realpath "$1")"
-["$(stat -c '%U:%G %a' /etc/tiegate)" = 'root:tiegate 750' ]
+[ "$(stat -c '%U:%G %a' /etc/tiegate)" = 'root:tiegate 750' ]
 
 cd /etc/tiegate
 certificate() {

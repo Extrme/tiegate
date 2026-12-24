@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 async-opcua = { workspace = true, features = ["server"] }
+# The library's authenticator trait is made with it.
+async-trait = "0.1"
 gw-core = { path = "../gw-core" }
 thiserror.workspace = true
 tokio.workspace = true

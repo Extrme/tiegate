@@ -120,19 +120,30 @@ A value that stands has **no source time**:
 To see **every change of a state point**, a client asks for a sampling interval
 of 0 and a queue (at most 10).
 
-## Missing, to be built by us
+## Who gets in (T-42)
+
+- Sessions only with `SignAndEncrypt` and `Basic256Sha256` or
+  `Aes256_Sha256_RsaPss`; no anonymous login.
+- **Clients:** a certificate nobody has trusted is refused and kept in
+  `pki/rejected`, named after its common name and thumbprint. To approve it,
+  check the thumbprint with whoever runs the client and move the file into the
+  folder `pki/trusted/`. No restart is needed.
+- **Users** log in with a certificate, one of those configured, and only while
+  it is valid. `gw-opcua` checks this itself: the built-in authenticator of the
+  library accepts an expired certificate and asks for a login signature with
+  SHA-1. A user's key is RSA of 2048 to 4096 bits, or the server does not
+  start. Refused logins and logins are logged. A new user needs a restart.
+
+Not covered:
 
 - **Certificate trust** is per file. No chain to a CA is followed and no
   revocation list is read. The library accepts an own `CertificateValidator`
-  if the operators need that (T-42).
-- **Users:** the built-in authenticator reads the users' certificates when the
-  server starts. Adding one without a restart needs an own `AuthManager`. It
-  also **accepts an expired user certificate**, checking only the signature and
-  which certificate it is, and announces `Basic128Rsa15` (RSA with SHA-1) for
-  the login signature even on the newer endpoint. An own `AuthManager` can
-  announce another policy, and has to read the certificate to check its date.
-- **Withdrawing trust** does not end a session that is already open: the
-  certificate of a client is checked when it creates one.
+  if the operators need that.
+- **Withdrawing trust** (moving a certificate out of `pki/trusted`) does not
+  end a session that is already open: the certificate of a client is checked
+  when it creates one. A restart does.
+- The same holds for a certificate that **expires** during a session, of a
+  client or of a user: the session stays.
 
 ## To keep in mind
 

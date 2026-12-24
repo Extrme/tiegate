@@ -8,17 +8,18 @@ use std::time::Duration;
 
 use gw_core::config::Point;
 use gw_core::image::Subscription;
-use opcua::crypto::{ApplicationCertificateKind, CertificateStore, SecurityPolicy};
+use opcua::crypto::{ApplicationCertificateKind, CertificateStore, SecurityPolicy, X509};
 use opcua::server::diagnostics::NamespaceMetadata;
 use opcua::server::node_manager::memory::{SimpleNodeManager, simple_node_manager};
-use opcua::server::{ServerBuilder, ServerHandle, ServerUserToken};
-use opcua::types::MessageSecurityMode;
+use opcua::server::{ServerBuilder, ServerHandle};
+use opcua::types::{DateTime, MessageSecurityMode};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::nodes::{self, NAMESPACE};
+use crate::users::Users;
 
 /// Must differ from [`NAMESPACE`], which the library would else take over.
 const APPLICATION: &str = "urn:tiegate:gateway";
@@ -50,6 +51,10 @@ pub enum Error {
     NoUsers,
     #[error("{0} holds no certificate that can be read")]
     UserCertificate(PathBuf),
+    #[error("{0} has a key of a length that is not accepted: RSA of 2048 to 4096 bits is")]
+    UserKey(PathBuf),
+    #[error("the folder {0} cannot be made")]
+    Folder(PathBuf),
     #[error("cannot listen on {address}: {source}")]
     Listen {
         address: SocketAddr,
@@ -61,6 +66,28 @@ pub enum Error {
     Host(String),
     #[error("the server cannot be set up: {0}")]
     Build(String),
+}
+
+/// The library holds the keys of clients to a length, those of users not.
+fn check_users(paths: &[PathBuf], users: &[X509]) -> Result<(), Error> {
+    let now = DateTime::now().as_chrono();
+    for (path, user) in paths.iter().zip(users) {
+        let strong = user.key_length().is_ok_and(|bits| {
+            POLICIES
+                .iter()
+                .all(|policy| policy.is_valid_keylength(bits))
+        });
+        if !strong {
+            return Err(Error::UserKey(path.clone()));
+        }
+        if user.is_time_valid(&now).is_err() {
+            warn!(
+                certificate = %path.display(),
+                "this user certificate is outside of its time: it cannot log in"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A running server. Dropping it ends it.
@@ -83,12 +110,21 @@ impl Server {
         if settings.users.is_empty() {
             return Err(Error::NoUsers);
         }
-        if let Some(path) = settings
+        let users = settings
             .users
             .iter()
-            .find(|path| CertificateStore::read_cert(path).is_err())
-        {
-            return Err(Error::UserCertificate(path.clone()));
+            .map(|path| {
+                let read = CertificateStore::read_cert(path);
+                read.map_err(|_| Error::UserCertificate(path.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        check_users(&settings.users, &users)?;
+        // The library makes these only when it first has something to put
+        // there. A person who approves a client moves a file into `trusted`,
+        // which would else become that file.
+        for folder in ["trusted", "rejected"] {
+            let folder = settings.pki.join(folder);
+            std::fs::create_dir_all(&folder).map_err(|_| Error::Folder(folder))?;
         }
         // No client of the library gets in by an IPv6 address.
         if settings.host.contains(':') {
@@ -119,19 +155,14 @@ impl Server {
             .port(address.port())
             .discovery_urls(vec![url])
             .with_node_manager(simple_node_manager(namespace, "points"));
-        let users: Vec<String> = (0..settings.users.len())
-            .map(|number| format!("user{number}"))
-            .collect();
-        for (user, certificate) in users.iter().zip(&settings.users) {
-            let token = ServerUserToken::x509(user.clone(), certificate);
-            builder = builder.add_user_token(user.clone(), token);
-        }
-        let users: Vec<&str> = users.iter().map(String::as_str).collect();
+        builder = builder.with_authenticator(Arc::new(Users(users)));
         // Else a client that asks for every value gets samples (docs/opcua.md).
         builder.limits_mut().subscriptions.min_sampling_interval_ms = 0.0;
         for policy in POLICIES {
             let mode = MessageSecurityMode::SignAndEncrypt;
-            builder = builder.add_endpoint(policy.to_str(), ("/", policy, mode, users.as_slice()));
+            // The users are the authenticator's business, not the library's.
+            let none: [&str; 0] = [];
+            builder = builder.add_endpoint(policy.to_str(), ("/", policy, mode, &none[..]));
         }
         let (server, handle) = builder.build().map_err(Error::Build)?;
 

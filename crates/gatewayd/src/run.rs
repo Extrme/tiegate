@@ -295,6 +295,8 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
     if config.opcua.is_none() && config.mqtt.is_none() {
         warn!("neither [opcua] nor [mqtt] is configured: values are only received");
     }
+    // Listened for from here on: a signal nobody listens for ends the process.
+    let _signals = (release_requests(), Requests::new());
     let mut ways = Vec::new();
     // Ends with this function, as does serving the metrics.
     let mut watching = JoinSet::new();

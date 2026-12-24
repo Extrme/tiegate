@@ -248,6 +248,24 @@ async fn what_is_kept_is_whole_packets_with_the_setup_in_front() {
     }
 }
 
+/// The sequence numbers wrap, so a gap of gigabytes must not be written as it
+/// is: an analyser would take what follows for old packets and pass over it.
+#[test]
+fn a_gap_of_any_size_is_written_as_a_step_forward() {
+    let now = SystemTime::now();
+    for gone in [1, 3 << 30, u64::from(u32::MAX), u64::MAX] {
+        let mut writer = PcapWriter::new(Vec::new()).unwrap();
+        writer.record(Direction::FromInitiator, b"a", now).unwrap();
+        writer.skip(Direction::FromInitiator, gone);
+        writer.record(Direction::FromInitiator, b"b", now).unwrap();
+        // The sequence number of the second packet: after the file header, the
+        // first packet and its own record and IP headers.
+        let at = 24 + (16 + 41) + 16 + 24;
+        let number = u32::from_be_bytes(writer.get_ref()[at..at + 4].try_into().unwrap());
+        assert_eq!(u64::from(number), 2 + gone.min(1 << 20), "{gone}");
+    }
+}
+
 #[test]
 fn what_is_not_tpkt_or_not_whole_is_kept_as_it_came() {
     let ring = Ring::new(1 << 16);
@@ -261,10 +279,12 @@ fn what_is_not_tpkt_or_not_whole_is_kept_as_it_came() {
     // A packet in pieces, then the start of the next.
     recording.take(Direction::FromInitiator, &[3, 0], now);
     assert_eq!(payloads(&written()), [[3, 0]]);
+    // Something new, although no packet is whole.
+    assert_eq!(ring.taken(), 1);
     recording.take(Direction::FromInitiator, &[0, 5, 9, 3, 0, 0], now);
     let expected: [&[u8]; 2] = [&[3, 0, 0, 5, 9], &[3, 0, 0]];
     assert_eq!(payloads(&written()), expected);
-    assert_eq!(ring.taken(), 1);
+    assert_eq!(ring.taken(), 2);
     // Something that is no TPKT: all of it, and whatever follows.
     recording.take(Direction::FromResponder, b"HTTP/1.1 400", now);
     recording.take(Direction::FromResponder, b"!", now);

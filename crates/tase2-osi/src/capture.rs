@@ -16,6 +16,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub use ring::{Recording, Ring, Snapshot};
 
+/// The largest gap that is put into the sequence numbers. They wrap, so an
+/// analyser takes a jump of half their range or more for a step back.
+const LARGEST_GAP: u64 = 1 << 20;
+
 /// Link type "raw IP": a packet starts with its IP header.
 const LINKTYPE_RAW: u32 = 101;
 const IP_HEADER: usize = 20;
@@ -68,14 +72,15 @@ impl<W: Write> PcapWriter<W> {
     }
 
     /// `bytes` were sent that are not in the file: an analyser says so instead
-    /// of taking what follows for the continuation of what came before.
+    /// of taking what follows for the continuation of what came before. It is
+    /// not told how much when that is a lot.
     pub fn skip(&mut self, direction: Direction, bytes: u64) {
         let [first, second] = &mut self.sequence;
         let own = match direction {
             Direction::FromInitiator => first,
             Direction::FromResponder => second,
         };
-        *own = own.wrapping_add(bytes as u32);
+        *own = own.wrapping_add(bytes.min(LARGEST_GAP) as u32);
     }
 
     /// What has been written so far.

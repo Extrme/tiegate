@@ -26,12 +26,12 @@ tracing-subscriber = { version = "0.3.20", default-features = false, features = 
 [dev-dependencies]
 # The clients are for tests only.
 async-opcua = { workspace = true, features = ["client"] }
-rcgen ={ version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = {version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rumqttc = { package = "rumqttc-next", version = "=0.35.0" }
 serde_json = "1"
 tase2-mms.workspace = true
 tase2-osi.workspace = true
-tase2-sim ={ path = "../tase2-sim" }
+tase2-sim = { path = "../tase2-sim" }
 
 # The load generator, run on request.
 [[test]]

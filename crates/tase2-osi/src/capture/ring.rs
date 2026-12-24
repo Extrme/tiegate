@@ -94,7 +94,7 @@ struct Held {
     opened: u32,
     /// Oldest first.
     connections: VecDeque<Connection>,
-    /// Packets taken since the start.
+    /// How often something was taken since the start.
     taken: u64,
 }
 
@@ -113,6 +113,9 @@ impl Held {
         partial.since.get_or_insert(time);
         partial.data.extend_from_slice(data);
         self.bytes += data.len();
+        // Counted before a packet is whole: one that never is, is what a fault
+        // may be about.
+        self.taken += 1;
         let mut packets = Vec::new();
         loop {
             let length = match partial.data.first_chunk::<4>() {
@@ -139,7 +142,6 @@ impl Held {
             partial.since = None;
         }
         for packet in packets {
-            self.taken += 1;
             connection.keep(packet);
         }
         self.shrink();
@@ -210,7 +212,8 @@ impl Ring {
         }
     }
 
-    /// Packets taken since the start: whether there is anything new.
+    /// How often something was taken since the start: whether there is
+    /// anything new, whole packet or not.
     pub fn taken(&self) -> u64 {
         self.held().taken
     }

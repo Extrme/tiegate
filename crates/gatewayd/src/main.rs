@@ -13,6 +13,9 @@ use gw_core::config::{self, Config, Security};
 use gw_core::feed;
 use tracing::{error, warn};
 
+/// How long, at the end, writing to disk may still take.
+const LAST_WRITES: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Parser)]
 #[command(
     version,
@@ -134,7 +137,12 @@ fn main() -> ExitCode {
             };
             let done = tokio::runtime::Runtime::new()
                 .map_err(|error| error.to_string())
-                .and_then(|runtime| runtime.block_on(run::run(config)));
+                .and_then(|runtime| {
+                    let done = runtime.block_on(run::run(config));
+                    // A disk that hangs does not keep the process from ending.
+                    runtime.shutdown_timeout(LAST_WRITES);
+                    done
+                });
             match done {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(reason) => {

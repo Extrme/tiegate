@@ -184,14 +184,26 @@ async fn a_forced_protocol_error_leaves_the_messages_that_led_to_it() {
     // A person asks for one, once the session is back.
     #[cfg(unix)]
     {
-        let before = files(&folder).len();
         sleep(Duration::from_secs(3)).await;
         let asked = Command::new("kill")
             .args(["-USR1", &gateway.0.id().to_string()])
             .status()
             .unwrap();
         assert!(asked.success());
-        let asked = std::fs::read(new_file(&folder, before).await).unwrap();
+        let waiting = async {
+            loop {
+                let is_asked = |file: &&PathBuf| file.to_str().unwrap().ends_with(".asked.pcap");
+                if let Some(file) = files(&folder).iter().find(is_asked) {
+                    return file.clone();
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let file = timeout(LIMIT, waiting)
+            .await
+            .expect("the capture asked for");
+        sleep(Duration::from_millis(200)).await;
+        let asked = std::fs::read(file).unwrap();
         assert!(!self::packets(&asked).is_empty());
     }
     drop(gateway);

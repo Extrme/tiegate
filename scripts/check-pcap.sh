@@ -37,13 +37,16 @@ decode() {
 check() {
   local file=$1 expected=${2:-} findings layers differences
 
-  local objections='_ws.malformed || _ws.unreassembled ||
-    _ws.expert.severity == "Error" || _ws.expert.severity == "Warning"'
+  local expert='(_ws.expert.severity == "Error" ||
+    _ws.expert.severity == "Warning")'
   if [ -n "$gaps" ]; then
-    objections="($objections) && !(tcp.analysis.lost_segment ||
-      tcp.analysis.ack_lost_segment)"
+    # Only these notes are excused: a packet next to a gap that cannot be
+    # decoded is still objected to.
+    expert="($expert && !(tcp.analysis.lost_segment ||
+      tcp.analysis.ack_lost_segment))"
   fi
-  findings=$(decode "$file" -Y "$objections") || exit 2
+  findings=$(decode "$file" -Y "_ws.malformed || _ws.unreassembled || $expert") ||
+    exit 2
   if [ -n "$findings" ]; then
     echo "$findings"
     return 1

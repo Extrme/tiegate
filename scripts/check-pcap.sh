@@ -11,6 +11,10 @@
 #       Every capture in CAPTURES has to be objected to, compared with the file
 #       LAYERS of the undamaged exchange.
 #
+#   check-pcap.sh --with-gaps CAPTURES
+#       As the first, for captures that leave out messages and say so: that a
+#       segment is missing is not objected to, everything else is.
+#
 # Exit code 0: as demanded. 1: not as demanded. 2: could not check.
 #
 # The captures of our own traffic come from the tests:
@@ -33,8 +37,16 @@ decode() {
 check() {
   local file=$1 expected=${2:-} findings layers differences
 
-  findings=$(decode "$file" -Y '_ws.malformed || _ws.unreassembled ||
-    _ws.expert.severity == "Error" || _ws.expert.severity == "Warning"') || exit 2
+  local expert='(_ws.expert.severity == "Error" ||
+    _ws.expert.severity == "Warning")'
+  if [ -n "$gaps" ]; then
+    # Only these notes are excused: a packet next to a gap that cannot be
+    # decoded is still objected to.
+    expert="($expert && !(tcp.analysis.lost_segment ||
+      tcp.analysis.ack_lost_segment))"
+  fi
+  findings=$(decode "$file" -Y "_ws.malformed || _ws.unreassembled || $expert") ||
+    exit 2
   if [ -n "$findings" ]; then
     echo "$findings"
     return 1
@@ -50,8 +62,12 @@ check() {
 }
 
 damaged=
+gaps=
 if [ "${1:-}" = --damaged ]; then
   damaged=yes
+  shift
+elif [ "${1:-}" = --with-gaps ]; then
+  gaps=yes
   shift
 fi
 directory=${1:?no capture directory given}

@@ -14,13 +14,14 @@ use gw_core::status::PartnerStatus;
 use gw_mqtt::{Buffer, Encoding, Json, Options, Publisher, Rumqtt};
 use tase2_client::session::{self, Event, Session, State};
 use tase2_client::tls::Tls;
-use tase2_client::transport::{Dial, Listen};
+use tase2_client::transport::{Dial, Listen, Recorded, Ring};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 use tracing::{Instrument, error, info, info_span, warn};
 
+use crate::captures::{self, Requests};
 use crate::metrics::{self, Sources};
 
 /// What ending a session takes beyond its waits for the partner.
@@ -294,6 +295,8 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
     if config.opcua.is_none() && config.mqtt.is_none() {
         warn!("neither [opcua] nor [mqtt] is configured: values are only received");
     }
+    // Listened for from here on: a signal nobody listens for ends the process.
+    let _signals = (release_requests(), Requests::new());
     let mut ways = Vec::new();
     // Ends with this function, as does serving the metrics.
     let mut watching = JoinSet::new();
@@ -308,7 +311,10 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
             watching.spawn(watch.instrument(span));
         }
     }
-    // Before anything is started: a port that is taken ends the start.
+    // Before anything is started: what cannot be set up ends the start.
+    if let Some(capture) = &config.capture {
+        captures::prepare(capture)?;
+    }
     let metrics = match config.metrics {
         Some(address) => {
             let listener = TcpListener::bind(address)
@@ -375,13 +381,30 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
         watching.spawn(metrics::serve(listener, sources));
     }
 
+    let capture = config.capture.clone().map(Arc::new);
+    match &capture {
+        Some(capture) => {
+            let directory = capture.directory.display();
+            info!(%directory, "captures are written there, on a fault and on SIGUSR1");
+            watching.spawn(captures::expiry(Arc::clone(capture)));
+        }
+        None => {
+            watching.spawn(captures::refuse(Requests::new()));
+        }
+    }
     let (end, ending) = watch::channel(false);
     let mut partners = JoinSet::new();
     for ((partner, status), way) in config.partners.iter().zip(statuses).zip(ways) {
         let settings = feed::settings(partner, &config.points);
+        let ring = capture.as_ref().map(|capture| Ring::new(capture.buffer));
+        if let (Some(capture), Some(ring)) = (&capture, &ring) {
+            let ring = ring.clone();
+            let writing = captures::watch(Arc::clone(capture), &status, ring, Requests::new());
+            watching.spawn(writing.instrument(info_span!("capture", partner = %partner.name)));
+        }
         let session = match way {
-            Way::Dial(dial) => session::start(dial, settings),
-            Way::Listen(listen) => session::start(listen, settings),
+            Way::Dial(dial) => session::start(Recorded::new(dial, ring), settings),
+            Way::Listen(listen) => session::start(Recorded::new(listen, ring), settings),
         };
         let feed = Feed::new(&config.points, Arc::clone(&image), status);
         let name = partner.name.clone();

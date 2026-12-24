@@ -4,13 +4,21 @@
 //! A capture holds everything the connection carried, so it is as sensitive as
 //! the data itself.
 
+mod ring;
+
 use std::io::{self, Write};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+pub use ring::{Recording, Ring, Snapshot};
+
+/// The largest gap that is put into the sequence numbers. They wrap, so an
+/// analyser takes a jump of half their range or more for a step back.
+const LARGEST_GAP: u64 = 1 << 20;
 
 /// Link type "raw IP": a packet starts with its IP header.
 const LINKTYPE_RAW: u32 = 101;
@@ -38,6 +46,7 @@ pub struct PcapWriter<W> {
     out: W,
     /// Next TCP sequence number of initiator and responder.
     sequence: [u32; 2],
+    initiator_port: u16,
 }
 
 impl<W: Write> PcapWriter<W> {
@@ -51,7 +60,27 @@ impl<W: Write> PcapWriter<W> {
         Ok(Self {
             out,
             sequence: [1, 1],
+            initiator_port: INITIATOR_PORT,
         })
+    }
+
+    /// What follows belongs to another TCP connection, the `number`th.
+    pub fn connection(&mut self, number: u32) {
+        let offset = number % u32::from(u16::MAX - INITIATOR_PORT);
+        self.initiator_port = INITIATOR_PORT.saturating_add(offset as u16);
+        self.sequence = [1, 1];
+    }
+
+    /// `bytes` were sent that are not in the file: an analyser says so instead
+    /// of taking what follows for the continuation of what came before. It is
+    /// not told how much when that is a lot.
+    pub fn skip(&mut self, direction: Direction, bytes: u64) {
+        let [first, second] = &mut self.sequence;
+        let own = match direction {
+            Direction::FromInitiator => first,
+            Direction::FromResponder => second,
+        };
+        *own = own.wrapping_add(bytes.min(LARGEST_GAP) as u32);
     }
 
     /// What has been written so far.
@@ -72,20 +101,12 @@ impl<W: Write> PcapWriter<W> {
     }
 
     fn packet(&mut self, direction: Direction, payload: &[u8], time: SystemTime) -> io::Result<()> {
+        let initiator = (INITIATOR_ADDRESS, self.initiator_port);
+        let responder = (RESPONDER_ADDRESS, RESPONDER_PORT);
         let [first, second] = &mut self.sequence;
         let (own, other, source, destination) = match direction {
-            Direction::FromInitiator => (
-                first,
-                *second,
-                (INITIATOR_ADDRESS, INITIATOR_PORT),
-                (RESPONDER_ADDRESS, RESPONDER_PORT),
-            ),
-            Direction::FromResponder => (
-                second,
-                *first,
-                (RESPONDER_ADDRESS, RESPONDER_PORT),
-                (INITIATOR_ADDRESS, INITIATOR_PORT),
-            ),
+            Direction::FromInitiator => (first, *second, initiator, responder),
+            Direction::FromResponder => (second, *first, responder, initiator),
         };
         let total = IP_HEADER
             .saturating_add(TCP_HEADER)
@@ -137,21 +158,41 @@ fn ip_checksum(header: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// A stream that records what goes through it.
-///
+/// Where a [`Tap`] puts what goes through it.
+pub trait Sink {
+    fn take(&self, direction: Direction, data: &[u8], time: SystemTime);
+}
+
 /// A capture that cannot be written is dropped silently: it must never disturb
 /// the connection.
+impl<W: Write> Sink for Arc<Mutex<PcapWriter<W>>> {
+    fn take(&self, direction: Direction, data: &[u8], time: SystemTime) {
+        let mut capture = self.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = capture.record(direction, data, time);
+    }
+}
+
+/// Nothing is recorded where there is none.
+impl<C: Sink> Sink for Option<C> {
+    fn take(&self, direction: Direction, data: &[u8], time: SystemTime) {
+        if let Some(sink) = self {
+            sink.take(direction, data, time);
+        }
+    }
+}
+
+/// A stream that records what goes through it.
 #[derive(Debug)]
-pub struct Tap<S, W> {
+pub struct Tap<S, C> {
     stream: S,
-    capture: Arc<Mutex<PcapWriter<W>>>,
+    capture: C,
     /// The direction of what we write.
     outgoing: Direction,
 }
 
-impl<S, W: Write> Tap<S, W> {
+impl<S, C: Sink> Tap<S, C> {
     /// `outgoing` says which end of the connection this stream is.
-    pub fn new(stream: S, capture: Arc<Mutex<PcapWriter<W>>>, outgoing: Direction) -> Self {
+    pub fn new(stream: S, capture: C, outgoing: Direction) -> Self {
         Self {
             stream,
             capture,
@@ -160,16 +201,13 @@ impl<S, W: Write> Tap<S, W> {
     }
 
     fn record(&self, direction: Direction, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-        if let Ok(mut capture) = self.capture.lock() {
-            let _ = capture.record(direction, data, SystemTime::now());
+        if !data.is_empty() {
+            self.capture.take(direction, data, SystemTime::now());
         }
     }
 }
 
-impl<S: AsyncRead + Unpin, W: Write> AsyncRead for Tap<S, W> {
+impl<S: AsyncRead + Unpin, C: Sink + Unpin> AsyncRead for Tap<S, C> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -188,7 +226,7 @@ impl<S: AsyncRead + Unpin, W: Write> AsyncRead for Tap<S, W> {
     }
 }
 
-impl<S: AsyncWrite + Unpin, W: Write> AsyncWrite for Tap<S, W> {
+impl<S: AsyncWrite + Unpin, C: Sink + Unpin> AsyncWrite for Tap<S, C> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,

@@ -18,7 +18,7 @@ use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
 use super::{
-    Endpoint, Mqtt, OpcUa, Partner, PartnerLimits, Problems, STATE_CHANGE_LIMIT, Security,
+    Capture, Endpoint, Mqtt, OpcUa, Partner, PartnerLimits, Problems, STATE_CHANGE_LIMIT, Security,
     Tase2Version, outputs,
 };
 
@@ -36,6 +36,7 @@ pub(super) struct File {
     pub opcua: Option<OpcUa>,
     pub mqtt: Option<Mqtt>,
     pub metrics: Option<SocketAddr>,
+    pub capture: Option<Capture>,
 }
 
 pub(super) struct Document<'t, 'p> {
@@ -208,6 +209,7 @@ pub(super) fn read(
     file.opcua = outputs::opcua(&mut document, &mut top);
     file.mqtt = outputs::mqtt(&mut document, &mut top);
     file.metrics = outputs::metrics(&mut document, &mut top);
+    file.capture = outputs::capture(&mut document, &mut top);
 
     match top.take("partner") {
         None => document.missing(&top, "there is no [[partner]]"),

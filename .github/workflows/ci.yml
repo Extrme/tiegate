@@ -47,6 +47,10 @@ jobs:
       - run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
       - run: cargo test --locked -p tase2-osi --test capture
       - run: scripts/check-pcap.sh "$TIEGATE_PCAP_DIR" crates/tase2-osi/tests/captures
+      - name: a capture that leaves messages out still decodes
+        run: >-
+          scripts/check-pcap.sh --with-gaps "$TIEGATE_PCAP_DIR/gap"
+          crates/tase2-osi/tests/captures/gap
       - name: the check objects to damaged messages
         run: >-
           scripts/check-pcap.sh --damaged "$TIEGATE_PCAP_DIR/damaged"

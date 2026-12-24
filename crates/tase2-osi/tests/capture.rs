@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use tase2_ber::Oid;
 use tase2_osi::association::{Association, AssociationConfig, OsiAddress, Received};
-use tase2_osi::capture::{Direction, PcapWriter, Tap};
+use tase2_osi::capture::{Direction, PcapWriter, Ring, Sink, Tap};
 use tokio::io::DuplexStream;
 
 // Small but complete MMS messages, so that the analyser has something real to
@@ -34,7 +34,7 @@ const IDENTIFY_RESPONSE: &[u8] = &[
 ];
 
 type Capture = Arc<Mutex<PcapWriter<Vec<u8>>>>;
-type Tapped = Tap<DuplexStream, Vec<u8>>;
+type Tapped = Tap<DuplexStream, Capture>;
 
 fn address(arc: u32, selector: u8) -> OsiAddress {
     OsiAddress {
@@ -182,6 +182,145 @@ async fn a_message_split_into_several_packets() {
     sent.unwrap();
     assert_eq!(received.unwrap(), Received::Data(long.clone()));
     save("segmented.pcap", &capture);
+}
+
+/// The association with `exchanges` identify exchanges and a release, with the
+/// latest `limit` bytes of it kept as the gateway keeps them.
+async fn kept(limit: usize, exchanges: usize) -> Vec<u8> {
+    let (caller_config, called_config) = configs();
+    let ring = Ring::new(limit);
+    let (left, right) = tokio::io::duplex(1024);
+    let tap = Tap::new(left, ring.connection(), Direction::FromInitiator);
+    let answer = async {
+        let incoming = Association::accept(right, &called_config).await.unwrap();
+        incoming.accept(INITIATE_RESPONSE).await.unwrap()
+    };
+    let calling = Association::connect(tap, &caller_config, INITIATE_REQUEST);
+    let (caller, mut called) = tokio::join!(calling, answer);
+    let mut caller = caller.unwrap().0;
+    for _ in 0..exchanges {
+        let (sent, received) = tokio::join!(caller.send(IDENTIFY_REQUEST), called.recv());
+        sent.unwrap();
+        received.unwrap();
+        let (sent, received) = tokio::join!(called.send(IDENTIFY_RESPONSE), caller.recv());
+        sent.unwrap();
+        received.unwrap();
+    }
+    caller.release_request().await.unwrap();
+    assert_eq!(called.recv().await.unwrap(), Received::ReleaseRequest);
+    called.release_response().await.unwrap();
+    assert_eq!(caller.recv().await.unwrap(), Received::ReleaseResponse);
+    let mut file = Vec::new();
+    ring.snapshot().write(&mut file).unwrap();
+    file
+}
+
+/// The payload of every packet of a capture.
+fn payloads(pcap: &[u8]) -> Vec<&[u8]> {
+    let mut rest = &pcap[24..];
+    let mut payloads = Vec::new();
+    while !rest.is_empty() {
+        let length = u32::from_le_bytes(rest[8..12].try_into().unwrap()) as usize;
+        payloads.push(&rest[16 + 40..16 + length]);
+        rest = &rest[16 + length..];
+    }
+    payloads
+}
+
+#[tokio::test]
+async fn what_is_kept_is_whole_packets_with_the_setup_in_front() {
+    let all = kept(1 << 20, 20).await;
+    write("ring.pcap", &all);
+    let all = payloads(&all);
+    // Connect, accept, both ways; twenty exchanges; the release.
+    assert_eq!(all.len(), 4 + 40 + 2);
+
+    let some = kept(600, 20).await;
+    write("gap/ring-gap.pcap", &some);
+    let some = payloads(&some);
+    assert!(some.len() > 8 && some.len() < all.len(), "{}", some.len());
+    // The setup, then the latest: nothing but whole TPKT packets.
+    assert_eq!(some[..8], all[..8]);
+    assert_eq!(some[8..], all[all.len() - (some.len() - 8)..]);
+    for packet in &some {
+        let length = u16::from_be_bytes([packet[2], packet[3]]);
+        assert_eq!((packet[0], usize::from(length)), (3, packet.len()));
+    }
+}
+
+/// The sequence numbers wrap, so a gap of gigabytes must not be written as it
+/// is: an analyser would take what follows for old packets and pass over it.
+#[test]
+fn a_gap_of_any_size_is_written_as_a_step_forward() {
+    let now = SystemTime::now();
+    for gone in [1, 3 << 30, u64::from(u32::MAX), u64::MAX] {
+        let mut writer = PcapWriter::new(Vec::new()).unwrap();
+        writer.record(Direction::FromInitiator, b"a", now).unwrap();
+        writer.skip(Direction::FromInitiator, gone);
+        writer.record(Direction::FromInitiator, b"b", now).unwrap();
+        // The sequence number of the second packet: after the file header, the
+        // first packet and its own record and IP headers.
+        let at = 24 + (16 + 41) + 16 + 24;
+        let number = u32::from_be_bytes(writer.get_ref()[at..at + 4].try_into().unwrap());
+        assert_eq!(u64::from(number), 2 + gone.min(1 << 20), "{gone}");
+    }
+}
+
+#[test]
+fn what_is_not_tpkt_or_not_whole_is_kept_as_it_came() {
+    let ring = Ring::new(1 << 16);
+    let recording = ring.connection();
+    let now = SystemTime::now();
+    let written = || {
+        let mut file = Vec::new();
+        ring.snapshot().write(&mut file).unwrap();
+        file
+    };
+    // A packet in pieces, then the start of the next.
+    recording.take(Direction::FromInitiator, &[3, 0], now);
+    assert_eq!(payloads(&written()), [[3, 0]]);
+    // Something new, although no packet is whole.
+    assert_eq!(ring.taken(), 1);
+    recording.take(Direction::FromInitiator, &[0, 5, 9, 3, 0, 0], now);
+    let expected: [&[u8]; 2] = [&[3, 0, 0, 5, 9], &[3, 0, 0]];
+    assert_eq!(payloads(&written()), expected);
+    assert_eq!(ring.taken(), 2);
+    // Something that is no TPKT: all of it, and whatever follows.
+    recording.take(Direction::FromResponder, b"HTTP/1.1 400", now);
+    recording.take(Direction::FromResponder, b"!", now);
+    let file = written();
+    let kept = payloads(&file);
+    assert!(kept.contains(&&b"HTTP/1.1 400"[..]) && kept.contains(&&b"!"[..]));
+}
+
+#[test]
+fn the_oldest_connections_make_room_and_a_replaced_one_records_no_more() {
+    let ring = Ring::new(40);
+    let now = SystemTime::now();
+    let written = || {
+        let mut file = Vec::new();
+        ring.snapshot().write(&mut file).unwrap();
+        file
+    };
+    let packet = |number: u8| [3, 0, 0, 10, number, 0, 0, 0, 0, 0];
+    let first = ring.connection();
+    first.take(Direction::FromInitiator, &packet(1), now);
+    // One that carries nothing takes no place.
+    ring.connection();
+    for number in 2..=5 {
+        let next = ring.connection();
+        next.take(Direction::FromInitiator, &packet(number), now);
+    }
+    first.take(Direction::FromInitiator, &packet(9), now);
+    let file = written();
+    let numbers: Vec<u8> = payloads(&file).iter().map(|packet| packet[4]).collect();
+    assert_eq!(numbers, [2, 3, 4, 5]);
+    // The setup of the connection that is on stays, however small the ring.
+    let small = Ring::new(0);
+    small
+        .connection()
+        .take(Direction::FromInitiator, &packet(1), now);
+    assert!(!small.snapshot().is_empty());
 }
 
 /// A copy of `pcap` with one payload byte of one packet changed by `step`.

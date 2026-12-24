@@ -36,6 +36,24 @@ pub struct Config {
     pub mqtt: Option<Mqtt>,
     /// Where the metrics are served, if they are.
     pub metrics: Option<SocketAddr>,
+    /// Whether the latest messages are kept and written as captures.
+    pub capture: Option<Capture>,
+}
+
+/// Captures of what the partners and we said last. They hold partner data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    /// Where the files go.
+    pub directory: PathBuf,
+    /// A file older than this is removed.
+    pub keep: Duration,
+    /// How many bytes of the latest messages are held, per partner.
+    pub buffer: usize,
+    /// How many files of a partner there are at most.
+    pub files: usize,
+    /// After a capture written for a fault, faults of the same kind write none
+    /// for this long.
+    pub pause: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +323,7 @@ fn read(path: &Path, points_needed: bool) -> Result<Config, Vec<Problem>> {
             opcua: file.opcua,
             mqtt: file.mqtt,
             metrics: file.metrics,
+            capture: file.capture,
         })
     } else {
         Err(found)

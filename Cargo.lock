@@ -1095,6 +1095,7 @@ dependencies = [
  "serde_json",
  "tase2-client",
  "tase2-mms",
+ "tase2-osi",
  "tase2-sim",
  "tokio",
  "tracing",

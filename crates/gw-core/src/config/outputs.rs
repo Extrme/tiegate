@@ -1,12 +1,13 @@
-//! The tables `[opcua]`, `[mqtt]` and `[metrics]`: what the gateway publishes
-//! to, and where operators look at it. Each may be left out.
+//! The tables `[opcua]`, `[mqtt]`, `[metrics]` and `[capture]`: what the
+//! gateway publishes to, and what operators look at. Each may be left out.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::partners::{Document, Table, pem};
-use super::{Mqtt, OpcUa};
+use super::{Capture, Mqtt, OpcUa};
 
 const OPC_UA_PORT: u16 = 4840;
 const METRICS_PORT: u16 = 9464;
@@ -84,6 +85,26 @@ pub(super) fn metrics(
     }
     document.finish(table);
     Some(listen)
+}
+
+pub(super) fn capture(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) -> Option<Capture> {
+    let value = top.take("capture")?;
+    let mut table = document.table(top, "capture", value)?;
+    let directory = document.string(&mut table, "directory");
+    let directory = directory.map_or("captures", |(_, path)| path);
+    let directory = document.folder.join(directory);
+    let hours = document.number(&mut table, "keep_hours", 1..=8_760, 72);
+    let kilobytes = document.number(&mut table, "buffer_kb", 64..=1_048_576, 4_096);
+    let files = document.number(&mut table, "files", 1..=1_000, 20);
+    let pause = document.number(&mut table, "pause_s", 0..=86_400, 600);
+    document.finish(table);
+    Some(Capture {
+        directory,
+        keep: Duration::from_secs(hours.unsigned_abs() * 3_600),
+        buffer: usize::try_from(kilobytes.unsigned_abs() * 1024).ok()?,
+        files: usize::try_from(files).ok()?,
+        pause: Duration::from_secs(pause.unsigned_abs()),
+    })
 }
 
 pub(super) fn mqtt(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) -> Option<Mqtt> {

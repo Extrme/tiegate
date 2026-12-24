@@ -8,6 +8,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use tase2_osi::capture::{Direction, Recording, Tap};
+pub use tase2_osi::capture::{Ring, Snapshot};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinSet};
@@ -250,5 +252,92 @@ impl Transport for Listen {
 
     fn replaced(&self) -> Replaced {
         self.replaced.clone()
+    }
+}
+
+/// Another transport, with what its streams carry kept in a [`Ring`]: above
+/// TLS, so that it can be read.
+#[derive(Debug)]
+pub struct Recorded<T> {
+    transport: T,
+    /// `None` where nothing is to be kept.
+    ring: Option<Ring>,
+}
+
+impl<T> Recorded<T> {
+    pub fn new(transport: T, ring: Option<Ring>) -> Self {
+        Self { transport, ring }
+    }
+}
+
+impl<T: Transport> Transport for Recorded<T> {
+    type Stream = Tap<T::Stream, Option<Recording>>;
+
+    async fn open(&mut self) -> io::Result<Self::Stream> {
+        let stream = self.transport.open().await?;
+        let outgoing = match self.transport.called_by_partner() {
+            true => Direction::FromResponder,
+            false => Direction::FromInitiator,
+        };
+        let recording = self.ring.as_ref().map(Ring::connection);
+        Ok(Tap::new(stream, recording, outgoing))
+    }
+
+    fn called_by_partner(&self) -> bool {
+        self.transport.called_by_partner()
+    }
+
+    fn replaced(&self) -> Replaced {
+        self.transport.replaced()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    use super::*;
+
+    /// One stream, from a partner that called or one we dialled.
+    struct Once(Option<DuplexStream>, bool);
+
+    impl Transport for Once {
+        type Stream = DuplexStream;
+
+        async fn open(&mut self) -> io::Result<DuplexStream> {
+            self.0
+                .take()
+                .ok_or_else(|| io::Error::other("opened before"))
+        }
+
+        fn called_by_partner(&self) -> bool {
+            self.1
+        }
+    }
+
+    /// Who sent what has to be the same whoever opened the TCP connection: the
+    /// one that listens is on the port of ISO transport.
+    #[tokio::test]
+    async fn what_we_send_is_recorded_as_ours_however_the_connection_was_made() {
+        for called_by_partner in [false, true] {
+            let (near, mut far) = tokio::io::duplex(64);
+            let ring = Ring::new(1 << 10);
+            let once = Once(Some(near), called_by_partner);
+            let mut recorded = Recorded::new(once, Some(ring.clone()));
+            let mut stream = recorded.open().await.unwrap();
+            stream.write_all(&[3, 0, 0, 5, 1]).await.unwrap();
+            far.write_all(&[3, 0, 0, 5, 2]).await.unwrap();
+            stream.read_exact(&mut [0; 5]).await.unwrap();
+            let mut file = Vec::new();
+            ring.snapshot().write(&mut file).unwrap();
+            // The source port of each packet, and its last byte: behind the
+            // file header, and each behind its record, IP and TCP headers.
+            let from: Vec<_> = file[24..]
+                .chunks(16 + 40 + 5)
+                .map(|packet| (packet[16 + 20..][..2] == [0, 102], packet[packet.len() - 1]))
+                .collect();
+            let ours_is_responder = called_by_partner;
+            assert_eq!(from, [(ours_is_responder, 1), (!ours_is_responder, 2)]);
+        }
     }
 }

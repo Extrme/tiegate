@@ -102,7 +102,8 @@ fn what_check_rejects_is_not_run() {
     let check = gatewayd("check", &folder);
     let run = gatewayd("run", &folder);
     assert_eq!(check.status.code(), Some(1));
-    assert_eq!(run.status.code(), Some(1));
+    // A status of its own, so that a service is not started over for it.
+    assert_eq!(run.status.code(), Some(78));
     assert_eq!(run.stderr, check.stderr);
     let errors = String::from_utf8_lossy(&check.stderr);
     assert!(errors.contains("gateway.toml:6:"), "{errors}");

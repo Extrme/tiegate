@@ -39,7 +39,10 @@ cargo clippy --all-targets -- -D warnings
 cargo deny check                               # licences and forbidden crates
 cargo audit                                    # known vulnerabilities
 cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets   # as CI does; new dependencies change fuzz/Cargo.lock
+scripts/build-deb.sh <target> dist             # on Linux, after a release build and `cargo cyclonedx`
 ```
+
+The Debian package and its systemd unit are in `packaging/`. CI installs it and runs it as a service (`scripts/try-package.sh`, only for a host that is thrown away). The service may write only below `$STATE_DIRECTORY`, so what the gateway writes is relative to that folder, not to the configuration's.
 
 Run `fmt`, `clippy` and `test` before every commit; CI (T-8) treats warnings as errors. Fuzz targets (`cargo-fuzz`) run nightly in CI, not per commit.
 

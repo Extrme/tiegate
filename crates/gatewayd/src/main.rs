@@ -15,6 +15,9 @@ use tracing::{error, warn};
 
 /// How long, at the end, writing to disk may still take.
 const LAST_WRITES: std::time::Duration = std::time::Duration::from_secs(5);
+/// The exit status of `run` for a configuration that cannot be started, as
+/// `EX_CONFIG` of BSD: the service is not started over for it.
+const BAD_CONFIGURATION: u8 = 78;
 
 #[derive(Parser)]
 #[command(
@@ -63,7 +66,12 @@ fn configuration(path: &Path, format: LogFormat) -> Option<Config> {
         LogFormat::Text => eprintln!("{text}"),
         LogFormat::Json => error!("{text}"),
     };
-    let problems = match config::load(path) {
+    // Set by systemd for a service that may write only there.
+    let loaded = match std::env::var_os("STATE_DIRECTORY") {
+        Some(state) => config::load_writing_to(path, Path::new(&state)),
+        None => config::load(path),
+    };
+    let problems = match loaded {
         Ok(config) => {
             for text in config.warnings() {
                 warning(&text);
@@ -133,7 +141,7 @@ fn main() -> ExitCode {
         } => {
             log(log_format);
             let Some(config) = configuration(&path, log_format) else {
-                return ExitCode::FAILURE;
+                return ExitCode::from(BAD_CONFIGURATION);
             };
             let done = tokio::runtime::Runtime::new()
                 .map_err(|error| error.to_string())

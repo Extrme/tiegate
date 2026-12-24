@@ -536,6 +536,25 @@ fn the_outputs_are_read_with_their_defaults() {
 }
 
 #[test]
+fn a_service_writes_below_its_state_folder_and_reads_next_to_its_configuration() {
+    let outputs = "[capture]\ndirectory = \"seen\"\n";
+    let files = [
+        ("gateway.toml", with_outputs(outputs)),
+        ("points.csv", ONE_POINT.to_owned()),
+    ];
+    let files = files.each_ref().map(|(name, text)| (*name, text.as_str()));
+    let folder = folder("state-folder", &files);
+    let path = folder.join("gateway.toml");
+    let state = folder.join("state");
+    let captures = |config: config::Config| config.capture.unwrap().directory;
+    let service = config::load_writing_to(&path, &state).unwrap();
+    // The point list is still read next to the configuration.
+    assert_eq!(service.points.len(), 1);
+    assert_eq!(captures(service), state.join("seen"));
+    assert_eq!(captures(config::load(&path).unwrap()), folder.join("seen"));
+}
+
+#[test]
 fn the_ntp_server_is_asked_on_its_port_unless_said_otherwise() {
     for (number, (written, server)) in [
         ("192.0.2.1", "192.0.2.1:123"),

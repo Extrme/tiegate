@@ -1,0 +1,62 @@
+# TieGate as a service that may do no more than it needs; see
+# `systemd-analyze security tiegate`.
+[Unit]
+Description=TieGate gateway from TASE.2 to OPC UA and MQTT
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/tiegate/gateway.toml
+# The gateway comes back however often it has failed.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/gatewayd run --config /etc/tiegate/gateway.toml
+User=tiegate
+Group=tiegate
+Restart=on-failure
+RestartSec=5
+# A configuration that cannot be started does not get better by trying again.
+RestartPreventExitStatus=78
+TimeoutStopSec=30
+
+# The buffer, the captures and the certificate store of OPC UA are kept in
+# /var/lib/tiegate: relative paths for them are below it. Everything else is
+# read-only.
+StateDirectory=tiegate
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+
+# No rights beyond those of its user. Listening below port 1024 needs one more:
+# /usr/share/doc/tiegate/listen-low-port.conf
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateUsers=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+KeyringMode=private
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

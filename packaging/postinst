@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    systemd-sysusers tiegate.conf
+    # The configuration and the files it names, keys among them: written by
+    # root, read by the service.
+    if [ ! -d /etc/tiegate ]; then
+        install -d -o root -g tiegate -m 0750 /etc/tiegate
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+    fi
+    if [ -z "$2" ]; then
+        # A first installation. The service starts once there is a
+        # configuration.
+        systemctl enable tiegate.service
+    elif [ -d /run/systemd/system ]; then
+        systemctl try-restart tiegate.service
+    fi
+fi

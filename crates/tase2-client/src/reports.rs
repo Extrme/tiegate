@@ -14,7 +14,8 @@
 //! Both ways that fit the client are taken: a report that names only what
 //! changed, and one of the whole data set, from which what is unchanged is
 //! dropped here. A value given as an access error gives no update; it is
-//! counted.
+//! counted. Where it cannot mean "unchanged" (a read, an integrity report, a
+//! report that names what it holds), the point is told to have no value.
 //!
 //! **Unverified:** that `DSConditions_Detected` has the bits of the conditions
 //! a transfer set is asked for.
@@ -70,8 +71,11 @@ pub struct Taken {
     /// Names in a report that are neither points of the mapping nor report
     /// variables.
     pub unknown: usize,
-    /// Every point the message had a value for, changed or not, also one that
-    /// cannot be read.
+    /// Points the partner now gives no usable value for: one that cannot be
+    /// read, or an access error where that cannot mean "unchanged".
+    pub gone: Vec<ObjectName>,
+    /// Every point the message had something new for, changed or not: a value,
+    /// also one that cannot be read, or word that there is none.
     pub points: Vec<ObjectName>,
 }
 
@@ -174,6 +178,13 @@ impl Points {
             let Ok(value) = result else {
                 taken.refused += 1;
                 self.last.remove(name);
+                // In a report of a whole data set by exception this may be
+                // how what did not change is sent; an answer to a read and an
+                // integrity report hold every value.
+                if named || matches!(cause, Cause::Read | Cause::Integrity) {
+                    taken.gone.push(name.clone());
+                    taken.points.push(name.clone());
+                }
                 continue;
             };
             let Ok(data) = decode(kind, value, self.layout) else {
@@ -181,6 +192,7 @@ impl Points {
                 self.last.remove(name);
                 // There is a value, newer than what a read asked for before.
                 taken.points.push(name.clone());
+                taken.gone.push(name.clone());
                 continue;
             };
             taken.points.push(name.clone());

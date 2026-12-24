@@ -135,6 +135,16 @@ impl Config {
                     partner.name
                 ));
             }
+            // A caller is otherwise known by nothing, and one with another
+            // version or table locks the connection.
+            let listens = matches!(partner.endpoint, Endpoint::Listen(_));
+            if listens && partner.remote.ap_title.is_none() {
+                warnings.push(format!(
+                    "partner {}: listen without remote.ap_title; whoever calls is taken for \
+                     the partner",
+                    partner.name
+                ));
+            }
             let reports = &partner.reports;
             if reports.buffer_time > reports.time_limit {
                 warnings.push(format!(

@@ -24,6 +24,8 @@ pub enum Availability {
     Disconnected,
     /// The partner does not have this point.
     NotAtPartner,
+    /// The partner is connected and gives no usable value for this point.
+    NoValue,
 }
 
 /// What the image knows about one point.
@@ -352,6 +354,17 @@ impl ProcessImage {
     /// The partner turns out not to have `point`. Returns false if that was
     /// not taken in, for the same reasons as in [`apply`](Self::apply).
     pub fn not_at_partner(&self, point: &PointId) -> bool {
+        self.withdraw(point, Availability::NotAtPartner)
+    }
+
+    /// The partner gives no usable value for `point`: the last one no longer
+    /// stands until another arrives. Returns false like
+    /// [`not_at_partner`](Self::not_at_partner).
+    pub fn no_value(&self, point: &PointId) -> bool {
+        self.withdraw(point, Availability::NoValue)
+    }
+
+    fn withdraw(&self, point: &PointId, availability: Availability) -> bool {
         let since = Timestamp::now();
         let mut inner = lock(&self.inner);
         if inner.down.contains(point.partner()) {
@@ -360,8 +373,8 @@ impl ProcessImage {
         let Some(state) = inner.points.get_mut(point) else {
             return false;
         };
-        if state.availability != Availability::NotAtPartner {
-            state.availability = Availability::NotAtPartner;
+        if state.availability != availability {
+            state.availability = availability;
             state.since = since;
             let state = state.clone();
             let alarms = inner.publish(&[state]);

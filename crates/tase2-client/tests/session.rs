@@ -49,7 +49,7 @@ async fn checked(session: &mut Session) -> Checked {
             Event::Checked(checked) => return checked,
             Event::Alarm(refusal) => panic!("{refusal}"),
             Event::Failed(reason) => panic!("{reason}"),
-            Event::State(_) | Event::DataSets(_) => {}
+            Event::State(_) | Event::DataSets(_) | Event::TableId(_) => {}
             event => panic!("{event:?}"),
         }
     }

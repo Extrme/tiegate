@@ -110,7 +110,7 @@ topic write tase2/v1/#
 | `tq` | `INVALID` if the partner does not vouch for its time |
 | `nv` | The partner's normal value flag |
 | `rx` | When the gateway received the value |
-| `av` | Why the value stands or does not: `WAITING` (none has arrived since the gateway started), `CURRENT`, `DISCONNECTED`, `NOT_AT_PARTNER` |
+| `av` | Why the value stands or does not: `WAITING` (none has arrived since the gateway started), `CURRENT`, `DISCONNECTED`, `NOT_AT_PARTNER`, `NO_VALUE` (the partner is connected and gives no usable value: an access error, or a value that cannot be read) |
 | `since` | Since when `av` is so, by the gateway's clock |
 | `seq` | The number of the state the message carries, over all points, partners and restarts, as long as the buffer file is kept. The same state sent again has the same number, so a reader drops what it has seen by `seq` alone. Numbers do not arrive in rising order, since what happens now overtakes the replay: remember which were seen, not only the highest |
 | `hist` | `true` for a message that is sent late, from the buffer |

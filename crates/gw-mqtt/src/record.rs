@@ -78,11 +78,13 @@ struct Stored {
     last: Option<Last>,
 }
 
-const AVAILABILITIES: [Availability; 4] = [
+// The place in this list is what is written to disk: add at the end only.
+const AVAILABILITIES: [Availability; 5] = [
     Availability::Waiting,
     Availability::Current,
     Availability::Disconnected,
     Availability::NotAtPartner,
+    Availability::NoValue,
 ];
 const VALIDITIES: [Validity; 4] = [
     Validity::Valid,
@@ -273,7 +275,7 @@ mod tests {
         };
         assert!(read(text("[0,0]", 1, 3).as_bytes()).is_some());
         for damaged in [
-            text("[0,0]", 4, 3),
+            text("[0,0]", 5, 3),
             text("[0,0]", 1, 4),
             text("[0,1000000000]", 1, 3),
             text("[9223372036854775807,0]", 1, 3),

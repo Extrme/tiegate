@@ -395,6 +395,108 @@ async fn a_value_that_cannot_be_read_still_outdates_the_answer() {
     assert_eq!(values.get(&second), None);
 }
 
+/// What is told next about the values.
+async fn word(session: &mut Session) -> Event {
+    loop {
+        match next(session).await {
+            event @ (Event::Updates(_) | Event::NoValue(_)) => return event,
+            Event::Failed(reason) => panic!("{reason}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_point_the_partner_gives_no_value_for_is_told() {
+    let peer = Peer::default();
+    let [first, second, third] = points().try_into().unwrap();
+    peer.change(|holds| {
+        for point in [&first, &second, &third] {
+            holds.variables.insert(point.clone(), float(1.0));
+        }
+    });
+    let mut session = active(&peer).await;
+    let refused = |point: &ObjectName| InformationReport {
+        variables: Variables::Each(vec![point.clone()]),
+        results: vec![Err(DataAccessError(10))],
+    };
+    // In a report of a whole data set it may mean that nothing changed.
+    let mut whole = report([1.0, 2.0, 1.0]);
+    whole.results[0] = Err(DataAccessError(10));
+    peer.report(whole);
+    assert!(matches!(word(&mut session).await, Event::Updates(u) if u.len() == 1));
+
+    peer.report(refused(&second));
+    assert_eq!(
+        word(&mut session).await,
+        Event::NoValue(vec![second.clone()])
+    );
+    peer.report(each(&third, Data::Boolean(true)));
+    assert_eq!(word(&mut session).await, Event::NoValue(vec![third]));
+    // The next value is told, also the same as the last one.
+    peer.report(each(&second, float(2.0)));
+    assert!(matches!(word(&mut session).await, Event::Updates(u) if u.len() == 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_without_a_value_is_told_after_what_was_reported_before_it() {
+    let peer = Peer::default();
+    let [first, second, third] = points().try_into().unwrap();
+    peer.change(|holds| {
+        holds.variables.insert(first.clone(), float(1.0));
+        holds.variables.insert(third.clone(), float(1.0));
+        // Sent with the start of the reports, so before anything is read.
+        holds.after_write = vec![each(&second, float(5.0))];
+    });
+    let mut session = start(peer.clone(), settings());
+    let told = outcome(&mut session).await;
+    // The read after that report has no value: that is the latest word.
+    let reported = told.iter().position(|event| {
+        matches!(event, Event::Updates(updates) if updates.iter().any(|u| u.point == second))
+    });
+    let none = told
+        .iter()
+        .position(|event| *event == Event::NoValue(vec![second.clone()]));
+    assert!(reported.is_some() && reported < none, "{told:?}");
+    assert!(told.contains(&Event::TableId("table-1".into())), "{told:?}");
+    assert!(told.contains(&Event::Reported), "{told:?}");
+
+    // Reported after the read was asked for, the value stands.
+    peer.hang_up();
+    peer.change(|holds| {
+        holds.variables.remove(&second);
+        holds.forgets_sets = true;
+        holds.after_answer = vec![each(&second, float(6.0))];
+    });
+    while next(&mut session).await != Event::State(State::Disconnected) {}
+    let told = outcome(&mut session).await;
+    let last = told.iter().rev().find(|event| match event {
+        Event::Updates(updates) => updates.iter().any(|u| u.point == second),
+        Event::NoValue(points) => points.contains(&second),
+        _ => false,
+    });
+    assert!(matches!(last, Some(Event::Updates(_))), "{told:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_waits_for_the_goodbye_to_a_partner_that_failed_to_be_read() {
+    let peer = Peer::default();
+    peer.change(|holds| {
+        holds.ignores_list_reads = true;
+        holds.ignores_conclude = true;
+    });
+    let mut settings = settings();
+    settings.setup_timeout = Duration::from_secs(5);
+    let began = Instant::now();
+    let mut session = start(peer.clone(), settings);
+    while !matches!(next(&mut session).await, Event::Failed(_)) {}
+    assert!(
+        began.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_arrived_before_the_connection_ended_still_counts() {
     let peer = Peer::default();

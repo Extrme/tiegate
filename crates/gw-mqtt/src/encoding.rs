@@ -118,6 +118,7 @@ impl Encoding for Json {
             Availability::Current => "CURRENT",
             Availability::Disconnected => "DISCONNECTED",
             Availability::NotAtPartner => "NOT_AT_PARTNER",
+            Availability::NoValue => "NO_VALUE",
         };
         let last = state.last.as_ref();
         let payload = PointPayload {

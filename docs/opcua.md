@@ -99,15 +99,16 @@ clients.
 | NOTVALID | `Bad` |
 | Connection lost | `Bad_NoCommunication` |
 | Point missing at the partner | `Bad_ConfigurationError` |
+| Partner connected, no usable value for the point | `Bad_DataUnavailable` |
 
 A status code does not tell all of the quality apart, so each point has a
 property `Quality`, text such as `VALID, CALCULATED`, followed where it applies
-by `NORMAL_VALUE`, `TIME_INVALID` and `TIME_AHEAD`. When the connection is lost
-or the point is missing, the words stay and the status of the property is that
-of the value.
+by `NORMAL_VALUE`, `TIME_INVALID` and `TIME_AHEAD`. When the connection is
+lost, the point is missing or the partner gives no value, the words stay and
+the status of the property is that of the value.
 
-The **source time** of a value that stands is the partner's. When the
-connection is lost or the point is missing, it is when the gateway found out:
+The **source time** of a value that stands is the partner's. When the value no
+longer stands for one of these reasons, it is when the gateway found out:
 with the old time a historian would file the loss over the good value.
 
 A value that stands has **no source time**:

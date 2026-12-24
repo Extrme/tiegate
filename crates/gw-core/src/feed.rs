@@ -138,14 +138,11 @@ impl Feed {
     }
 
     /// Takes in everything until the session ends; then nothing of the partner
-    /// stands any more.
+    /// stands any more, as also when this is given up.
     pub async fn follow(mut self, events: &mut mpsc::Receiver<Event>) {
         while let Some(event) = events.recv().await {
             self.take(event);
         }
-        self.lost();
-        self.status
-            .change(|status| status.state = ConnectionState::Disconnected);
     }
 
     fn lost(&mut self) {
@@ -215,6 +212,15 @@ impl Feed {
                 self.status.change(|status| status.table_id = Some(found));
             }
             Event::Alarm(Refusal::WrongVersion { .. }) | Event::DataSets(_) => {}
+            Event::TableId(table_id) => {
+                self.status
+                    .change(|status| status.table_id = Some(table_id));
+            }
+            Event::NoValue(names) => {
+                for point in names.iter().filter_map(|name| self.points.get(name)) {
+                    self.image.no_value(point);
+                }
+            }
             Event::Reported => {
                 let now = Timestamp::now();
                 self.status.change(|status| status.last_report = Some(now));
@@ -248,6 +254,15 @@ impl Feed {
                 self.lost();
             }
         }
+    }
+}
+
+/// Without what feeds it, nothing of the partner stands.
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.lost();
+        self.status
+            .change(|status| status.state = ConnectionState::Disconnected);
     }
 }
 

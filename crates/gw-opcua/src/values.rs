@@ -31,6 +31,7 @@ fn status(state: &PointState) -> StatusCode {
     match (state.availability, &state.last) {
         (Availability::Disconnected, _) => StatusCode::BadNoCommunication,
         (Availability::NotAtPartner, _) => StatusCode::BadConfigurationError,
+        (Availability::NoValue, _) => StatusCode::BadDataUnavailable,
         (Availability::Current, Some(update)) => {
             match (update.quality.validity, update.quality.origin) {
                 (Validity::Valid, Origin::Telemetered | Origin::Calculated) => StatusCode::Good,
@@ -74,7 +75,9 @@ pub(crate) fn value(state: &PointState, now: DateTime) -> DataValue {
             .as_ref()
             .filter(|update| !ahead(update))
             .and_then(|update| update.source_time),
-        Availability::Disconnected | Availability::NotAtPartner => Some(state.since),
+        Availability::Disconnected | Availability::NotAtPartner | Availability::NoValue => {
+            Some(state.since)
+        }
         Availability::Waiting => None,
     };
     data_value(value, status(state), source_time.map(date_time), now)
@@ -110,7 +113,9 @@ pub(crate) fn quality(state: &PointState, now: DateTime) -> DataValue {
         words.push_str(flag);
     }
     let stands = match state.availability {
-        Availability::Disconnected | Availability::NotAtPartner => status(state),
+        Availability::Disconnected | Availability::NotAtPartner | Availability::NoValue => {
+            status(state)
+        }
         Availability::Current | Availability::Waiting => StatusCode::Good,
     };
     data_value(Variant::from(words), stands, None, now)

@@ -38,6 +38,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo deny check                               # licences and forbidden crates
 cargo audit                                    # known vulnerabilities
+cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets   # as CI does; new dependencies change fuzz/Cargo.lock
 ```
 
 Run `fmt`, `clippy` and `test` before every commit; CI (T-8) treats warnings as errors. Fuzz targets (`cargo-fuzz`) run nightly in CI, not per commit.

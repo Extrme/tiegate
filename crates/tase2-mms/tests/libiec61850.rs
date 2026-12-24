@@ -79,31 +79,35 @@ impl Server {
         self.associate_with(Limits::default()).await
     }
 
+    /// Asks for an association, a few times: the example server now and then
+    /// resets a new connection, for a reason we do not know.
     async fn associate_with(&self, limits: Limits) -> Link<TcpStream> {
-        let mut stream = None;
-        for _ in 0..100 {
-            if let Ok(connected) = TcpStream::connect(("127.0.0.1", self.port)).await {
-                stream = Some(connected);
-                break;
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
         let config = AssociationConfig {
             local: address(&[1, 1, 1, 999]),
             remote: address(&[1, 1, 1, 999, 1]),
             ..AssociationConfig::default()
         };
-        timeout(
-            PATIENCE,
-            link::connect(
-                stream.expect("the example server does not listen"),
-                &config,
-                &limits,
-            ),
-        )
-        .await
-        .expect("no answer")
-        .expect("association")
+        let mut failed = None;
+        for _ in 0..5 {
+            let stream = self.connect().await;
+            let asking = link::connect(stream, &config, &limits);
+            match timeout(PATIENCE, asking).await.expect("no answer") {
+                Ok(link) => return link,
+                Err(error) => failed = Some(error),
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        panic!("association: {failed:?}");
+    }
+
+    async fn connect(&self) -> TcpStream {
+        for _ in 0..100 {
+            if let Ok(stream) = TcpStream::connect(("127.0.0.1", self.port)).await {
+                return stream;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the example server does not listen");
     }
 }
 

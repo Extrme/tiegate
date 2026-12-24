@@ -285,7 +285,11 @@ impl Peer {
         if let Some(error) = holds.refuses_names {
             return Err(error);
         }
-        let names: Option<Vec<String>> = if request.class == NameClass::VariableLists {
+        let names: Option<Vec<String>> = if request.class == NameClass::Domains {
+            let mut domains: Vec<String> = holds.lists.keys().flatten().cloned().collect();
+            domains.sort();
+            Some(domains)
+        } else if request.class == NameClass::VariableLists {
             let in_domain = holds
                 .data_sets
                 .keys()
@@ -578,5 +582,6 @@ pub fn settings() -> Settings {
             first: Duration::from_secs(5),
             longest: Duration::from_secs(5),
         },
+        remove_data_sets: false,
     }
 }

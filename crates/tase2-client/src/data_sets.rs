@@ -169,7 +169,7 @@ async fn all(mut requests: JoinSet<Result<(), DataSetError>>) -> Result<(), Data
 }
 
 /// Removes the data sets of `domain` that are named as ours.
-async fn remove_ours(handle: &Handle, domain: &str, prefix: &Prefix) -> Result<(), DataSetError> {
+pub async fn remove(handle: &Handle, domain: &str, prefix: &Prefix) -> Result<(), DataSetError> {
     let scope = Scope::Domain(domain.to_owned());
     let listed = handle.name_list(NameClass::VariableLists, scope).await?;
     let mut removals = JoinSet::new();
@@ -197,7 +197,7 @@ pub async fn set_up(
     values: &[ObjectName],
     states: &[ObjectName],
 ) -> Result<Vec<DataSet>, DataSetError> {
-    remove_ours(handle, domain, prefix).await?;
+    remove(handle, domain, prefix).await?;
     if values.is_empty() && states.is_empty() {
         return Ok(Vec::new());
     }

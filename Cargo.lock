@@ -2469,6 +2469,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tase2-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "gw-core",
+ "jiff",
+ "tase2-ber",
+ "tase2-client",
+ "tase2-mms",
+ "tase2-osi",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "tase2-client"
 version = "0.1.0"
 dependencies = [

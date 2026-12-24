@@ -88,6 +88,9 @@ pub fn settings(partner: &Partner, points: &[config::Point]) -> Settings {
             first: limits.backoff_first,
             longest: limits.backoff_longest,
         },
+        // The next connection replaces them; a partner that is gone cannot be
+        // asked to.
+        remove_data_sets: false,
     }
 }
 

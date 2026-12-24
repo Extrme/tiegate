@@ -60,7 +60,8 @@ Partner control centre / tase2-sim (tests only)
 |---|---|
 | `tase2-ber` | BER reader and writer, shared by `tase2-osi` and `tase2-mms` |
 | `tase2-osi`, `tase2-mms` | Protocol layers, used by both the client and the simulator |
-| `tase2-client` | TASE.2 client and the read-only command line tool `tase2-cli` |
+| `tase2-client` | TASE.2 client |
+| `tase2-cli` | The read-only command line tool, with the gateway's configuration format as partner profile |
 | `tase2-sim` | Simulated partner with fault injection, tests only |
 | `gw-core` | The only crate that connects TASE.2, OPC UA and MQTT, which don't know each other |
 | `gw-opcua`, `gw-mqtt` | Outputs. Third-party crates (`async-opcua`, `rumqttc-next`) stay behind our own layer or trait so they can be replaced |

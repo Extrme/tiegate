@@ -167,7 +167,12 @@ impl<'t> Document<'t, '_> {
     }
 }
 
-pub(super) fn read(text: &str, folder: &Path, problems: &mut Problems) -> File {
+pub(super) fn read(
+    text: &str,
+    folder: &Path,
+    points_needed: bool,
+    problems: &mut Problems,
+) -> File {
     let (root, errors) = DeTable::parse_recoverable(text);
     let mut document = Document {
         text,
@@ -190,9 +195,11 @@ pub(super) fn read(text: &str, folder: &Path, problems: &mut Problems) -> File {
         line: 1,
         context: String::new(),
     };
-    file.point_list = document
-        .required(&mut top, "points")
-        .map(|(_, path)| PathBuf::from(path));
+    let points = match points_needed {
+        true => document.required(&mut top, "points"),
+        false => document.string(&mut top, "points"),
+    };
+    file.point_list = points.map(|(_, path)| PathBuf::from(path));
     file.state_change_limit = queues(&mut document, &mut top);
 
     match top.take("partner") {

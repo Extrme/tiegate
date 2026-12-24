@@ -107,6 +107,9 @@ pub struct Settings {
     /// The waits after failed attempts and lost connections. A partner that
     /// calls us is waited for again after the first wait.
     pub backoff: Backoff,
+    /// Whether our data sets are removed when the reader goes away. Otherwise
+    /// they stay until the next connection replaces them.
+    pub remove_data_sets: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +315,37 @@ async fn stop(handle: &Handle, sets: &[TransferSet], reports: &ReportSettings) {
     }
 }
 
+/// Stops the transfer sets and then removes our data sets, which they sent.
+async fn tidy(handle: &Handle, sets: &[TransferSet], settings: &Settings) {
+    let tidying = async {
+        stop(handle, sets, &settings.reports).await;
+        crate::data_sets::remove(handle, &settings.expected.domain, &settings.prefix).await
+    };
+    match timeout(settings.setup_timeout, tidying).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!(%error, "the data sets were not removed"),
+        Err(_) => warn!("the data sets were not removed in time"),
+    }
+}
+
+/// Sets up the association over `stream`: asks for it, or takes the one the
+/// partner asks for if it was the partner that called.
+pub async fn associate<S>(
+    stream: S,
+    called_by_partner: bool,
+    settings: &Settings,
+) -> Result<Connection, MmsError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let link = if called_by_partner {
+        accept(stream, &settings.association, &settings.limits).await?
+    } else {
+        link::connect(stream, &settings.association, &settings.limits).await?
+    };
+    Ok(connection::spawn(link, settings.options.clone()))
+}
+
 /// Takes the association a partner asks for.
 async fn accept<S>(
     stream: S,
@@ -399,18 +433,10 @@ impl<T: Transport> Driver<T> {
             settings, events, ..
         } = self;
         let deadline = Instant::now() + settings.setup_timeout;
-        let associate = async {
-            let link = if called {
-                accept(stream, &settings.association, &settings.limits).await?
-            } else {
-                link::connect(stream, &settings.association, &settings.limits).await?
-            };
-            Ok::<_, Attempt>(connection::spawn(link, settings.options.clone()))
-        };
-        let associated = timeout_at(deadline, associate);
+        let associated = timeout_at(deadline, associate(stream, called, settings));
         let connection = match Self::unless_stopped(events, associated).await? {
             Ok(Ok(connection)) => connection,
-            Ok(Err(error)) => return Ok(Err(error)),
+            Ok(Err(error)) => return Ok(Err(error.into())),
             Err(_) => return Ok(Err(Attempt::Slow)),
         };
         // A reader that is slow is not the partner's fault; this does not wait
@@ -676,7 +702,12 @@ impl<T: Transport> Driver<T> {
             Ok(()) => Ok(()),
             // Nobody reads any more: the partner is told to stop sending.
             Err(GivenUp::Stopped) => {
-                end(connection, &transfer_sets, &self.settings).await;
+                let mut sending = transfer_sets.as_slice();
+                if self.settings.remove_data_sets && !connection.task.is_finished() {
+                    tidy(&connection.handle, sending, &self.settings).await;
+                    sending = &[];
+                }
+                end(connection, sending, &self.settings).await;
                 Err(Stopped)
             }
             Err(GivenUp::Sync(reason)) => {

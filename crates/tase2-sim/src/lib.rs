@@ -10,8 +10,10 @@
 //! messages, one domain's worth of TASE.2 objects.
 #![forbid(unsafe_code)]
 
+mod faults;
 mod model;
 mod server;
 
+pub use faults::Faults;
 pub use model::Description;
 pub use server::Simulator;

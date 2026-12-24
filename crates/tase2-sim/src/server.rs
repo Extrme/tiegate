@@ -2,8 +2,9 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tase2_client::point::{Number, PointData, PointKind};
 use tase2_mms::identify::Identity;
@@ -27,7 +28,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until};
 use tracing::{debug, info, warn};
 
-use crate::model::{Description, Model};
+use crate::faults::{Faults, Wire};
+use crate::model::{Description, Model, OnRead};
 
 const GET_NAME_LIST: u32 = 1;
 const READ: u32 = 4;
@@ -46,13 +48,23 @@ struct Shared {
     model: Mutex<Model>,
     association: AssociationConfig,
     limits: Limits,
+    faults: Mutex<Faults>,
     /// Counts the times all connections were cut.
     cut: watch::Sender<u64>,
+    /// From where the next bytes of each connection are damaged.
+    damage: watch::Sender<usize>,
+    /// Connections there have been.
+    connections: AtomicUsize,
 }
 
 impl Shared {
     fn model(&self) -> MutexGuard<'_, Model> {
         self.model.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn faults(&self) -> Faults {
+        let faults = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
+        faults.clone()
     }
 }
 
@@ -71,7 +83,10 @@ impl Simulator {
                 model: Mutex::new(Model::new(description)),
                 association,
                 limits: Limits::default(),
+                faults: Mutex::default(),
                 cut: watch::Sender::new(0),
+                damage: watch::Sender::new(0),
+                connections: AtomicUsize::new(0),
             }),
             tasks: Arc::default(),
         }
@@ -145,24 +160,23 @@ impl Simulator {
     /// Gives a point a value, now and with the quality it has. `false` if there
     /// is no such point or the value is not of its kind.
     pub fn set(&self, point: &ObjectName, value: Number) -> bool {
-        let mut model = self.shared.model();
-        let fits = matches!(
-            (model.kind(point), value),
-            (Some(PointKind::Real), Number::Real(_))
-                | (Some(PointKind::Discrete), Number::Discrete(_))
-                | (Some(PointKind::State), Number::State(0..=3))
-        );
-        let Some(mut data) = model.data(point).filter(|_| fits) else {
-            return false;
-        };
-        data.value = value;
-        data.time = Some(SystemTime::now());
-        model.set(point, data)
+        self.shared.model().set_value(point, value)
     }
 
     /// Gives a point everything a value carries, as it is.
     pub fn set_data(&self, point: &ObjectName, data: PointData) -> bool {
         self.shared.model().set(point, data)
+    }
+
+    /// Changes a point once while a client reads the data set that holds it.
+    /// The report of it goes `ahead` of the answer, which still has the old
+    /// value, or follows the answer.
+    pub fn change_on_read(&self, point: &ObjectName, value: Number, ahead: bool) {
+        self.shared.model().change_on_read(OnRead {
+            point: point.clone(),
+            value,
+            ahead,
+        });
     }
 
     pub fn data(&self, point: &ObjectName) -> Option<PointData> {
@@ -173,6 +187,27 @@ impl Simulator {
         self.shared.model().kind(point)
     }
 
+    /// The table ID the partner tells from now on.
+    pub fn set_table_id(&self, table_id: &str) {
+        self.shared.model().description.table_id = table_id.to_owned();
+    }
+
+    /// What goes wrong from now on; the default for nothing.
+    pub fn set_faults(&self, faults: Faults) {
+        let mut set = self
+            .shared
+            .faults
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *set = faults;
+    }
+
+    /// Damages what each connection there is sends next: every byte from
+    /// `from` on is inverted.
+    pub fn damage(&self, from: usize) {
+        self.shared.damage.send_replace(from);
+    }
+
     /// How many transfer sets send.
     pub fn sending(&self) -> usize {
         self.shared.model().sending()
@@ -181,6 +216,11 @@ impl Simulator {
     /// Changes that were never reported because too many waited.
     pub fn lost_changes(&self) -> u64 {
         self.shared.model().lost
+    }
+
+    /// How many connections there have been.
+    pub fn connections(&self) -> usize {
+        self.shared.connections.load(Ordering::Relaxed)
     }
 
     /// Ends every connection that there is, without a word.
@@ -194,6 +234,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut cut = shared.cut.subscribe();
+    shared.connections.fetch_add(1, Ordering::Relaxed);
+    if shared.faults().refuse {
+        return;
+    }
+    let stream = Wire::new(stream, shared.damage.subscribe());
     let serving = async {
         let incoming = Association::accept(stream, &shared.association).await?;
         let link = link::accept(incoming, &shared.limits).await?;
@@ -215,6 +260,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut cut = shared.cut.subscribe();
+    shared.connections.fetch_add(1, Ordering::Relaxed);
+    if shared.faults().refuse {
+        return;
+    }
+    let stream = Wire::new(stream, shared.damage.subscribe());
     let serving = async {
         let link = link::connect(stream, &shared.association, &shared.limits).await?;
         serve(&shared, link).await;
@@ -250,6 +300,36 @@ async fn until(due: Option<Instant>) {
     }
 }
 
+/// The answer to a message, and what goes with it.
+#[derive(Default)]
+struct Answer {
+    pdu: Option<Pdu>,
+    /// Reports that are due go ahead of the answer.
+    reports_first: bool,
+    /// What changes once the answer has gone.
+    then: Vec<OnRead>,
+}
+
+/// Sends the reports that are due. `false` if the association is gone.
+async fn report<S>(held: &Held<'_>, link: &mut Link<S>) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let max_message = link.negotiated.max_message;
+    let shared = held.shared;
+    let reports = shared.model().reports(held.session, max_message);
+    let times = 1 + shared.faults().repeats;
+    for report in reports {
+        let report = Pdu::Unconfirmed(report_service(&report)).encode();
+        for _ in 0..times {
+            if link.association.send(&report).await.is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 async fn serve<S>(shared: &Shared, mut link: Link<S>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -260,17 +340,14 @@ where
         session: shared.model().open(Arc::clone(&wake)),
     };
     let max_message = link.negotiated.max_message;
+    let mut requests = 0;
     loop {
         let due = shared.model().next_due(held.session);
         tokio::select! {
             () = wake.notified() => {}
             () = until(due) => {
-                let reports = shared.model().reports(held.session, max_message);
-                for report in reports {
-                    let report = Pdu::Unconfirmed(report_service(&report));
-                    if link.association.send(&report.encode()).await.is_err() {
-                        return;
-                    }
+                if !report(&held, &mut link).await {
+                    return;
                 }
             }
             received = link.association.recv() => {
@@ -287,23 +364,46 @@ where
                     warn!(bytes = message.len(), max_message, "a message is too large");
                     return;
                 }
-                let Some(answer) = answer(shared, held.session, max_message, &message) else {
-                    continue;
-                };
-                if link.association.send(&answer.encode()).await.is_err() {
+                let faults = shared.faults();
+                if matches!(Pdu::decode(&message), Ok(Pdu::ConfirmedRequest { .. })) {
+                    requests += 1;
+                    if faults.cut_after.is_some_and(|after| requests > after) {
+                        return;
+                    }
+                    if faults.silent_after.is_some_and(|after| requests > after) {
+                        continue;
+                    }
+                    sleep(faults.delay).await;
+                }
+                let answer = answer(shared, held.session, max_message, &message);
+                if answer.reports_first && !report(&held, &mut link).await {
                     return;
+                }
+                if let Some(pdu) = answer.pdu
+                    && link.association.send(&pdu.encode()).await.is_err()
+                {
+                    return;
+                }
+                for change in answer.then {
+                    shared.model().set_value(&change.point, change.value);
                 }
             }
         }
     }
 }
 
-fn answer(shared: &Shared, session: u64, max_message: usize, message: &[u8]) -> Option<Pdu> {
+fn answer(shared: &Shared, session: u64, max_message: usize, message: &[u8]) -> Answer {
     let pdu = match Pdu::decode(message) {
         Ok(pdu) => pdu,
-        Err(_) => return partner::invalid(message),
+        Err(_) => {
+            return Answer {
+                pdu: partner::invalid(message),
+                ..Answer::default()
+            };
+        }
     };
-    match &pdu {
+    let mut answer = Answer::default();
+    answer.pdu = match &pdu {
         Pdu::ConfirmedRequest {
             invoke_id,
             modifiers: false,
@@ -314,7 +414,8 @@ fn answer(shared: &Shared, session: u64, max_message: usize, message: &[u8]) -> 
         ) =>
         {
             let invoke_id = *invoke_id;
-            Some(match request(shared, session, max_message, service) {
+            let done = request(shared, session, max_message, service, &mut answer);
+            Some(match done {
                 Ok(Ok(service)) => Pdu::ConfirmedResponse { invoke_id, service },
                 Ok(Err(error)) => Pdu::ConfirmedError { invoke_id, error },
                 Err(error) => {
@@ -334,7 +435,8 @@ fn answer(shared: &Shared, session: u64, max_message: usize, message: &[u8]) -> 
             };
             partner::answer(&pdu, &identity)
         }
-    }
+    };
+    answer
 }
 
 /// The answer to one of the services the model has a say in.
@@ -343,6 +445,7 @@ fn request(
     session: u64,
     max_message: usize,
     service: &Service,
+    answer: &mut Answer,
 ) -> Result<Result<Service, ServiceError>, MmsError> {
     Ok(match service.number {
         GET_NAME_LIST => {
@@ -370,7 +473,19 @@ fn request(
         }
         READ => {
             let variables = parse_read_request(service)?;
-            let results = shared.model().read(session, &variables);
+            let mut model = shared.model();
+            let results = model.read(session, &variables);
+            if let Variables::List(list) = &variables {
+                // Read first, so that the answer has the old value.
+                for change in model.take_on_read(list) {
+                    if change.ahead {
+                        model.set_value(&change.point, change.value);
+                        answer.reports_first = true;
+                    } else {
+                        answer.then.push(change);
+                    }
+                }
+            }
             results.map(|results| read_response(&results))
         }
         WRITE => {

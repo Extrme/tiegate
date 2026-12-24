@@ -208,6 +208,59 @@ fn after_a_loss_or_a_refusal_the_next_value_is_told() {
     assert_eq!(points.report(&report(1, None)).unwrap().updates.len(), 1);
 }
 
+/// A closed switch with a time of `millis` after second 100; `flags` are its
+/// other bits.
+fn fine(millis: i64, flags: u8) -> Data {
+    Data::Structure(vec![
+        Data::Structure(vec![Data::Integer(100), Data::Integer(millis)]),
+        Data::BitString(BitString::from_byte(0x80 | flags)),
+    ])
+}
+
+fn counted(counter: u64) -> Data {
+    Data::Structure(vec![
+        Data::BitString(BitString::from_byte(0x80)),
+        Data::Unsigned(counter),
+    ])
+}
+
+#[test]
+fn a_state_report_sent_twice_is_told_once_where_time_or_counter_show_it() {
+    for (one, next) in [(fine(1, 0), fine(2, 0)), (counted(1), counted(2))] {
+        let mut points = switches();
+        let mut count = |value: &Data| {
+            let report = named(&[point(1)], vec![Ok(value.clone())]);
+            points.report(&report).unwrap().updates.len()
+        };
+        assert_eq!(count(&one), 1);
+        assert_eq!(count(&one), 0, "{one:?}");
+        // Changed and changed back, as the new time or counter says.
+        assert_eq!(count(&next), 1, "{next:?}");
+    }
+}
+
+#[test]
+fn a_state_value_that_may_be_a_change_and_back_is_told_again() {
+    let whole = Data::Structure(vec![
+        Data::Integer(100),
+        Data::BitString(BitString::from_byte(0x80)),
+    ]);
+    // Bit 7: the partner does not vouch for the time.
+    let unvouched = fine(1, 0x01);
+    for value in [whole, fine(0, 0), unvouched] {
+        let mut points = switches();
+        for _ in 0..2 {
+            let report = named(&[point(1)], vec![Ok(value.clone())]);
+            let updates = points.report(&report).unwrap().updates;
+            assert_eq!(updates.len(), 1, "{value:?}");
+        }
+    }
+    // A report that holds a point twice tells two changes, whatever they show.
+    let twice = vec![Ok(fine(1, 0)), Ok(fine(1, 0))];
+    let report = named(&[point(1), point(1)], twice);
+    assert_eq!(switches().report(&report).unwrap().updates.len(), 2);
+}
+
 #[test]
 fn a_change_of_quality_alone_counts_and_no_number_is_the_same_as_itself() {
     let mut points = points();

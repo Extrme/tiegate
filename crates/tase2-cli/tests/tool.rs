@@ -17,7 +17,7 @@ use certificates::{Authority, Issued};
 use clap::Parser;
 use peer::{DOMAIN, Peer, TABLE};
 use tase2_cli::{Arguments, Failure, run};
-use tase2_client::tls::{Stream, Tls};
+use tase2_client::tls::{Material, Stream, Tls};
 use tase2_mms::data::{Data, Float};
 use tase2_mms::variable::ObjectName;
 use tokio::net::{TcpListener, TcpStream};
@@ -56,9 +56,14 @@ fn partner_tls() -> Option<Tls> {
         std::fs::create_dir_all(&folder).unwrap();
         CERTIFICATES.authority.write_ca(&folder, "ca.pem");
         CERTIFICATES.partner.write(&folder, "own");
-        let file = |name: &str| folder.join(name);
-        let (certificate, key) = (file("own.pem"), file("own.key"));
-        let tls = Tls::load(&certificate, &key, &file("ca.pem"), LIMIT).unwrap();
+        let material = Material {
+            certificate: folder.join("own.pem"),
+            key: folder.join("own.key"),
+            ca: folder.join("ca.pem"),
+            crl: None,
+            partner_name: None,
+        };
+        let tls = Tls::load(material, LIMIT).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         tls
     })
@@ -71,7 +76,8 @@ fn security(folder: &Path) -> &'static str {
     }
     CERTIFICATES.authority.write_ca(folder, "ca.pem");
     CERTIFICATES.tool.write(folder, "tool");
-    "tls = { certificate = \"tool.pem\", key = \"tool.key\", ca = \"ca.pem\" }"
+    "tls = { certificate = \"tool.pem\", key = \"tool.key\", ca = \"ca.pem\", \
+     partner_name = \"127.0.0.1\" }"
 }
 
 /// What the tool has written so far.

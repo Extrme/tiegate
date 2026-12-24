@@ -8,7 +8,7 @@ use tase2_client::check::{Expected, Refusal, Version};
 use tase2_client::point::{Flags, Number, Source, Validity as Said};
 use tase2_client::reports::{Cause as Why, Update};
 use tase2_client::session::{Backoff, Event, Mapped, Settings, State as Reached};
-use tase2_client::tls::{Tls, TlsError};
+use tase2_client::tls::{Material, Tls, TlsError};
 use tase2_mms::connection::Options;
 use tase2_mms::initiate::Limits;
 use tase2_mms::variable::ObjectName;
@@ -50,9 +50,18 @@ pub fn tls(partner: &Partner) -> Result<Option<Tls>, TlsError> {
             certificate,
             key,
             ca,
+            crl,
+            partner_name,
+            ..
         } => {
-            let handshake = partner.limits.connect_timeout;
-            Tls::load(certificate, key, ca, handshake).map(Some)
+            let material = Material {
+                certificate: certificate.clone(),
+                key: key.clone(),
+                ca: ca.clone(),
+                crl: crl.clone(),
+                partner_name: partner_name.clone(),
+            };
+            Tls::load(material, partner.limits.connect_timeout).map(Some)
         }
     }
 }

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use certificates::{Authority, Issued};
 use tase2_client::session::Transport;
-use tase2_client::tls::{Stream, Tls, TlsError};
+use tase2_client::tls::{Change, Dated, Material, Stream, Tls, TlsError};
 use tase2_client::transport::Listen;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -44,9 +44,37 @@ impl Files {
         Self(folder)
     }
 
+    fn material(&self) -> Material {
+        Material {
+            certificate: self.0.join("own.pem"),
+            key: self.0.join("own.key"),
+            ca: self.0.join("ca.pem"),
+            crl: None,
+            partner_name: None,
+        }
+    }
+
     fn load(&self) -> Result<Tls, TlsError> {
-        let file = |name: &str| self.0.join(name);
-        Tls::load(&file("own.pem"), &file("own.key"), &file("ca.pem"), LIMIT)
+        Tls::load(self.material(), LIMIT)
+    }
+
+    /// Loaded with the list `list` of the trusted authority.
+    fn load_with(&self, list: &str) -> Tls {
+        std::fs::write(self.0.join("list.pem"), list).unwrap();
+        let material = Material {
+            crl: Some(self.0.join("list.pem")),
+            ..self.material()
+        };
+        Tls::load(material, LIMIT).unwrap()
+    }
+
+    /// Loaded so that the partner has to carry `name`.
+    fn load_for(&self, name: &str) -> Tls {
+        let material = Material {
+            partner_name: Some(name.to_owned()),
+            ..self.material()
+        };
+        Tls::load(material, LIMIT).unwrap()
     }
 }
 
@@ -138,6 +166,251 @@ async fn the_partner_dialled_has_to_carry_the_name_dialled() {
     let (gateway, other) = (gateway.load().unwrap(), other.load().unwrap());
     let (asked, _) = talk(&gateway, &other).await;
     refused(asked, "not valid for");
+}
+
+#[tokio::test]
+async fn a_revoked_certificate_is_refused_by_either_side() {
+    let authority = Authority::new();
+    let (ours, theirs) = (authority.issue("127.0.0.1"), authority.issue("127.0.0.1"));
+    let list = authority.revocations(&[&theirs], 2200);
+    let gateway = Files::new("revoked-gateway", &ours, &authority).load_with(&list);
+    let revoked = Files::new("revoked-partner", &theirs, &authority);
+    let revoked = revoked.load().unwrap();
+
+    let (asked, _) = talk(&gateway, &revoked).await;
+    refused(asked, "Revoked");
+    let (_, answered) = talk(&revoked, &gateway).await;
+    refused(answered, "Revoked");
+
+    // One that the list does not name still gets in.
+    let other = authority.issue("127.0.0.1");
+    let other = Files::new("revoked-other", &other, &authority);
+    let other = other.load().unwrap();
+    let (asked, answered) = talk(&gateway, &other).await;
+    asked.unwrap();
+    answered.unwrap();
+}
+
+/// A list speaks for its own authority only.
+#[tokio::test]
+async fn a_certificate_no_list_speaks_for_is_refused() {
+    let (authority, another) = (Authority::new(), Authority::new());
+    let ours = authority.issue("127.0.0.1");
+    let list = another.revocations(&[], 2200);
+    let gateway = Files::new("list-gateway", &ours, &authority).load_with(&list);
+    let partner = authority.issue("127.0.0.1");
+    let partner = Files::new("list-partner", &partner, &authority);
+    let partner = partner.load().unwrap();
+    let (asked, _) = talk(&gateway, &partner).await;
+    refused(asked, "UnknownRevocationStatus");
+}
+
+#[tokio::test]
+async fn the_partner_has_to_carry_the_name_given_for_it() {
+    let authority = Authority::new();
+    let ours = Files::new("named-gateway", &authority.issue("127.0.0.1"), &authority);
+    let theirs = authority.issue("partner.invalid");
+    let theirs = Files::new("named-partner", &theirs, &authority);
+    let theirs = theirs.load().unwrap();
+
+    // Dialled by an address, known by its name.
+    let gateway = ours.load_for("partner.invalid");
+    let (asked, answered) = talk(&gateway, &theirs).await;
+    asked.unwrap();
+    answered.unwrap();
+    // And the same when it is the caller.
+    let (asked, answered) = talk(&theirs, &gateway).await;
+    asked.unwrap();
+    answered.unwrap();
+
+    // Another of the same authority is not this partner.
+    let gateway = ours.load_for("other.invalid");
+    let (asked, _) = talk(&gateway, &theirs).await;
+    refused(asked, "not valid for");
+    let (asked, answered) = talk(&theirs, &gateway).await;
+    refused(answered, "not valid for");
+    asked.expect_err("hung up");
+}
+
+#[tokio::test]
+async fn replaced_files_are_taken_once_they_stay_the_same() {
+    let authority = Authority::new();
+    let gateway = Files::new("replace-gateway", &authority.issue("127.0.0.1"), &authority);
+    let partner = Files::new("replace-partner", &authority.issue("127.0.0.1"), &authority);
+    let (tls, partner) = (gateway.load().unwrap(), partner.load().unwrap());
+    let (listener, address) = listening().await;
+    let calling = says(&partner, address, b'p');
+    let answering = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        tls.accept(stream).await.unwrap()
+    };
+    let both = async { tokio::join!(calling, answering) };
+    let (_called, answered) = timeout(LIMIT, both).await.unwrap();
+    let mut replaced = answered.replaced();
+
+    assert!(!tls.reload().unwrap());
+    // Half of a replacement: the new certificate with the old key.
+    let next = authority.issue("127.0.0.1");
+    std::fs::write(gateway.0.join("own.pem"), &next.certificate).unwrap();
+    assert!(!tls.reload().unwrap());
+    assert!(tls.reload().is_err());
+    assert!(!replaced.is_now());
+
+    std::fs::write(gateway.0.join("own.key"), &next.key).unwrap();
+    assert!(!tls.reload().unwrap());
+    assert!(tls.reload().unwrap());
+    assert!(replaced.is_now());
+    timeout(LIMIT, replaced.wait()).await.expect("told");
+    // Once is enough.
+    assert!(!tls.reload().unwrap());
+
+    // And the new ones work.
+    let (asked, answered) = talk(&tls, &partner).await;
+    asked.unwrap();
+    answered.unwrap();
+}
+
+/// The second would be passed over, and with it what it revokes.
+#[tokio::test]
+async fn two_lists_of_one_authority_are_not_taken() {
+    let authority = Authority::new();
+    let (ours, theirs) = (authority.issue("127.0.0.1"), authority.issue("127.0.0.1"));
+    let both = authority.revocations(&[], 2200) + &authority.revocations(&[&theirs], 2200);
+    let files = Files::new("two-lists", &ours, &authority);
+    std::fs::write(files.0.join("list.pem"), both).unwrap();
+    let material = Material {
+        crl: Some(files.0.join("list.pem")),
+        ..files.material()
+    };
+    let error = Tls::load(material, LIMIT).unwrap_err().to_string();
+    assert!(error.contains("two lists"), "{error}");
+}
+
+#[tokio::test]
+async fn an_authority_that_is_not_valid_now_vouches_for_nobody() {
+    for (from, to) in [(2001, 2002), (2199, 2200)] {
+        let authority = Authority::between(from, to);
+        let ours = Files::new("old-ca-ours", &authority.issue("127.0.0.1"), &authority);
+        let theirs = Files::new("old-ca-theirs", &authority.issue("127.0.0.1"), &authority);
+        let (ours, theirs) = (ours.load().unwrap(), theirs.load().unwrap());
+        let (asked, answered) = talk(&ours, &theirs).await;
+        refused(asked, "authority");
+        answered.expect_err("hung up, or refused itself");
+        let (asked, answered) = talk(&theirs, &ours).await;
+        refused(answered, "authority");
+        asked.expect_err("hung up, or refused itself");
+    }
+}
+
+#[tokio::test]
+async fn a_certificate_that_is_not_valid_now_does_not_replace_a_good_one() {
+    let authority = Authority::new();
+    let gateway = Files::new("early-gateway", &authority.issue("127.0.0.1"), &authority);
+    let tls = gateway.load().unwrap();
+    for (from, to) in [(2001, 2002), (2199, 2200)] {
+        let next = authority.issue_between("127.0.0.1", from, to);
+        next.write(&gateway.0, "own");
+        assert!(!tls.reload().unwrap());
+        for _ in 0..2 {
+            let error = tls.reload().unwrap_err().to_string();
+            assert!(error.contains("not valid now"), "{error}");
+        }
+    }
+    // A list still gets in while such a certificate waits.
+    let waiting = Files::new("early-list", &authority.issue("127.0.0.1"), &authority);
+    let tls = waiting.load_with(&authority.revocations(&[], 2200));
+    std::fs::write(waiting.0.join("list.pem"), authority.revocations(&[], 2201)).unwrap();
+    assert!(!tls.reload().unwrap());
+    assert!(tls.reload().unwrap());
+
+    // Loaded as the first, it is warned about.
+    let early = authority.issue_between("127.0.0.1", 2199, 2200);
+    let early = Files::new("early-first", &early, &authority)
+        .load()
+        .unwrap();
+    let warnings = early.warnings(Duration::ZERO);
+    assert_eq!(warnings, ["our certificate is not valid yet"]);
+}
+
+#[tokio::test]
+async fn a_new_list_ends_a_connection_only_if_it_takes_the_partner_away() {
+    let authority = Authority::new();
+    let (ours, theirs) = (authority.issue("127.0.0.1"), authority.issue("127.0.0.1"));
+    let gateway = Files::new("lists-gateway", &ours, &authority);
+    let tls = gateway.load_with(&authority.revocations(&[], 2200));
+    let partner = Files::new("lists-partner", &theirs, &authority);
+    let partner = partner.load().unwrap();
+    let (listener, address) = listening().await;
+    let answering = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        tls.accept(stream).await.unwrap()
+    };
+    let both = async { tokio::join!(says(&partner, address, b'p'), answering) };
+    let (_called, answered) = timeout(LIMIT, both).await.unwrap();
+    let mut replaced = answered.replaced();
+    let take = |list: String| {
+        std::fs::write(gateway.0.join("list.pem"), list).unwrap();
+        assert!(!tls.reload().unwrap());
+        assert!(tls.reload().unwrap());
+    };
+
+    let other = authority.issue("127.0.0.1");
+    take(authority.revocations(&[&other], 2200));
+    assert!(!replaced.is_now());
+    let waited = timeout(Duration::from_millis(100), replaced.wait()).await;
+    waited.expect_err("nothing has happened to this partner");
+
+    take(authority.revocations(&[&other, &theirs], 2200));
+    assert!(replaced.is_now());
+    let change = timeout(LIMIT, replaced.wait()).await.expect("told");
+    let Change::Distrusted(reason) = change else {
+        panic!("{change:?}");
+    };
+    assert!(reason.contains("Revoked"), "{reason}");
+}
+
+#[tokio::test]
+async fn what_ends_soon_is_warned_about() {
+    let authority = Authority::new();
+    let day = Duration::from_secs(24 * 60 * 60);
+    let good = Files::new("warn-good", &authority.issue("127.0.0.1"), &authority);
+    let good = good.load_with(&authority.revocations(&[], 2200));
+    assert_eq!(good.warnings(30 * day), Vec::<String>::new());
+    // Far enough ahead everything ends; the list is only ever overdue.
+    let all = good.warnings(365 * 1000 * day);
+    assert!(
+        all.iter()
+            .any(|w| w.starts_with("our certificate expires in ")),
+        "{all:?}"
+    );
+    assert!(!all.iter().any(|w| w.contains("list")), "{all:?}");
+
+    let old = authority.issue_between("127.0.0.1", 2001, 2002);
+    let old = Files::new("warn-old", &old, &authority);
+    let old = old.load_with(&authority.revocations(&[], 2022));
+    assert_eq!(
+        old.warnings(30 * day),
+        [
+            "our certificate has expired",
+            "a revocation list is overdue"
+        ]
+    );
+
+    // The partner's counts from when it has been shown.
+    assert!(
+        !good
+            .dates()
+            .iter()
+            .any(|(of, _)| *of == Dated::PartnerCertificate)
+    );
+    let partner = Files::new("warn-partner", &authority.issue("127.0.0.1"), &authority);
+    let (asked, _) = talk(&good, &partner.load().unwrap()).await;
+    asked.unwrap();
+    assert!(
+        good.dates()
+            .iter()
+            .any(|(of, _)| *of == Dated::PartnerCertificate)
+    );
 }
 
 #[tokio::test]

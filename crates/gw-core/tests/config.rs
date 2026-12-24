@@ -63,6 +63,10 @@ p_selector = ""
 certificate = "cert.pem"
 key = "key.pem"
 ca = "cert.pem"
+crl = "list.pem"
+partner_name = "north.invalid"
+expiry_warning_days = 60
+reload_s = 5
 
 [partner.limits]
 request_timeout_s = 5
@@ -97,6 +101,10 @@ insecure_without_tls = true
             ("points.csv", points),
             ("cert.pem", CERTIFICATE),
             ("key.pem", KEY),
+            (
+                "list.pem",
+                "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n",
+            ),
         ],
     );
     let config = config::load(&folder.join("gateway.toml")).unwrap();
@@ -118,6 +126,10 @@ insecure_without_tls = true
             certificate: folder.join("cert.pem"),
             key: folder.join("key.pem"),
             ca: folder.join("cert.pem"),
+            crl: Some(folder.join("list.pem")),
+            partner_name: Some("north.invalid".to_owned()),
+            warn_before: Duration::from_secs(60 * 24 * 60 * 60),
+            reload_every: Duration::from_secs(5),
         }
     );
     assert_eq!(north.limits.request_timeout, Duration::from_secs(5));
@@ -277,6 +289,63 @@ fn one_mistake_does_not_hide_the_others() {
         "partner,domain,name,type\nnorth,D,a,real\n",
     );
     assert_eq!(found.len(), 1, "{found:#?}");
+}
+
+#[test]
+fn a_partner_that_calls_over_tls_needs_the_name_its_certificate_carries() {
+    let points = "partner,domain,name,type\nnorth,D,a,real\n";
+    let tls = "[partner.tls]\ncertificate = \"cert.pem\"\nkey = \"key.pem\"\nca = \"cert.pem\"\n";
+    let base = PLAIN_PARTNER.replace("insecure_without_tls = true\n", "");
+    let listening = base.replace("connect = \"a:102\"", "listen = \"0.0.0.0:102\"");
+    let found = |test: &str, toml: &str| {
+        let files = [
+            ("gateway.toml", toml),
+            ("points.csv", points),
+            ("cert.pem", CERTIFICATE),
+            ("key.pem", KEY),
+        ];
+        let folder = folder(test, &files);
+        let problems = config::load(&folder.join("gateway.toml")).err();
+        let problems = problems.unwrap_or_default().into_iter();
+        problems.map(|p| p.message).collect::<Vec<_>>()
+    };
+    // Where we dial, the host will do.
+    assert_eq!(found("tls-dialled", &format!("{base}{tls}")), [""; 0]);
+
+    let toml = format!("{base}{tls}");
+    let files = [
+        ("gateway.toml", toml.as_str()),
+        ("points.csv", points),
+        ("cert.pem", CERTIFICATE),
+        ("key.pem", KEY),
+    ];
+    let folder_of = folder("tls-defaults", &files);
+    let config = config::load(&folder_of.join("gateway.toml")).unwrap();
+    let Security::Tls {
+        warn_before,
+        reload_every,
+        ..
+    } = &config.partners[0].security
+    else {
+        panic!("TLS is set");
+    };
+    assert_eq!(*warn_before, Duration::from_secs(30 * 24 * 60 * 60));
+    assert_eq!(*reload_every, Duration::from_secs(30));
+    let unnamed = found("tls-unnamed", &format!("{listening}{tls}"));
+    assert_eq!(unnamed.len(), 1, "{unnamed:?}");
+    assert!(unnamed[0].contains("partner_name"), "{unnamed:?}");
+    let named = format!("{listening}{tls}partner_name = \"north.invalid\"\n");
+    assert_eq!(found("tls-named", &named), [""; 0]);
+
+    for (test, line) in [
+        ("tls-spaced", "partner_name = \"two words\""),
+        ("tls-days", "expiry_warning_days = 0"),
+        ("tls-reload", "reload_s = 0"),
+        ("tls-list", "crl = \"cert.pem\""),
+    ] {
+        let found = found(test, &format!("{base}{tls}{line}\n"));
+        assert_eq!(found.len(), 1, "{line}: {found:?}");
+    }
 }
 
 #[test]

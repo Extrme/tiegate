@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use gw_core::config::{self, Config};
+use gw_core::config::{self, Config, Security};
 use gw_core::feed;
 
 #[derive(Parser)]
@@ -42,12 +42,20 @@ fn configuration(path: &Path) -> Option<Config> {
             for warning in config.warnings() {
                 eprintln!("warning: {warning}");
             }
-            // Whether certificate, key and authority of a partner can be used.
-            let unusable = config.partners.iter().filter_map(|partner| {
-                let error = feed::tls(partner).err()?;
-                Some(format!("partner {}: {error}", partner.name))
-            });
-            let unusable: Vec<String> = unusable.collect();
+            // Whether the certificate files of a partner can be used.
+            let mut unusable = Vec::new();
+            for partner in &config.partners {
+                let name = &partner.name;
+                match (feed::tls(partner), &partner.security) {
+                    (Err(error), _) => unusable.push(format!("partner {name}: {error}")),
+                    (Ok(Some(tls)), Security::Tls { warn_before, .. }) => {
+                        for warning in tls.warnings(*warn_before) {
+                            eprintln!("warning: partner {name}: {warning}");
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if unusable.is_empty() {
                 return Some(config);
             }

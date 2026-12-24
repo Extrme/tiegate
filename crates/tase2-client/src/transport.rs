@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tracing::{debug, warn};
 
 use crate::session::Transport;
-use crate::tls::{Stream, Tls};
+use crate::tls::{Replaced, Stream, Tls};
 
 /// How many callers may be proving themselves at once. For a new one, the
 /// longest waiting of the address that has the most of them makes way, so that
@@ -37,6 +37,19 @@ pub struct Dial {
     pub timeout: Duration,
     /// `None` only where the configuration switches TLS off.
     pub tls: Option<Tls>,
+    /// Of the stream last opened.
+    replaced: Replaced,
+}
+
+impl Dial {
+    pub fn new(address: String, timeout: Duration, tls: Option<Tls>) -> Self {
+        Self {
+            address,
+            timeout,
+            tls,
+            replaced: Replaced::never(),
+        }
+    }
 }
 
 impl Transport for Dial {
@@ -51,10 +64,16 @@ impl Transport for Dial {
         };
         let stream = stream?;
         stream.set_nodelay(true)?;
-        match &self.tls {
-            Some(tls) => tls.connect(stream, &self.address).await,
-            None => Ok(Stream::Plain(stream)),
-        }
+        let stream = match &self.tls {
+            Some(tls) => tls.connect(stream, &self.address).await?,
+            None => Stream::Plain(stream),
+        };
+        self.replaced = stream.replaced();
+        Ok(stream)
+    }
+
+    fn replaced(&self) -> Replaced {
+        self.replaced.clone()
     }
 }
 
@@ -76,7 +95,11 @@ impl Latest {
         loop {
             let call = self.call.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(call) = { call }.take() {
-                return call;
+                // One proved by certificates since replaced has to call again.
+                let old = matches!(&call, Ok(stream) if stream.replaced().is_now());
+                if !old {
+                    return call;
+                }
             }
             // A call put in since leaves a permit behind.
             self.came.notified().await;
@@ -189,6 +212,8 @@ async fn answer(listener: TcpListener, latest: Arc<Latest>, tls: Option<Tls>) {
 #[derive(Debug)]
 pub struct Listen {
     latest: Arc<Latest>,
+    /// Of the stream last opened.
+    replaced: Replaced,
     /// Ends with this.
     _answering: JoinSet<()>,
 }
@@ -203,6 +228,7 @@ impl Listen {
         answering.spawn(answer(listener, Arc::clone(&latest), tls));
         Self {
             latest,
+            replaced: Replaced::never(),
             _answering: answering,
         }
     }
@@ -212,10 +238,16 @@ impl Transport for Listen {
     type Stream = Stream;
 
     async fn open(&mut self) -> io::Result<Stream> {
-        self.latest.take().await
+        let stream = self.latest.take().await?;
+        self.replaced = stream.replaced();
+        Ok(stream)
     }
 
     fn called_by_partner(&self) -> bool {
         true
+    }
+
+    fn replaced(&self) -> Replaced {
+        self.replaced.clone()
     }
 }

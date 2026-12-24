@@ -2514,6 +2514,7 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "rcgen",
+ "rustls-webpki",
  "tase2-ber",
  "tase2-mms",
  "tase2-osi",
@@ -2521,6 +2522,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "x509-cert",
 ]
 
 [[package]]

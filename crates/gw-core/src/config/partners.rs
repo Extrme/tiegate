@@ -317,6 +317,19 @@ fn partner(
     let local = address(document, &mut table, "local");
     let remote = address(document, &mut table, "remote");
     let security = security(document, &mut table);
+    // A caller has no host we could compare its certificate with.
+    let nameless = matches!(
+        security,
+        Some(Security::Tls {
+            partner_name: None,
+            ..
+        })
+    );
+    if nameless && matches!(endpoint, Some(Endpoint::Listen(_))) {
+        let message = "a partner that calls needs partner_name in [partner.tls], \
+                       the name its certificate carries";
+        document.missing(&table, message);
+    }
     let limits = limits(document, &mut table);
     // Two entries for one server with one prefix would remove each other's data
     // sets.
@@ -482,11 +495,33 @@ fn security(document: &mut Document<'_, '_>, partner: &mut Table<'_, '_>) -> Opt
     let certificate = pem(document, &mut table, "certificate", "CERTIFICATE-----");
     let key = pem(document, &mut table, "key", "PRIVATE KEY-----");
     let ca = pem(document, &mut table, "ca", "CERTIFICATE-----");
+    let crl = table
+        .take("crl")
+        .is_some()
+        .then(|| pem(document, &mut table, "crl", "X509 CRL-----"));
+    let partner_name = document
+        .string(&mut table, "partner_name")
+        .and_then(|(value, name)| {
+            let usable = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_graphic());
+            if !usable {
+                document.wrong(&table, value, "partner_name is a host name or address");
+            }
+            usable.then(|| name.to_owned())
+        });
+    let days = document.number(&mut table, "expiry_warning_days", 1..=3650, 30);
+    let reload = document.number(&mut table, "reload_s", 1..=86_400, 30);
     document.finish(table);
     Some(Security::Tls {
         certificate: certificate?,
         key: key?,
         ca: ca?,
+        crl: match crl {
+            Some(path) => Some(path?),
+            None => None,
+        },
+        partner_name,
+        warn_before: Duration::from_secs(days.unsigned_abs() * 24 * 60 * 60),
+        reload_every: Duration::from_secs(reload.unsigned_abs()),
     })
 }
 

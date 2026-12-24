@@ -111,6 +111,15 @@ pub enum Security {
         certificate: PathBuf,
         key: PathBuf,
         ca: PathBuf,
+        /// Revocation lists of the partner's authorities.
+        crl: Option<PathBuf>,
+        /// The name the partner's certificate has to carry; a partner that
+        /// calls always has one.
+        partner_name: Option<String>,
+        /// A certificate that ends within this is warned about.
+        warn_before: Duration,
+        /// How often the files are looked at for new ones.
+        reload_every: Duration,
     },
     /// Switched on by hand, and warned about at every start.
     Plain,

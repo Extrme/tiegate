@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use certificates::Authority;
 use gw_core::config;
-use tase2_client::tls::Tls;
+use tase2_client::tls::{Material, Tls};
 use tase2_sim::{Description, Simulator};
 use tokio::time::{sleep, timeout};
 
@@ -36,7 +36,8 @@ fn write_configuration(folder: &Path, reached: &str) {
          tase2_version = \"2000-08\"\n\
          bilateral_table_id = \"TABLE_1\"\n\
          domain = \"PARTNER_1\"\n\
-         tls = {{ certificate = \"gateway.pem\", key = \"gateway.key\", ca = \"ca.pem\" }}\n\
+         tls = {{ certificate = \"gateway.pem\", key = \"gateway.key\", ca = \"ca.pem\", \
+         partner_name = \"127.0.0.1\", reload_s = 1 }}\n\
          {reached}\n"
     );
     std::fs::write(folder.join("gateway.toml"), text).unwrap();
@@ -45,9 +46,14 @@ fn write_configuration(folder: &Path, reached: &str) {
 fn simulator(folder: &Path) -> Simulator {
     let config = config::load(&folder.join("gateway.toml")).unwrap();
     let (description, association) = Description::from_config(&config, "north").unwrap();
-    let file = |name: &str| folder.join(name);
-    let (certificate, key) = (file("partner.pem"), file("partner.key"));
-    let tls = Tls::load(&certificate, &key, &file("ca.pem"), LIMIT).unwrap();
+    let material = Material {
+        certificate: folder.join("partner.pem"),
+        key: folder.join("partner.key"),
+        ca: folder.join("ca.pem"),
+        crl: None,
+        partner_name: None,
+    };
+    let tls = Tls::load(material, LIMIT).unwrap();
     Simulator::new(description, association).with_tls(tls)
 }
 
@@ -57,9 +63,10 @@ fn free() -> SocketAddr {
     listener.local_addr().unwrap()
 }
 
-/// Until the gateway has had the partner start sending.
-async fn served(folder: &Path, simulator: &Simulator) {
-    let _gateway = Gateway(
+/// Until the gateway has had the partner start sending; it runs on until what
+/// this returns is dropped.
+async fn served(folder: &Path, simulator: &Simulator) -> Gateway {
+    let gateway = Gateway(
         Command::new(env!("CARGO_BIN_EXE_gatewayd"))
             .args(["run", "--config"])
             .arg(folder.join("gateway.toml"))
@@ -75,9 +82,10 @@ async fn served(folder: &Path, simulator: &Simulator) {
     timeout(LIMIT, sending)
         .await
         .expect("the gateway gets through");
+    gateway
 }
 
-fn folder(test: &str) -> std::path::PathBuf {
+fn folder_and_authority(test: &str) -> (std::path::PathBuf, Authority) {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     std::fs::create_dir_all(&folder).unwrap();
     let points = "partner,domain,name,type\nnorth,PARTNER_1,voltage,real\n";
@@ -86,7 +94,11 @@ fn folder(test: &str) -> std::path::PathBuf {
     authority.write_ca(&folder, "ca.pem");
     authority.issue("127.0.0.1").write(&folder, "gateway");
     authority.issue("127.0.0.1").write(&folder, "partner");
-    folder
+    (folder, authority)
+}
+
+fn folder(test: &str) -> std::path::PathBuf {
+    folder_and_authority(test).0
 }
 
 #[tokio::test]
@@ -96,7 +108,30 @@ async fn a_partner_is_dialled_over_tls() {
     let simulator = simulator(&folder);
     let address = simulator.listen("127.0.0.1:0").await.unwrap();
     write_configuration(&folder, &format!("connect = \"{address}\""));
-    served(&folder, &simulator).await;
+    let _gateway = served(&folder, &simulator).await;
+}
+
+/// The running gateway notices new files by itself and connects anew.
+#[tokio::test]
+async fn replaced_certificates_are_taken_without_a_restart() {
+    let (folder, authority) = folder_and_authority("tls-replaced");
+    write_configuration(&folder, "connect = \"127.0.0.1:102\"");
+    let simulator = simulator(&folder);
+    let address = simulator.listen("127.0.0.1:0").await.unwrap();
+    write_configuration(&folder, &format!("connect = \"{address}\""));
+    let _gateway = served(&folder, &simulator).await;
+    assert_eq!(simulator.connections(), 1);
+
+    authority.issue("127.0.0.1").write(&folder, "gateway");
+    let anew = async {
+        while simulator.connections() < 2 || simulator.sending() == 0 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(LIMIT, anew).await.expect("connected anew");
+    // Once, not again and again.
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(simulator.connections(), 2);
 }
 
 #[tokio::test]

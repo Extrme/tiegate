@@ -18,7 +18,7 @@ use std::time::Duration;
 use clap::Parser;
 use gw_core::config::{self, Config, Endpoint, Security};
 use tase2_client::point::{Flags, Number, PointKind, Validity};
-use tase2_client::tls::Tls;
+use tase2_client::tls::{Material, Tls};
 use tase2_mms::variable::ObjectName;
 use tase2_sim::{Description, Simulator};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -137,8 +137,15 @@ async fn run(arguments: Arguments) -> Result<(), String> {
     let files = (&arguments.certificate, &arguments.key, &arguments.ca);
     match (&partner.security, files) {
         (Security::Tls { .. }, (Some(certificate), Some(key), Some(ca))) => {
+            let material = Material {
+                certificate: certificate.clone(),
+                key: key.clone(),
+                ca: ca.clone(),
+                crl: None,
+                partner_name: None,
+            };
             let handshake = partner.limits.connect_timeout;
-            let tls = Tls::load(certificate, key, ca, handshake).map_err(|e| e.to_string())?;
+            let tls = Tls::load(material, handshake).map_err(|error| error.to_string())?;
             simulator = simulator.with_tls(tls);
         }
         (Security::Tls { .. }, _) => {

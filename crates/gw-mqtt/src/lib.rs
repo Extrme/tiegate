@@ -13,4 +13,4 @@ pub mod topic;
 pub use buffer::{Buffer, BufferError, Discarded, Kind, Record, Stored};
 pub use encoding::{Encoding, Json, Message};
 pub use link::{Closed, Delivery, Error, Link, Receipt, Rumqtt, Settings};
-pub use publisher::Publisher;
+pub use publisher::{Options, Publisher};

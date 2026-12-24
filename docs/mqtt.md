@@ -28,9 +28,13 @@ Within a name, `%`, `/`, `+`, `#` and NUL are written as `%25`, `%2F`, `%2B`,
   gateway that stops says it itself; if the broker does not confirm that in
   time, the gateway drops the connection and leaves it to the last will.
 - On every connection the gateway sends the status, then the latest of every
-  point, since the broker may have lost what it retained, then what waits in the
-  buffer, oldest first. What was there before the connection has `"hist": true`
-  and is not retained, so it never stands in place of what is newer.
+  point, since the broker may have lost what it retained. What changes from
+  then on follows at once and is retained.
+- Beside that the gateway replays what was in the buffer before the connection,
+  oldest first and at most 1,000 messages a second (a setting). It has
+  `"hist": true` and is not retained, so it never stands in place of what is
+  newer. A reader takes it as the record of what happened, not as how things
+  are now.
 - A message the broker refuses, by its rights or because it is too large for
   it, is counted and logged as an error. It stays in the buffer and is sent
   again on the next connection, until the room is needed for others.
@@ -62,9 +66,9 @@ gateway's user alone.
   killed loses what was not yet written; one that is stopped writes it first.
 - A record that was sent but not confirmed, or confirmed just before the
   gateway ended, is sent again, with the same `seq`.
-- While the broker takes less than arrives, a change waits behind all that is
-  older. Should the buffer overflow even so, the retained value of a point may
-  stay old until it changes again or the gateway reconnects.
+- Should the buffer overflow while the broker is there but takes less than
+  happens now, the retained value of a point may stay old until it changes
+  again or the gateway reconnects.
 
 ### Rights at the broker
 
@@ -106,7 +110,7 @@ topic write tase2/v1/#
 | `rx` | When the gateway received the value |
 | `av` | Why the value stands or does not: `WAITING` (none has arrived since the gateway started), `CURRENT`, `DISCONNECTED`, `NOT_AT_PARTNER` |
 | `since` | Since when `av` is so, by the gateway's clock |
-| `seq` | The number of the state the message carries, over all points and restarts. The same state sent again has the same number |
+| `seq` | The number of the state the message carries, over all points, partners and restarts, as long as the buffer file is kept. The same state sent again has the same number, so a reader drops what it has seen by `seq` alone |
 | `hist` | `true` for a message that is sent late, from the buffer |
 
 `src`, `tq`, `nv` and `rx` are `null` while no value has arrived. Such a

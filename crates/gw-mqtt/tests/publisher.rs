@@ -3,7 +3,8 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +13,10 @@ use std::time::Duration;
 use gw_core::image::ProcessImage;
 use gw_core::point::PointId;
 use gw_core::status::{ConnectionState, PartnerStatus};
-use gw_mqtt::{Buffer, Closed, Delivery, Json, Link, Message, Publisher, Receipt};
+use gw_mqtt::{Buffer, Closed, Delivery, Json, Link, Message, Options, Publisher, Receipt};
 use serde_json::Value as JsonValue;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use common::*;
 
@@ -106,6 +107,10 @@ async fn setup(test: &str) -> Setup {
 }
 
 async fn setup_with(path: &Path, limit: u64, broker: Broker) -> Setup {
+    setup_replaying(path, limit, broker, Options::default()).await
+}
+
+async fn setup_replaying(path: &Path, limit: u64, broker: Broker, options: Options) -> Setup {
     let foreign = PointId::new("other", "D", "x");
     let image = ProcessImage::new([point("a"), point("b"), foreign]);
     let status = PartnerStatus::new("centre");
@@ -119,7 +124,9 @@ async fn setup_with(path: &Path, limit: u64, broker: Broker) -> Setup {
         closed: Arc::clone(&closed),
     };
     let buffer = Arc::new(Buffer::open(path, limit).unwrap());
-    let publisher = Publisher::start(&image, &status, link, Arc::new(Json), Arc::clone(&buffer));
+    let encoding = Arc::new(Json);
+    let records = Arc::clone(&buffer);
+    let publisher = Publisher::start(&image, &status, link, encoding, records, options);
     // Every point is taken in before the test goes on.
     settle().await;
     Setup {
@@ -286,6 +293,78 @@ async fn old_state_changes_never_stand_in_place_of_newer_ones() {
     for seen in retained {
         assert_eq!(seen.payload["av"], "DISCONNECTED", "{seen:?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_happens_now_goes_ahead_of_the_replay_which_is_limited() {
+    let options = Options {
+        replay_per_second: NonZeroU32::new(10).unwrap(),
+    };
+    let path = file("replay");
+    let mut setup = setup_replaying(&path, 1_000_000, Broker::default(), options).await;
+    for number in 0..100_u8 {
+        setup.image.apply([switch("a", number % 4)]);
+    }
+    settle().await;
+    setup.connection.send_replace(Some(1));
+    // Status, the two points and the first of the replay.
+    let seen = setup.take(4).await;
+    assert!(!seen[3].retained, "{seen:?}");
+
+    setup.image.apply([switch("b", 1)]);
+    let started = Instant::now();
+    let mut late = 0;
+    loop {
+        let next = setup.next().await;
+        if next.retained {
+            assert_eq!(next.brief(), ("centre/D/b", Some(1.0), true));
+            break;
+        }
+        late += 1;
+    }
+    // It did not wait for the replay, which takes ten seconds.
+    assert!(late <= 2, "{late}");
+    assert!(started.elapsed() < Duration::from_millis(500));
+
+    let started = Instant::now();
+    let rest = setup.rest().await;
+    assert_eq!(late + rest.len(), 99);
+    assert!(rest.iter().all(|seen| !seen.retained), "{rest:?}");
+    let took = started.elapsed() - Duration::from_secs(1);
+    assert!(
+        took > Duration::from_secs(9) && took < Duration::from_secs(11),
+        "{took:?}"
+    );
+    assert_eq!(setup.waiting(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_sent_twice_is_known_by_its_number() {
+    let broker = Broker {
+        loses_points: true,
+        ..Broker::default()
+    };
+    let mut setup = setup_with(&file("twice"), 1_000_000, broker).await;
+    setup.image.apply([switch("a", 1), switch("b", 2)]);
+    settle().await;
+    setup.image.apply([switch("a", 3)]);
+    settle().await;
+    let mut seen = Vec::new();
+    for connection in 1..=3 {
+        setup.connection.send_replace(Some(connection));
+        seen.extend(setup.rest().await);
+    }
+    // Three connections tell the same three states, and nothing else.
+    let mut states = BTreeMap::new();
+    for seen in seen.iter().filter(|seen| seen.topic != "centre/$status") {
+        let state = (seen.topic.clone(), seen.payload["v"].as_i64());
+        assert_eq!(
+            *states.entry(seen.number()).or_insert(state.clone()),
+            state,
+            "one number for two states"
+        );
+    }
+    assert_eq!(states.len(), 3, "{states:?}");
 }
 
 #[tokio::test(start_paused = true)]

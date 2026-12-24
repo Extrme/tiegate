@@ -58,7 +58,10 @@ pub struct Status {
     pub errors: Errors,
 }
 
-/// The status of one partner. Clones write and show the same one.
+/// The status of one partner. Clones write and show the same one. Whoever runs
+/// the client of a partner sets [`ConnectionState::Disconnected`] when that
+/// client ends for whatever reason: a follower cannot tell while a clone is
+/// still around.
 #[derive(Debug, Clone)]
 pub struct PartnerStatus {
     partner: Arc<str>,

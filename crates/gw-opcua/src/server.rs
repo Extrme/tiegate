@@ -251,7 +251,17 @@ impl Server {
         let manager = Arc::clone(&self.manager);
         let subscriptions = Arc::clone(self.handle.subscriptions());
         let name = partner.clone();
+        let before = self.status_feeds.remove(&partner);
+        if let Some(before) = &before {
+            before.abort();
+        }
         let feed = tokio::spawn(async move {
+            // It may be writing still: once it has ended, ours is written again.
+            if let Some(before) = before {
+                let _ = before.await;
+                let mut space = manager.address_space().write();
+                diagnostics::publish(&mut space, &subscriptions, index, &name, None, &shown);
+            }
             while changes.changed().await.is_ok() {
                 let status = changes.borrow_and_update().clone();
                 let mut space = manager.address_space().write();
@@ -259,10 +269,14 @@ impl Server {
                 diagnostics::publish(&mut space, &subscriptions, index, &name, before, &status);
                 shown = status;
             }
+            error!(
+                partner = name,
+                "nobody keeps the status of this partner any more"
+            );
+            let mut space = manager.address_space().write();
+            diagnostics::abandoned(&mut space, &subscriptions, index, &name, &shown);
         });
-        if let Some(before) = self.status_feeds.insert(partner, feed) {
-            before.abort();
-        }
+        self.status_feeds.insert(partner, feed);
     }
 
     /// Ends the server. Once this returns, the port is free.

@@ -120,5 +120,36 @@ async fn the_state_of_a_partner_connection_is_seen_as_it_changes() {
     assert_eq!(got.value, Some(Variant::UInt64(1)));
     let got = read(&session, node("BadMessages")).await;
     assert_eq!(got.value, Some(Variant::UInt64(0)));
+
+    // Back to what it was at the start, and then twice within one sampling
+    // interval: without a source time nothing is held back.
+    status.change(|status| status.state = ConnectionState::Connecting);
+    expect("CONNECTING").await;
+    for state in [ConnectionState::Sync, ConnectionState::Active] {
+        status.change(|status| status.state = state);
+        expect(state.name()).await;
+    }
+    let got = read(&session, state.clone()).await;
+    assert_eq!(got.source_timestamp, None);
+
+    // The client of the partner is made anew: what the old one says no longer
+    // counts.
+    let anew = PartnerStatus::new("centre");
+    anew.change(|status| status.state = ConnectionState::Locked);
+    status.change(|status| status.state = ConnectionState::Sync);
+    server.diagnostics(&anew);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    status.change(|status| status.state = ConnectionState::Active);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let got = read(&session, state.clone()).await;
+    assert_eq!(text(&got), "LOCKED");
+
+    // Nobody keeps the status any more: it must not look as if all were well.
+    anew.change(|status| status.state = ConnectionState::Active);
+    drop(anew);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let got = read(&session, state).await;
+    assert_eq!(text(&got), "ACTIVE");
+    assert_eq!(got.status, Some(StatusCode::BadNoCommunication));
     server.stop().await;
 }

@@ -76,12 +76,12 @@ pub(crate) fn add(space: &mut AddressSpace, index: u16, partner: &str) {
         space.add_folder(&parent, name, partner, &NodeId::objects_folder_id());
     }
     let folder = NodeId::new(index, format!("{}/{FOLDER}", escape(partner)));
-    space.add_folder(
-        &folder,
-        QualifiedName::new(index, "Status"),
-        "Status",
-        &parent,
-    );
+    if space.node_exists(&folder) {
+        return;
+    }
+    // By browse path, too, no point must be taken for it.
+    let name = QualifiedName::new(index, FOLDER);
+    space.add_folder(&folder, name, "Status", &parent);
     for (name, data_type, _) in fields(&Status::default()) {
         let id = node(index, partner, name);
         space.add_variables(vec![variable(&id, name, data_type)], &folder);
@@ -99,19 +99,45 @@ pub(crate) fn publish(
     after: &Status,
 ) {
     let before = before.map(fields);
-    let mut changes: Vec<(DataValue, NodeId)> = Vec::new();
+    let mut changes = Vec::new();
     for (field, (name, _, held)) in fields(after).into_iter().enumerate() {
         if before.as_ref().is_some_and(|was| was[field].2 == held) {
             continue;
         }
-        let node = node(index, partner, name);
-        let Some(NodeType::Variable(variable)) = space.find_mut(&node) else {
-            continue;
-        };
-        let value = value(held);
-        variable.set_data_value(value.clone());
-        changes.push((value, node));
+        changes.push((value(held), node(index, partner, name)));
     }
+    write(space, subscriptions, changes);
+}
+
+/// Nobody writes the status any more: what the nodes hold, `last`, is kept and
+/// marked as not to be relied on.
+pub(crate) fn abandoned(
+    space: &mut AddressSpace,
+    subscriptions: &SubscriptionCache,
+    index: u16,
+    partner: &str,
+    last: &Status,
+) {
+    let changes = fields(last).into_iter().map(|(name, _, held)| {
+        let status = StatusCode::BadNoCommunication;
+        let value = data_value(held, status, None, DateTime::now());
+        (value, node(index, partner, name))
+    });
+    write(space, subscriptions, changes.collect());
+}
+
+fn write(
+    space: &mut AddressSpace,
+    subscriptions: &SubscriptionCache,
+    mut changes: Vec<(DataValue, NodeId)>,
+) {
+    changes.retain(|(value, node)| {
+        let Some(NodeType::Variable(variable)) = space.find_mut(node) else {
+            return false;
+        };
+        variable.set_data_value(value.clone());
+        true
+    });
     let changes = changes.iter();
     subscriptions
         .notify_data_change(changes.map(|(value, node)| (value.clone(), node, AttributeId::Value)));

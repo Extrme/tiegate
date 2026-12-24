@@ -160,7 +160,11 @@ have such an identifier):
 
 Nothing known yet reads as `Bad_WaitingForInitialData`. The values carry no
 source time. States that follow each other faster than they are read are not
-all seen: the latest counts.
+all seen: the latest counts. The folder is `%status` by browse path and
+`Status` by display name.
+
+If whatever writes the status is gone, the nodes keep their last values with
+`Bad_NoCommunication`.
 
 The TASE.2 client fills these in once it exists (T-26, T-31); until then
 `gatewayd` starts no OPC UA server and nothing writes them.

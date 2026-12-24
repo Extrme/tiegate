@@ -93,6 +93,8 @@ impl Simulator {
                 match listener.accept().await {
                     Ok((stream, from)) => {
                         info!(%from, "a client has connected");
+                        // Small reports must not wait for one another.
+                        let _ = stream.set_nodelay(true);
                         connections.spawn(accepted(Arc::clone(&shared), stream));
                     }
                     Err(error) => {
@@ -113,7 +115,10 @@ impl Simulator {
         self.spawn(async move {
             loop {
                 match TcpStream::connect(address.as_str()).await {
-                    Ok(stream) => calling(Arc::clone(&shared), stream).await,
+                    Ok(stream) => {
+                        let _ = stream.set_nodelay(true);
+                        calling(Arc::clone(&shared), stream).await;
+                    }
                     Err(error) => debug!(%error, %address, "the client does not answer"),
                 }
                 sleep(CALL_AGAIN).await;
@@ -171,6 +176,11 @@ impl Simulator {
     /// How many transfer sets send.
     pub fn sending(&self) -> usize {
         self.shared.model().sending()
+    }
+
+    /// Changes that were never reported because too many waited.
+    pub fn lost_changes(&self) -> u64 {
+        self.shared.model().lost
     }
 
     /// Ends every connection that there is, without a word.
@@ -272,6 +282,11 @@ where
                     }
                     _ => return,
                 };
+                // A client that does not keep to what was agreed is cut off.
+                if message.len() > max_message {
+                    warn!(bytes = message.len(), max_message, "a message is too large");
+                    return;
+                }
                 let Some(answer) = answer(shared, held.session, max_message, &message) else {
                     continue;
                 };

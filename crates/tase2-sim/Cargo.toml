@@ -14,7 +14,6 @@ tase2-ber.workspace = true
 tase2-client.workspace = true
 tase2-mms.workspace = true
 tase2-osi.workspace = true
-thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "rt-multi-thread", "signal"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt", "std"] }

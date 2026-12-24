@@ -2,7 +2,7 @@
 //! defined and, for each association, the transfer sets and what waits to be
 //! reported.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,7 +28,7 @@ const REPORT_VARIABLES: [&str; 3] = tase2_client::data_sets::REPORT_VARIABLES;
 /// How many DS transfer sets each association finds.
 const TRANSFER_SETS: usize = 64;
 /// Changes that may wait to be reported on one transfer set; the oldest go
-/// first.
+/// first, and are counted.
 const WAITING: usize = 100_000;
 /// What a message takes besides its values.
 const ENVELOPE: usize = 512;
@@ -40,6 +40,7 @@ const NONE_SUCH: ServiceError = ServiceError { class: 7, code: 2 };
 /// Data access errors.
 const DENIED: DataAccessError = DataAccessError(3);
 const NON_EXISTENT: DataAccessError = DataAccessError(10);
+const INVALID: DataAccessError = DataAccessError(11);
 
 /// What the partner is.
 #[derive(Debug, Clone)]
@@ -109,13 +110,15 @@ struct Sending {
     /// Sends the whole set this often.
     interval: Option<Duration>,
     integrity: Option<Duration>,
+    /// Asked to report what changes.
+    on_change: bool,
     /// How long changes are collected.
     buffer: Duration,
     /// Every change is sent, not only the latest value of a point.
     all_changes: bool,
     next_interval: Option<Instant>,
     next_integrity: Option<Instant>,
-    changes: Vec<Change>,
+    changes: VecDeque<Change>,
     /// Where the latest change of a point is, while only the latest counts.
     latest: HashMap<ObjectName, usize>,
     /// When the changes are to be sent.
@@ -123,7 +126,8 @@ struct Sending {
 }
 
 impl Sending {
-    fn take_up(&mut self, change: Change, now: Instant) {
+    /// `false` if an older change had to make room.
+    fn take_up(&mut self, change: Change, now: Instant) -> bool {
         if !self.all_changes {
             if let Some(waiting) = self
                 .latest
@@ -131,16 +135,18 @@ impl Sending {
                 .and_then(|&at| self.changes.get_mut(at))
             {
                 *waiting = change;
-                return;
+                return true;
             }
             self.latest.insert(change.point.clone(), self.changes.len());
         }
-        if self.changes.len() >= WAITING {
-            self.changes.remove(0);
+        let full = self.changes.len() >= WAITING;
+        if full {
+            self.changes.pop_front();
             self.latest.clear();
         }
-        self.changes.push(change);
+        self.changes.push_back(change);
         self.due.get_or_insert(now + self.buffer);
+        !full
     }
 
     fn next(&self) -> Option<Instant> {
@@ -174,6 +180,8 @@ pub(crate) struct Model {
     data_sets: BTreeMap<(String, String), Vec<ObjectName>>,
     sessions: BTreeMap<u64, Session>,
     opened: u64,
+    /// Changes that were never reported because too many waited.
+    pub(crate) lost: u64,
 }
 
 fn seconds_since_epoch() -> i64 {
@@ -205,19 +213,62 @@ fn place(name: &ObjectName) -> (&str, &str) {
     }
 }
 
-/// The text of a structure member, if it is one.
-fn text(data: Option<&Data>) -> Option<&str> {
-    match data {
-        Some(Data::VisibleString(text)) => Some(text),
-        _ => None,
-    }
+/// The fields of a DS transfer set as they are written.
+struct Written<'a> {
+    domain: &'a str,
+    data_set: &'a str,
+    interval: Duration,
+    buffer: Duration,
+    integrity: Duration,
+    conditions: [bool; 3],
+    by_exception: bool,
+    all_changes: bool,
+    enabled: bool,
 }
 
-fn duration(data: Option<&Data>) -> Duration {
-    match data {
-        Some(Data::Integer(seconds)) => Duration::from_secs(u64::try_from(*seconds).unwrap_or(0)),
-        _ => Duration::ZERO,
-    }
+/// `None` unless `value` is all 13 fields, each of its type.
+fn written(value: &Data) -> Option<Written<'_>> {
+    let Data::Structure(fields) = value else {
+        return None;
+    };
+    let [
+        Data::Structure(name),
+        Data::Integer(_start),
+        Data::Integer(interval),
+        Data::Integer(_time_limit),
+        Data::Integer(buffer),
+        Data::Integer(integrity),
+        Data::BitString(conditions),
+        Data::Boolean(_block),
+        Data::Boolean(_critical),
+        Data::Boolean(by_exception),
+        Data::Boolean(all_changes),
+        Data::Boolean(enabled),
+        Data::Integer(_event),
+    ] = fields.as_slice()
+    else {
+        return None;
+    };
+    let [
+        Data::Integer(_scope),
+        Data::VisibleString(domain),
+        Data::VisibleString(data_set),
+    ] = name.as_slice()
+    else {
+        return None;
+    };
+    let seconds = |seconds: &i64| u64::try_from(*seconds).ok().map(Duration::from_secs);
+    Some(Written {
+        domain,
+        data_set,
+        interval: seconds(interval)?,
+        buffer: seconds(buffer)?,
+        integrity: seconds(integrity)?,
+        conditions: (conditions.len() == 5).then(|| [0, 1, 2].map(|bit| conditions.get(bit)))?,
+        by_exception: *by_exception,
+        all_changes: *all_changes,
+        enabled: *enabled,
+    })
 }
 
 impl Model {
@@ -246,6 +297,7 @@ impl Model {
             data_sets: BTreeMap::new(),
             sessions: BTreeMap::new(),
             opened: 0,
+            lost: 0,
         }
     }
 
@@ -272,12 +324,14 @@ impl Model {
         for session in self.sessions.values_mut() {
             let sets = session.sets.iter_mut();
             for sending in sets.filter_map(|(_, sending)| sending.as_mut()) {
-                if sending.points.contains(name) {
+                if sending.on_change && sending.points.contains(name) {
                     let change = Change {
                         point: name.clone(),
                         value: value.clone(),
                     };
-                    sending.take_up(change, now);
+                    if !sending.take_up(change, now) {
+                        self.lost += 1;
+                    }
                     session.wake.notify_one();
                 }
             }
@@ -321,6 +375,10 @@ impl Model {
         if let Some(point) = self.points.get(name) {
             return Ok(self.value(point));
         }
+        // Nothing here is known to one association only.
+        if matches!(name, ObjectName::Association(_)) {
+            return Err(NON_EXISTENT);
+        }
         let (domain, item) = place(name);
         let ours = domain == self.description.domain;
         match item {
@@ -361,36 +419,28 @@ impl Model {
             .collect())
     }
 
-    /// Writes a transfer set; nothing else can be written.
+    /// Writes a transfer set; nothing else can be written. All its fields have
+    /// to be there, a set that sends is stopped before it is set up anew, and
+    /// only reporting by exception is offered.
     pub(crate) fn write(&mut self, session: u64, name: &ObjectName, value: &Data) -> WriteResult {
         let (domain, item) = place(name);
         if domain != self.description.domain {
             return Err(DENIED);
         }
-        let Data::Structure(fields) = value else {
-            return Err(DENIED);
-        };
-        let field = |at: usize| fields.get(at);
-        let enabled = matches!(field(11), Some(Data::Boolean(true)));
-        let sending = if enabled {
-            let Some(Data::Structure(data_set)) = field(0) else {
-                return Err(DENIED);
-            };
-            let (Some(of), Some(list)) = (text(data_set.get(1)), text(data_set.get(2))) else {
-                return Err(DENIED);
-            };
-            let members = self.data_sets.get(&(of.to_owned(), list.to_owned()));
-            let members = members.ok_or(NON_EXISTENT)?.clone();
-            let has = |bit| match field(6) {
-                Some(Data::BitString(bits)) => bit < bits.len() && bits.get(bit),
-                _ => false,
-            };
+        let written = written(value).ok_or(INVALID)?;
+        let sending = if written.enabled {
+            if !written.by_exception {
+                return Err(INVALID);
+            }
+            let key = (written.domain.to_owned(), written.data_set.to_owned());
+            let members = self.data_sets.get(&key).ok_or(NON_EXISTENT)?.clone();
+            let [interval, integrity, on_change] = written.conditions;
             let every = |period: Duration, asked| (asked && !period.is_zero()).then_some(period);
-            let interval = every(duration(field(2)), has(0));
-            let integrity = every(duration(field(5)), has(1));
+            let interval = every(written.interval, interval);
+            let integrity = every(written.integrity, integrity);
             let now = Instant::now();
             Some(Sending {
-                data_set: ObjectName::domain(of, list),
+                data_set: ObjectName::domain(written.domain, written.data_set),
                 points: members
                     .iter()
                     .filter(|member| self.points.contains_key(member))
@@ -399,11 +449,12 @@ impl Model {
                 members,
                 interval,
                 integrity,
-                buffer: duration(field(4)),
-                all_changes: matches!(field(10), Some(Data::Boolean(true))),
+                on_change,
+                buffer: written.buffer,
+                all_changes: written.all_changes,
                 next_interval: interval.map(|every| now + every),
                 next_integrity: integrity.map(|every| now + every),
-                changes: Vec::new(),
+                changes: VecDeque::new(),
                 latest: HashMap::new(),
                 due: None,
             })
@@ -413,6 +464,9 @@ impl Model {
         let session = self.sessions.get_mut(&session).ok_or(DENIED)?;
         let mut sets = session.sets.iter_mut();
         let (_, set) = sets.find(|(set, _)| set == item).ok_or(NON_EXISTENT)?;
+        if sending.is_some() && set.is_some() {
+            return Err(DENIED);
+        }
         *set = sending;
         session.wake.notify_one();
         Ok(())
@@ -423,6 +477,9 @@ impl Model {
         name: &ObjectName,
         members: Vec<ObjectName>,
     ) -> Result<(), ServiceError> {
+        if matches!(name, ObjectName::Association(_)) {
+            return Err(UNDEFINED);
+        }
         let (domain, item) = place(name);
         let key = (domain.to_owned(), item.to_owned());
         if self.data_sets.contains_key(&key) {
@@ -447,12 +504,24 @@ impl Model {
         for name in names {
             let (domain, item) = place(name);
             let key = (domain.to_owned(), item.to_owned());
-            if self.data_sets.remove(&key).is_some() {
-                count.matched += 1;
+            if !self.data_sets.contains_key(&key) {
+                continue;
+            }
+            count.matched += 1;
+            // One that is being sent stays. **Unverified:** that partners do so.
+            if !self.sends(name) {
+                self.data_sets.remove(&key);
                 count.deleted += 1;
             }
         }
         count
+    }
+
+    /// Whether a transfer set sends the data set.
+    fn sends(&self, data_set: &ObjectName) -> bool {
+        let sets = self.sessions.values().flat_map(|session| &session.sets);
+        sets.filter_map(|(_, sending)| sending.as_ref())
+            .any(|sending| sending.data_set == *data_set)
     }
 
     fn domains(&self) -> BTreeSet<&str> {
@@ -507,7 +576,9 @@ impl Model {
             .min()
     }
 
-    /// The reports that are due, each small enough for `max_message`.
+    /// The reports that are due. Those of changes are kept within
+    /// `max_message`; one of a whole data set is as large as the client made
+    /// the set.
     pub(crate) fn reports(&mut self, session: u64, max_message: usize) -> Vec<InformationReport> {
         let now = Instant::now();
         let room = max_message.saturating_sub(ENVELOPE);
@@ -517,11 +588,17 @@ impl Model {
         };
         for (set, sending) in &mut held.sets {
             let Some(sending) = sending else { continue };
-            if sending.due.is_some_and(|due| due <= now) {
+            let whole = [sending.next_integrity, sending.next_interval]
+                .into_iter()
+                .flatten()
+                .any(|due| due <= now);
+            // A whole set shows the newest values: the changes that still wait
+            // go first, or an older one would follow it.
+            if whole || sending.due.is_some_and(|due| due <= now) {
                 sending.due = None;
                 sending.latest.clear();
                 let changes = std::mem::take(&mut sending.changes);
-                self.changed(set, sending, changes, room, &mut reports);
+                self.changed(set, sending, changes.into(), room, &mut reports);
             }
             // Integrity first: where both are due, it says more.
             for (due, every, bit) in [

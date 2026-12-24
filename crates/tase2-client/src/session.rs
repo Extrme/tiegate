@@ -2,12 +2,13 @@
 //! again when it fails. A partner with the wrong table ID or version is left
 //! alone until a person releases the connection.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::io;
 use std::time::Duration;
 
 use tase2_mms::MmsError;
-use tase2_mms::connection::{self, Connection, Options};
+use tase2_mms::connection::{self, Connection, Handle, Options};
 use tase2_mms::initiate::Limits;
 use tase2_mms::link;
 use tase2_mms::variable::ObjectName;
@@ -19,6 +20,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tracing::{info, warn};
 
 use crate::check::{CheckError, Checked, Expected, Refusal, check};
+use crate::data_sets::{DataSet, DataSetError, Prefix, set_up};
 
 /// Events that may wait to be read before the session waits for its reader.
 const EVENTS: usize = 64;
@@ -40,10 +42,12 @@ pub struct Settings {
     pub expected: Expected,
     /// The points of the mapping.
     pub points: Vec<ObjectName>,
+    /// What the names of our data sets begin with.
+    pub prefix: Prefix,
     pub association: AssociationConfig,
     pub limits: Limits,
     pub options: Options,
-    /// For everything from the open stream to the end of the checks.
+    /// For everything from the open stream until the data is set up.
     pub setup_timeout: Duration,
     /// The wait after a failed attempt or a lost connection.
     pub retry: Duration,
@@ -54,6 +58,8 @@ pub enum State {
     Disconnected,
     Connecting,
     CheckingTable,
+    /// Setting up data sets and transfer sets.
+    TransferSets,
     Active,
     /// Refused for good until a person releases it.
     Locked,
@@ -63,6 +69,8 @@ pub enum State {
 pub enum Event {
     State(State),
     Checked(Checked),
+    /// The data sets now on the partner's server.
+    DataSets(Vec<DataSet>),
     /// Raised once, when the connection is locked.
     Alarm(Refusal),
     /// An attempt failed or a connection ended; it will be tried again.
@@ -89,6 +97,13 @@ impl Session {
 /// Nobody reads the events any more.
 struct Stopped;
 
+/// A connection that is set up.
+struct Open {
+    connection: Connection,
+    checked: Checked,
+    data_sets: Vec<DataSet>,
+}
+
 struct Driver<T> {
     transport: T,
     settings: Settings,
@@ -100,16 +115,37 @@ struct Driver<T> {
 enum Attempt {
     #[error("layer=TCP {0}")]
     Open(#[from] io::Error),
-    #[error("the checks did not end in time")]
+    #[error("the setup did not end in time")]
     Slow,
     #[error(transparent)]
     Check(#[from] CheckError),
+    #[error(transparent)]
+    DataSets(#[from] DataSetError),
 }
 
 impl From<MmsError> for Attempt {
     fn from(error: MmsError) -> Self {
         Attempt::Check(error.into())
     }
+}
+
+/// Everything between the open association and the first data.
+async fn prepare(
+    handle: &Handle,
+    settings: &Settings,
+    events: &mpsc::Sender<Event>,
+) -> Result<(Checked, Vec<DataSet>), Attempt> {
+    let checked = check(handle, &settings.expected, &settings.points).await?;
+    let _ = events.try_send(Event::State(State::TransferSets));
+    let missing: HashSet<&ObjectName> = checked.missing.iter().collect();
+    let points = settings.points.iter();
+    let listed: Vec<ObjectName> = points
+        .filter(|point| !missing.contains(point))
+        .cloned()
+        .collect();
+    let domain = &settings.expected.domain;
+    let data_sets = set_up(handle, domain, &settings.prefix, &listed).await?;
+    Ok((checked, data_sets))
 }
 
 /// Says goodbye and sees to it that the association is gone before anything
@@ -145,8 +181,8 @@ impl<T: Transport> Driver<T> {
         }
     }
 
-    /// Connects and checks.
-    async fn attempt(&mut self) -> Result<Result<(Connection, Checked), Attempt>, Stopped> {
+    /// Connects, checks and sets up.
+    async fn attempt(&mut self) -> Result<Result<Open, Attempt>, Stopped> {
         self.tell(Event::State(State::Connecting)).await?;
         let stream = match Self::unless_stopped(&self.events, self.transport.open()).await? {
             Ok(stream) => stream,
@@ -169,14 +205,18 @@ impl<T: Transport> Driver<T> {
         // A reader that is slow is not the partner's fault; this does not wait
         // for it.
         let _ = events.try_send(Event::State(State::CheckingTable));
-        let checking = check(&connection.handle, &settings.expected, &settings.points);
-        let checked = timeout_at(deadline, checking);
-        let checked = match Self::unless_stopped(events, checked).await? {
-            Ok(checked) => checked.map_err(Attempt::from),
+        let preparing = prepare(&connection.handle, settings, events);
+        let preparing = timeout_at(deadline, preparing);
+        let prepared = match Self::unless_stopped(events, preparing).await? {
+            Ok(prepared) => prepared,
             Err(_) => Err(Attempt::Slow),
         };
-        match checked {
-            Ok(checked) => Ok(Ok((connection, checked))),
+        match prepared {
+            Ok((checked, data_sets)) => Ok(Ok(Open {
+                connection,
+                checked,
+                data_sets,
+            })),
             Err(error) => {
                 // The verdict stands; how the goodbye goes does not change it.
                 let closing = close(connection, settings.setup_timeout);
@@ -187,7 +227,12 @@ impl<T: Transport> Driver<T> {
     }
 
     /// Holds an open connection until it ends.
-    async fn hold(&mut self, connection: Connection, checked: Checked) -> Result<(), Stopped> {
+    async fn hold(&mut self, open: Open) -> Result<(), Stopped> {
+        let Open {
+            connection,
+            checked,
+            data_sets,
+        } = open;
         let partner = self.settings.partner.clone();
         if !checked.missing.is_empty() {
             let count = checked.missing.len();
@@ -198,6 +243,7 @@ impl<T: Transport> Driver<T> {
             warn!(%partner, ?blocks, "the partner does not list blocks the client needs");
         }
         self.tell(Event::Checked(checked)).await?;
+        self.tell(Event::DataSets(data_sets)).await?;
         self.tell(Event::State(State::Active)).await?;
         let Connection {
             handle,
@@ -250,7 +296,7 @@ impl<T: Transport> Driver<T> {
     async fn run(mut self) -> Result<(), Stopped> {
         loop {
             match self.attempt().await? {
-                Ok((connection, checked)) => self.hold(connection, checked).await?,
+                Ok(open) => self.hold(open).await?,
                 Err(Attempt::Check(CheckError::Refused(refusal))) => {
                     self.locked(refusal).await?;
                     continue;

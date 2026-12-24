@@ -14,6 +14,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use tase2_client::data_sets::Prefix;
 use tase2_osi::association::OsiAddress;
 
 use crate::point::PointId;
@@ -39,6 +40,8 @@ pub struct Partner {
     pub bilateral_table_id: String,
     /// The partner's domain that holds the ID of the bilateral table.
     pub domain: String,
+    /// What the names of our data sets on the partner's server begin with.
+    pub data_set_prefix: Prefix,
     /// Who opens the TCP connection; it does not say who is the client.
     pub endpoint: Endpoint,
     pub local: OsiAddress,

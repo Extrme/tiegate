@@ -49,7 +49,7 @@ async fn checked(session: &mut Session) -> Checked {
             Event::Checked(checked) => return checked,
             Event::Alarm(refusal) => panic!("{refusal}"),
             Event::Failed(reason) => panic!("{reason}"),
-            Event::State(_) => {}
+            Event::State(_) | Event::DataSets(_) => {}
         }
     }
 }
@@ -62,7 +62,7 @@ async fn a_partner_that_is_the_expected_one_is_connected() {
     assert_eq!(found.table_id, TABLE);
     assert!(found.missing.is_empty(), "{:?}", found.missing);
     assert!(found.missing_blocks().is_empty());
-    assert_eq!(next(&mut session).await, Event::State(State::Active));
+    until(&mut session, &Event::State(State::Active)).await;
     assert_eq!(an_hour_of(&mut session).await, []);
     assert_eq!(peer.connections(), 1);
 }
@@ -189,7 +189,7 @@ async fn missing_points_are_named_and_the_others_used() {
             ObjectName::Vmd("serverWide".into()),
         ]
     );
-    assert_eq!(next(&mut session).await, Event::State(State::Active));
+    until(&mut session, &Event::State(State::Active)).await;
 }
 
 #[tokio::test(start_paused = true)]

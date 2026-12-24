@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tase2_ber::Oid;
+use tase2_client::data_sets::Prefix;
 use tase2_osi::association::OsiAddress;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -287,6 +288,15 @@ fn partner(
                 None
             }
         });
+    let data_set_prefix = match document.string(&mut table, "data_set_prefix") {
+        Some((value, text)) => Prefix::new(text).unwrap_or_else(|| {
+            let message = "data_set_prefix is 3 to 16 letters, digits and _, \
+                           beginning with a letter";
+            document.wrong(&table, value, message);
+            Prefix::default()
+        }),
+        None => Prefix::default(),
+    };
     let endpoint = endpoint(document, &mut table);
     let local = address(document, &mut table, "local");
     let remote = address(document, &mut table, "remote");
@@ -299,6 +309,7 @@ fn partner(
         version: version?,
         bilateral_table_id: bilateral_table_id?,
         domain: domain?,
+        data_set_prefix,
         endpoint: endpoint?,
         local,
         remote,

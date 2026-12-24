@@ -75,6 +75,7 @@ name = "south"
 tase2_version = "2000-08"
 bilateral_table_id = "TABLE_2"
 domain = "PARTNER_2"
+data_set_prefix = "Second_"
 connect = "south.invalid:102"
 insecure_without_tls = true
 "#;
@@ -124,6 +125,9 @@ insecure_without_tls = true
         Endpoint::Connect("south.invalid:102".into())
     );
     assert_eq!(south.security, Security::Plain);
+    assert_eq!(south.domain, "PARTNER_2");
+    assert_eq!(south.data_set_prefix.as_str(), "Second_");
+    assert_eq!(north.data_set_prefix.as_str(), "TieGate_");
 
     let ids: Vec<_> = config.points.iter().map(|p| (&p.id, p.kind)).collect();
     assert_eq!(
@@ -388,4 +392,15 @@ fn what_is_not_there_is_said() {
 
     let missing = config::load(Path::new("no/such/gateway.toml")).unwrap_err();
     assert_eq!(missing.len(), 1);
+}
+
+#[test]
+fn a_prefix_that_would_take_in_data_sets_of_others_is_refused() {
+    let points = "partner,domain,name,type\nnorth,D,a,real\n";
+    for prefix in ["", "T", "1abc"] {
+        let setting = format!("{PLAIN_PARTNER}data_set_prefix = \"{prefix}\"\n");
+        let found = problems("prefix", &setting, points);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].2.contains("data_set_prefix"), "{found:#?}");
+    }
 }

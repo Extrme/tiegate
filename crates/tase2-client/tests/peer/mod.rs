@@ -1,12 +1,13 @@
 //! A partner as far as the client needs one in its own tests. It answers over
 //! a pipe, and can be told what it holds. All names and values are invented.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tase2_client::check::{Expected, Version};
+use tase2_client::data_sets::Prefix;
 use tase2_client::session::{Settings, Transport};
 use tase2_mms::ServiceError;
 use tase2_mms::connection::Options;
@@ -14,10 +15,15 @@ use tase2_mms::data::Data;
 use tase2_mms::identify::Identity;
 use tase2_mms::initiate::Limits;
 use tase2_mms::link::{self, Link};
-use tase2_mms::name_list::{NameListPart, Scope, name_list_response, parse_name_list_request};
+use tase2_mms::name_list::{
+    NameClass, NameListPart, Scope, name_list_response, parse_name_list_request,
+};
 use tase2_mms::pdu::{Pdu, Service};
 use tase2_mms::variable::{
     AccessResult, DataAccessError, ObjectName, Variables, parse_read_request, read_response,
+};
+use tase2_mms::variable_list::{
+    DeleteCount, define_response, delete_response, parse_define_request, parse_delete_request,
 };
 use tase2_osi::association::{Association, AssociationConfig, Received};
 use tokio::io::DuplexStream;
@@ -31,6 +37,10 @@ pub struct Holds {
     pub variables: HashMap<ObjectName, Data>,
     /// The names it lists, per scope; a domain that is not here is unknown.
     pub lists: HashMap<Option<String>, Vec<String>>,
+    /// Its data sets, by domain and name.
+    pub data_sets: BTreeMap<(String, String), Vec<ObjectName>>,
+    /// Data sets it refuses to delete.
+    pub kept: Vec<String>,
     /// Whether it answers requests at all.
     pub silent: bool,
     /// Ends the association after this many requests.
@@ -73,6 +83,8 @@ impl Default for Holds {
         Self {
             variables,
             lists,
+            data_sets: BTreeMap::new(),
+            kept: Vec::new(),
             silent: false,
             drop_after: None,
             mute: false,
@@ -139,13 +151,60 @@ impl Peer {
         if let Some(error) = holds.refuses_names {
             return Err(error);
         }
-        match holds.lists.get(&domain) {
+        let names: Option<Vec<String>> = if request.class == NameClass::VariableLists {
+            let in_domain = holds
+                .data_sets
+                .keys()
+                .filter(|(of, _)| domain.as_ref() == Some(of));
+            Some(in_domain.map(|(_, name)| name.clone()).collect())
+        } else {
+            holds.lists.get(&domain).cloned()
+        };
+        match names {
             Some(names) => Ok(name_list_response(&NameListPart {
-                names: names.clone(),
+                names,
                 more_follows: false,
             })),
             None => Err(ServiceError { class: 7, code: 2 }),
         }
+    }
+
+    fn define(&self, service: &Service) -> Result<Service, ServiceError> {
+        let (name, members) = parse_define_request(service).unwrap();
+        let ObjectName::Domain { domain, item } = name else {
+            panic!("a data set outside a domain");
+        };
+        let mut holds = self.holds.lock().unwrap();
+        let key = (domain, item);
+        if holds.data_sets.contains_key(&key) {
+            return Err(ServiceError { class: 2, code: 5 });
+        }
+        holds.data_sets.insert(key, members);
+        Ok(define_response())
+    }
+
+    fn delete(&self, service: &Service) -> Service {
+        let names = parse_delete_request(service).unwrap();
+        let mut holds = self.holds.lock().unwrap();
+        let mut count = DeleteCount {
+            matched: 0,
+            deleted: 0,
+        };
+        for name in names {
+            let ObjectName::Domain { domain, item } = name else {
+                panic!("a data set outside a domain");
+            };
+            let kept = holds.kept.contains(&item);
+            let key = (domain, item);
+            if holds.data_sets.contains_key(&key) {
+                count.matched += 1;
+                if !kept {
+                    holds.data_sets.remove(&key);
+                    count.deleted += 1;
+                }
+            }
+        }
+        delete_response(count)
     }
 
     async fn serve(self, mut link: Link<DuplexStream>) {
@@ -183,6 +242,8 @@ impl Peer {
                     }
                     let answer = match service.number {
                         1 => self.names(&service),
+                        11 => self.define(&service),
+                        13 => Ok(self.delete(&service)),
                         2 => Ok(Identity {
                             vendor: "test".into(),
                             model: "test".into(),
@@ -258,6 +319,7 @@ pub fn settings() -> Settings {
         partner: "test".into(),
         expected: expected(),
         points: points(),
+        prefix: Prefix::default(),
         association: AssociationConfig::default(),
         limits: Limits::default(),
         options: Options::default(),

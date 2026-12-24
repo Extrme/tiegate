@@ -323,7 +323,7 @@ fn certificates(sources: &Sources) -> Family {
 }
 
 /// What the partners' timestamps and our own clock are like.
-fn clocks(sources: &Sources) -> [Family; 6] {
+fn clocks(sources: &Sources) -> [Family; 7] {
     let mut implausible = Family::new(
         "tiegate_partner_time_implausible",
         "gauge",
@@ -363,15 +363,30 @@ fn clocks(sources: &Sources) -> [Family; 6] {
         "gauge",
         "Since the NTP server last answered",
     );
+    // There from the start, also for a server that never answers.
+    let mut unanswered = Family::new(
+        "tiegate_clock_unanswered_total",
+        "counter",
+        "Questions to the NTP server that got no usable answer",
+    );
     if let Some(clock) = &sources.clock {
         let own = *clock.borrow();
+        unanswered.add(&[], own.unanswered);
         if let (Some(micros), Some(answered)) = (own.offset_us, own.answered) {
             own_offset.add(&[], micros as f64 / 1_000_000.0);
             own_off.add(&[], u8::from(own.off));
             age.add(&[], answered.elapsed().as_secs_f64());
         }
     }
-    [implausible, offset, future, own_offset, own_off, age]
+    [
+        implausible,
+        offset,
+        future,
+        own_offset,
+        own_off,
+        age,
+        unanswered,
+    ]
 }
 
 /// Everything, as one page.

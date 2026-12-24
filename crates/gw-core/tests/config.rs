@@ -564,6 +564,29 @@ fn the_ntp_server_is_asked_on_its_port_unless_said_otherwise() {
         let tolerance = config.partners[0].limits.time_tolerance;
         assert_eq!(tolerance, Duration::from_secs(60));
     }
+
+    for (number, written) in [
+        "",
+        ":123",
+        "time.example:",
+        "time.example:0",
+        "time.example:99999",
+        "ntp://time.example",
+        "time example",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let outputs = format!("[clock]\nntp_server = \"{written}\"\n");
+        let files = [
+            ("gateway.toml", with_outputs(&outputs)),
+            ("points.csv", ONE_POINT.to_owned()),
+        ];
+        let files = files.each_ref().map(|(name, text)| (*name, text.as_str()));
+        let folder = folder(&format!("clock-wrong-{number}"), &files);
+        let refused = config::load(&folder.join("gateway.toml"));
+        assert!(refused.is_err(), "{written}");
+    }
 }
 
 #[test]

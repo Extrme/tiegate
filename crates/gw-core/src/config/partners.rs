@@ -384,7 +384,7 @@ fn partner(
 
 /// Whether `text` is an address, or a host name with a port, that one can
 /// connect to.
-fn connectable(text: &str) -> bool {
+pub(super) fn connectable(text: &str) -> bool {
     if let Ok(address) = text.parse::<SocketAddr>() {
         return address.port() > 0;
     }

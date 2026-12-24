@@ -179,7 +179,7 @@ impl Feed {
     /// What the values of a report say about the partner's clock. Only looks:
     /// no time is changed.
     fn judge(&mut self, updates: &[PointUpdate]) {
-        let judgement = self.judge.judge(updates);
+        let judgement = self.judge.judge(updates, self.active);
         let was = self.status.get().time_implausible;
         self.status.change(|status| {
             status.time_offset_ms = judgement.offset_ms.or(status.time_offset_ms);
@@ -302,10 +302,7 @@ impl Feed {
                     .into_iter()
                     .filter_map(|update| self.update(update, now))
                     .collect();
-                // What is told during the setup may have waited for its end.
-                if self.active {
-                    self.judge(&updates);
-                }
+                self.judge(&updates);
                 let refused = count - updates.len() + self.image.apply(updates);
                 if refused > 0 {
                     let partner = &self.partner;

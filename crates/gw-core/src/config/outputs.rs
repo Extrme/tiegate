@@ -7,7 +7,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::partners::{Document, Table, pem};
+use super::partners::{Document, Table, connectable, pem};
 use super::{Capture, Clock, Mqtt, OpcUa};
 
 const OPC_UA_PORT: u16 = 4840;
@@ -128,14 +128,15 @@ pub(super) fn clock(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) ->
     let mut table = document.table(top, "clock", value)?;
     let server = document.required(&mut table, "ntp_server");
     let server = server.map(|(value, server)| {
-        if server.is_empty() || server.contains(char::is_whitespace) {
+        let asked = with_port(server);
+        if !connectable(&asked) {
             document.wrong(
                 &table,
                 value,
                 "ntp_server is a host, with a port or without",
             );
         }
-        with_port(server)
+        asked
     });
     let offset = document.number(&mut table, "max_offset_ms", 10..=3_600_000, 1_000);
     let every = document.number(&mut table, "poll_s", 1..=86_400, 64);

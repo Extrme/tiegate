@@ -58,23 +58,38 @@ fn field(packet: &[u8; PACKET], at: usize) -> u64 {
     bytes.fold(0, |value, byte| (value << 8) | u64::from(*byte))
 }
 
-/// How far our clock is ahead of the server's, in microseconds, from its
-/// answer to the question asked at `sent`, which arrived at `received`.
-pub fn offset(reply: &[u8], sent: Timestamp, received: Timestamp) -> Result<i64, NtpError> {
+/// One answer of the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sample {
+    /// How far our clock is ahead of the server's, in microseconds.
+    pub offset_us: i64,
+    /// How long question and answer were under way together. The offset is
+    /// wrong by half of it at most, if one way was slower than the other.
+    pub delay_us: u64,
+}
+
+/// Microseconds of a span in the units of NTP, 2^-32 s.
+fn micros(span: i128) -> i128 {
+    (span * 1_000_000) >> 32
+}
+
+/// What the answer says to the question asked at `sent`, which arrived at
+/// `received`.
+pub fn offset(reply: &[u8], sent: Timestamp, received: Timestamp) -> Result<Sample, NtpError> {
     let packet: &[u8; PACKET] = reply.first_chunk().ok_or(NtpError::Short(reply.len()))?;
     let [first, stratum, ..] = *packet;
     if first & 0x07 != MODE_SERVER {
         return Err(NtpError::NotAServer);
-    }
-    // Stratum 0 is the "kiss of death": go away.
-    if stratum == 0 {
-        return Err(NtpError::Refused);
     }
     let (asked, arrived) = (stamp(sent), stamp(received));
     // What we sent as our time comes back: an answer to another question, or
     // one made up without seeing ours, does not have it.
     if field(packet, 24) != asked {
         return Err(NtpError::NotOurs);
+    }
+    // Stratum 0 is the "kiss of death": go away.
+    if stratum == 0 {
+        return Err(NtpError::Refused);
     }
     let (taken, answered) = (field(packet, 32), field(packet, 40));
     if first >> 6 == LEAP_UNKNOWN || stratum > 15 || answered == 0 {
@@ -84,12 +99,17 @@ pub fn offset(reply: &[u8], sent: Timestamp, received: Timestamp) -> Result<i64,
     let there = i128::from(taken.wrapping_sub(asked) as i64);
     let back = i128::from(answered.wrapping_sub(arrived) as i64);
     let server_ahead = (there + back) / 2;
-    let micros = (-server_ahead * 1_000_000) >> 32;
-    Ok(i64::try_from(micros).unwrap_or(i64::MAX))
+    // The whole way less the time the server took over it.
+    let whole = i128::from(arrived.wrapping_sub(asked) as i64);
+    let held = i128::from(answered.wrapping_sub(taken) as i64);
+    Ok(Sample {
+        offset_us: i64::try_from(micros(-server_ahead)).unwrap_or(i64::MAX),
+        delay_us: u64::try_from(micros(whole - held)).unwrap_or(0),
+    })
 }
 
 /// Asks `server`, a host and port, and waits `wait` at most.
-pub async fn ask(server: &str, wait: Duration) -> Result<i64, NtpError> {
+pub async fn ask(server: &str, wait: Duration) -> Result<Sample, NtpError> {
     let exchange = async {
         let address = lookup_host(server).await?.next();
         let address = address.ok_or_else(|| {
@@ -106,9 +126,15 @@ pub async fn ask(server: &str, wait: Duration) -> Result<i64, NtpError> {
         socket.send(&request(sent)).await?;
         // Extensions are cut off.
         let mut reply = [0; PACKET + 20];
-        let length = socket.recv(&mut reply).await?;
-        let reply = reply.get(..length).unwrap_or_default();
-        offset(reply, sent, SystemTime::now())
+        loop {
+            let length = socket.recv(&mut reply).await?;
+            let heard = reply.get(..length).unwrap_or_default();
+            match offset(heard, sent, SystemTime::now()) {
+                // Not the answer to our question: that may still come.
+                Err(NtpError::Short(_) | NtpError::NotAServer | NtpError::NotOurs) => {}
+                said => break said,
+            }
+        }
     };
     timeout(wait, exchange)
         .await
@@ -116,7 +142,7 @@ pub async fn ask(server: &str, wait: Duration) -> Result<i64, NtpError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use proptest::prelude::*;
 
     use super::*;
@@ -151,7 +177,12 @@ mod tests {
         // The server is two seconds ahead and there is no way to it.
         reply[32..40].copy_from_slice(&[0x83, 0xaa, 0x7e, 0x83, 0x80, 0, 0, 0]);
         reply[40..48].copy_from_slice(&[0x83, 0xaa, 0x7e, 0x83, 0x80, 0, 0, 0]);
-        assert_eq!(offset(&reply, sent, sent).unwrap(), -2_000_000);
+        let found = offset(&reply, sent, sent).unwrap();
+        assert_eq!((found.offset_us, found.delay_us), (-2_000_000, 0));
+        // The same answer half a second after the question.
+        let late = sent + Duration::from_millis(500);
+        let found = offset(&reply, sent, late).unwrap();
+        assert_eq!((found.offset_us, found.delay_us), (-1_750_000, 500_000));
     }
 
     #[test]
@@ -184,7 +215,7 @@ mod tests {
         let theirs = wrap + Duration::from_secs(1);
         let question = request(ours);
         let reply = answer(&question, theirs, theirs);
-        assert_eq!(offset(&reply, ours, ours).unwrap(), -2_000_000);
+        assert_eq!(offset(&reply, ours, ours).unwrap().offset_us, -2_000_000);
     }
 
     proptest! {
@@ -201,7 +232,9 @@ mod tests {
             let question = request(at(start));
             let reply = answer(&question, server(start + way), server(start + way));
             let found = offset(&reply, at(start), at(start + 2 * way)).unwrap();
-            prop_assert!((found + ahead * 1_000).abs() <= 2, "{found} for {ahead}");
+            let apart = found.offset_us + ahead * 1_000;
+            prop_assert!(apart.abs() <= 2, "{found:?} for {ahead}");
+            prop_assert!(found.delay_us.abs_diff(2_000 * way) <= 2, "{found:?} for {way}");
         }
     }
 
@@ -215,10 +248,12 @@ mod tests {
             assert_eq!(length, PACKET);
             let ahead = SystemTime::now() + Duration::from_secs(30);
             let reply = answer(&question, ahead, ahead);
+            // Noise ahead of the answer does not end the question.
+            server.send_to(&[0; PACKET], from).await.unwrap();
             server.send_to(&reply, from).await.unwrap();
         };
         let (found, ()) = tokio::join!(ask(&address, Duration::from_secs(10)), answering);
-        let found = found.unwrap();
+        let found = found.unwrap().offset_us;
         assert!((-31_000_000..-29_000_000).contains(&found), "{found}");
 
         let silent = ask(&address, Duration::from_millis(100)).await;

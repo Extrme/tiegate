@@ -166,7 +166,8 @@ async fn a_clock_that_is_off_raises_an_alarm() {
         let data = PointData {
             value: Number::Real(f32::from(value)),
             flags: Some(Flags::default()),
-            time: Some(SystemTime::now() - Duration::from_secs(300)),
+            // Each its own, also where times are written to the second.
+            time: Some(SystemTime::now() - Duration::from_secs(303 - u64::from(value))),
             counter: None,
         };
         assert!(simulator.set_data(&point, data));

@@ -16,6 +16,34 @@ points = "points.example.csv"
 [queues]
 state_changes = 10000
 
+# The outputs of `gatewayd run`. Leave a table out to do without that output;
+# take the comment signs away once the files are there. A partner with the wrong
+# table ID or version stays locked until a person sends the process SIGHUP,
+# which releases all locked partners.
+
+# The OPC UA server, read-only. `host` is what clients reach it by. A client's
+# certificate is first refused and kept in pki/rejected: move it to pki/trusted
+# to let it in (docs/opcua.md).
+# [opcua]
+# host = "gateway.example"
+# listen = "0.0.0.0:4840"              # the default
+# pki = "pki"                          # the default
+# users = ["certs/operator.der"]       # who may log in
+
+# The MQTT broker, over TLS with a client certificate (docs/mqtt.md). Changes
+# wait in the buffer while the broker is away.
+# [mqtt]
+# host = "broker.example"
+# port = 8883                          # the default
+# client_id = "tiegate"                # the default; "-" and the partner are added
+# ca = "certs/broker-ca.pem"
+# certificate = "certs/mqtt.pem"
+# key = "certs/mqtt.key"
+# buffer = "buffer.redb"               # the default
+# buffer_limit_mb = 512                # for each partner; the default
+# replay_per_second = 1000             # what was missed; the default
+# replay_unanswered = 16               # the default
+
 [[partner]]
 name = "north"
 tase2_version = "2000-08"              # or "1996-08"

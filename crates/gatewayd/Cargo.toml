@@ -10,6 +10,28 @@ publish.workspace = true
 [dependencies]
 clap.workspace = true
 gw-core = { path = "../gw-core" }
+gw-mqtt = { path = "../gw-mqtt" }
+gw-opcua = { path = "../gw-opcua" }
+tase2-client.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt", "std"] }
+
+[dev-dependencies]
+# The clients are for tests only.
+async-opcua = { workspace = true, features = ["client"] }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rumqttc = { package = "rumqttc-next", version = "=0.35.0" }
+serde_json = "1"
+tase2-mms.workspace = true
+tase2-sim = { path = "../tase2-sim" }
+
+# The load generator, run on request.
+[[test]]
+name = "load"
+harness = false
+test = false
 
 [lints]
 workspace = true

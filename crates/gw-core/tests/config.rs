@@ -419,6 +419,75 @@ fn the_example_configuration_is_in_order() {
     assert_eq!(config.points.len(), 3);
 }
 
+/// A gateway with one partner and one point; `outputs` are the tables of the
+/// outputs.
+fn with_outputs(outputs: &str) -> String {
+    format!(
+        "points = \"points.csv\"\n\
+         [[partner]]\n\
+         name = \"north\"\n\
+         tase2_version = \"2000-08\"\n\
+         bilateral_table_id = \"TABLE_1\"\n\
+         domain = \"PARTNER_1\"\n\
+         connect = \"192.0.2.10:102\"\n\
+         insecure_without_tls = true\n\
+         {outputs}"
+    )
+}
+
+const ONE_POINT: &str = "partner,domain,name,type\nnorth,D,voltage,real\n";
+
+#[test]
+fn the_outputs_are_read_with_their_defaults() {
+    let outputs = "[opcua]\nhost = \"gateway.example\"\nusers = [\"cert.pem\"]\n\
+                   [mqtt]\nhost = \"broker.example\"\nca = \"cert.pem\"\n\
+                   certificate = \"cert.pem\"\nkey = \"key.pem\"\n";
+    let folder = folder(
+        "outputs",
+        &[
+            ("gateway.toml", &with_outputs(outputs)),
+            ("points.csv", ONE_POINT),
+            ("cert.pem", CERTIFICATE),
+            ("key.pem", KEY),
+        ],
+    );
+    let config = config::load(&folder.join("gateway.toml")).unwrap();
+    let opcua = config.opcua.unwrap();
+    assert_eq!(opcua.listen, "0.0.0.0:4840".parse().unwrap());
+    assert_eq!(opcua.pki, folder.join("pki"));
+    assert_eq!(opcua.users, [folder.join("cert.pem")]);
+    let mqtt = config.mqtt.unwrap();
+    assert_eq!((mqtt.port, mqtt.client_id.as_str()), (8883, "tiegate"));
+    assert_eq!(mqtt.buffer, folder.join("buffer.redb"));
+    assert_eq!(mqtt.buffer_limit, 512 * 1024 * 1024);
+    assert_eq!(mqtt.replay_per_second.get(), 1_000);
+    assert_eq!(mqtt.replay_unanswered.get(), 16);
+}
+
+#[test]
+fn mistakes_in_the_outputs_are_all_reported() {
+    let outputs = "[opcua]\nhost = \"::1\"\nlisten = \"nowhere\"\n\
+                   users = [\"nobody.der\"]\n\
+                   [mqtt]\nport = 0\nca = \"cert.pem\"\ncertificate = \"key.pem\"\n\
+                   key = \"nothing.pem\"\npasword = \"x\"\n";
+    let found = problems("outputs-wrong", &with_outputs(outputs), ONE_POINT);
+    let messages: Vec<_> = found.iter().map(|(_, _, m)| m.as_str()).collect();
+    for expected in [
+        "opcua: listen must be",
+        "opcua: host is a name or an IPv4 address",
+        "opcua: users: ",
+        "mqtt: host is missing",
+        "mqtt: port must be",
+        "mqtt: certificate: ",
+        "mqtt: key: the file cannot be read",
+        "mqtt: unknown key pasword",
+    ] {
+        let said = messages.iter().any(|m| m.starts_with(expected));
+        assert!(said, "{expected}: {messages:#?}");
+    }
+    assert_eq!(messages.len(), 8, "{messages:#?}");
+}
+
 #[test]
 fn what_is_not_there_is_said() {
     let found = problems("empty", "", "");

@@ -1,0 +1,314 @@
+//! `run`: connects the partners to the process image and the image to the
+//! outputs, until asked to end. A part that ends before that ends the whole
+//! process with an error, so that whatever watches over it starts it anew.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gw_core::config::{Config, Endpoint, Mqtt, OpcUa, Partner, Security};
+use gw_core::feed::{self, Feed};
+use gw_core::image::ProcessImage;
+use gw_core::status::PartnerStatus;
+use gw_mqtt::{Buffer, Encoding, Json, Options, Publisher, Rumqtt};
+use tase2_client::session::{self, Event, Session, State};
+use tase2_client::transport::{Dial, Listen};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
+use tracing::{error, info, warn};
+
+/// What ending a session takes beyond its waits for the partner.
+const MARGIN: Duration = Duration::from_secs(5);
+/// How often the outputs are asked whether they still work.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// How the stream to a partner is opened.
+enum Way {
+    Dial(Dial),
+    Listen(Listen),
+}
+
+/// Finds what is wrong with a partner before anything is started.
+async fn way(partner: &Partner) -> Result<Way, String> {
+    let name = &partner.name;
+    if partner.security != Security::Plain {
+        return Err(format!(
+            "partner {name}: TASE.2 over TLS is not built yet (T-59)"
+        ));
+    }
+    Ok(match &partner.endpoint {
+        Endpoint::Connect(address) => Way::Dial(Dial {
+            address: address.clone(),
+            timeout: partner.limits.connect_timeout,
+        }),
+        Endpoint::Listen(address) => {
+            let listener = TcpListener::bind(address)
+                .await
+                .map_err(|error| format!("partner {name}: cannot listen at {address}: {error}"))?;
+            Way::Listen(Listen::new(listener))
+        }
+    })
+}
+
+/// Feeds the image from the session until it ends; told to end, it asks the
+/// session to stop and takes in what it still tells.
+async fn follow(
+    mut session: Session,
+    mut feed: Feed,
+    mut ending: watch::Receiver<bool>,
+    partner: String,
+    // How long the session may take to stop.
+    patience: Duration,
+) {
+    let mut release = release_requests();
+    let mut deadline = None;
+    loop {
+        let out_of_time = async {
+            match deadline {
+                Some(deadline) => sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            event = session.events.recv() => {
+                let Some(event) = event else { break };
+                if event == Event::State(State::Locked) {
+                    warn!(partner, "locked until a person releases it (SIGHUP)");
+                }
+                feed.take(event);
+            }
+            () = release.next() => session.release(),
+            _ = ending.changed(), if deadline.is_none() => {
+                deadline = Some(Instant::now() + patience);
+                session.stop();
+            }
+            () = out_of_time => {
+                warn!(partner, "the session did not stop in time");
+                break;
+            }
+        }
+    }
+    // Nothing of the partner stands from here on.
+    drop(feed);
+    let Session { events, task, .. } = session;
+    drop(events);
+    match timeout(MARGIN, task).await {
+        Ok(Ok(Some(left))) => warn!(partner, %left, "not all was taken back from the partner"),
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => error!(partner, %error, "the session failed"),
+        Err(_) => warn!(partner, "the session did not end in time"),
+    }
+}
+
+/// A person releases a locked connection with SIGHUP.
+struct Release {
+    #[cfg(unix)]
+    signal: Option<tokio::signal::unix::Signal>,
+}
+
+fn release_requests() -> Release {
+    Release {
+        #[cfg(unix)]
+        signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok(),
+    }
+}
+
+impl Release {
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        if let Some(signal) = &mut self.signal
+            && signal.recv().await.is_some()
+        {
+            info!("asked to release locked connections");
+            return;
+        }
+        std::future::pending().await
+    }
+}
+
+/// Resolves when the process is asked to end.
+async fn asked_to_end() {
+    let interrupted = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let terminated = async {
+            match signal(SignalKind::terminate()) {
+                Ok(mut signal) => {
+                    signal.recv().await;
+                }
+                Err(_) => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = interrupted => {}
+            () = terminated => {}
+        }
+    }
+    #[cfg(not(unix))]
+    interrupted.await;
+}
+
+async fn serve_opcua(
+    settings: &OpcUa,
+    config: &Config,
+    image: &Arc<ProcessImage>,
+) -> Result<gw_opcua::Server, String> {
+    let settings = gw_opcua::Settings {
+        listen: settings.listen,
+        host: settings.host.clone(),
+        pki: settings.pki.clone(),
+        users: settings.users.clone(),
+    };
+    let server = gw_opcua::Server::start(settings, &config.points).await;
+    let mut server = server.map_err(|error| format!("OPC UA: {error}"))?;
+    server.follow(image.subscribe("opcua", config.state_change_limit));
+    info!(address = %server.address(), "OPC UA server listens");
+    Ok(server)
+}
+
+fn publish(
+    settings: &Mqtt,
+    state_changes: usize,
+    buffer: &Arc<Buffer>,
+    image: &Arc<ProcessImage>,
+    status: &PartnerStatus,
+) -> Result<Publisher, String> {
+    let link = gw_mqtt::Settings {
+        host: settings.host.clone(),
+        port: settings.port,
+        client_id: settings.client_id.clone(),
+        ca: settings.ca.clone(),
+        certificate: settings.certificate.clone(),
+        key: settings.key.clone(),
+    };
+    let partner = status.partner();
+    let link = Rumqtt::connect(&link, partner, Json.offline(partner))
+        .map_err(|error| format!("MQTT: {error}"))?;
+    let options = Options {
+        replay_per_second: settings.replay_per_second,
+        replay_unanswered: settings.replay_unanswered,
+        state_changes,
+    };
+    let encoding = Arc::new(Json);
+    let buffer = Arc::clone(buffer);
+    Ok(Publisher::start(
+        image, status, link, encoding, buffer, options,
+    ))
+}
+
+pub(crate) async fn run(config: Config) -> Result<(), String> {
+    if config.opcua.is_none() && config.mqtt.is_none() {
+        warn!("neither [opcua] nor [mqtt] is configured: values are only received");
+    }
+    let mut ways = Vec::new();
+    for partner in &config.partners {
+        ways.push(way(partner).await?);
+    }
+    let ids = config.points.iter().map(|point| point.id.clone());
+    let image = ProcessImage::new(ids);
+    let buffer = match &config.mqtt {
+        Some(mqtt) => {
+            let buffer = Buffer::open(&mqtt.buffer, mqtt.buffer_limit);
+            Some(Arc::new(buffer.map_err(|error| error.to_string())?))
+        }
+        None => None,
+    };
+    let mut server = match &config.opcua {
+        Some(opcua) => Some(serve_opcua(opcua, &config, &image).await?),
+        None => None,
+    };
+
+    // The outputs follow before the partners bring anything.
+    let statuses: Vec<PartnerStatus> = config
+        .partners
+        .iter()
+        .map(|partner| PartnerStatus::new(&partner.name))
+        .collect();
+    let mut publishers = Vec::new();
+    for status in &statuses {
+        if let Some(server) = &mut server {
+            server.diagnostics(status);
+        }
+        if let (Some(mqtt), Some(buffer)) = (&config.mqtt, &buffer) {
+            let limit = config.state_change_limit;
+            publishers.push(publish(mqtt, limit, buffer, &image, status)?);
+        }
+    }
+
+    let (end, ending) = watch::channel(false);
+    let mut partners = JoinSet::new();
+    for ((partner, status), way) in config.partners.iter().zip(statuses).zip(ways) {
+        let settings = feed::settings(partner, &config.points);
+        let session = match way {
+            Way::Dial(dial) => session::start(dial, settings),
+            Way::Listen(listen) => session::start(listen, settings),
+        };
+        let feed = Feed::new(&config.points, Arc::clone(&image), status);
+        let name = partner.name.clone();
+        // It stops the reports, removes the data sets and says goodbye.
+        let patience = partner.limits.setup_timeout * 3 + MARGIN;
+        let ending = ending.clone();
+        partners.spawn(async move {
+            follow(session, feed, ending, name.clone(), patience).await;
+            name
+        });
+    }
+    info!(
+        partners = partners.len(),
+        points = config.points.len(),
+        "running"
+    );
+
+    let asked = asked_to_end();
+    tokio::pin!(asked);
+    let mut look = interval(LOOK);
+    look.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let failed = loop {
+        tokio::select! {
+            () = &mut asked => break None,
+            Some(ended) = partners.join_next() => break Some(match ended {
+                Ok(name) => format!("partner {name}: its session has ended"),
+                Err(error) => format!("a partner has failed: {error}"),
+            }),
+            _ = look.tick() => {
+                if server.as_ref().is_some_and(|server| !server.is_running()) {
+                    break Some("the OPC UA server has failed".to_owned());
+                }
+                if !publishers.iter().all(Publisher::is_running) {
+                    break Some("an MQTT publisher has failed".to_owned());
+                }
+            }
+        }
+    };
+    info!("ending");
+    // Asked a second time, it does not wait for anybody.
+    tokio::spawn(async {
+        asked_to_end().await;
+        warn!("asked again: ending at once");
+        std::process::exit(1);
+    });
+
+    // The partners first, so that what they reported until then reaches the
+    // outputs. What the broker has not taken by the end stays in the buffer.
+    let _ = end.send(true);
+    while let Some(ended) = partners.join_next().await {
+        if let Err(error) = ended {
+            error!(%error, "a partner has failed");
+        }
+    }
+    let mut leaving = JoinSet::new();
+    for publisher in publishers {
+        leaving.spawn(publisher.stop());
+    }
+    leaving.join_all().await;
+    if let Some(server) = server {
+        server.stop().await;
+    }
+    failed.map_or(Ok(()), Err)
+}

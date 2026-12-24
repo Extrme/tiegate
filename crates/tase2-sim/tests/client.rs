@@ -4,12 +4,15 @@
 
 mod common;
 
-use common::{LIMIT, active, next, point, points, setup, until};
+use std::time::Duration;
+
+use common::{LIMIT, active, dial, next, point, points, setup, until};
 use tase2_client::point::{Number, PointData, Validity};
 use tase2_client::reports::{Cause, Update};
 use tase2_client::session::{Event, State};
 use tase2_mms::variable::ObjectName;
-use tokio::time::timeout;
+use tokio::net::TcpListener;
+use tokio::time::{sleep, timeout};
 
 fn mixed() -> Vec<String> {
     let mut list = points("real", 3, "real");
@@ -25,6 +28,69 @@ const AT_ONCE: &str = "[partner.reports]\nbuffer_time_s = 0\n";
 fn of<'a>(updates: &'a [Update], name: &ObjectName) -> Vec<&'a PointData> {
     let ours = updates.iter().filter(|update| update.point == *name);
     ours.map(|update| &update.data).collect()
+}
+
+/// Also what waits behind a full queue of events, which dropping the session
+/// would lose.
+#[tokio::test]
+async fn a_session_asked_to_stop_tells_every_change_and_then_ends() {
+    const CHANGES: u8 = 60;
+    let more = format!("connect = \"127.0.0.1:102\"\n{AT_ONCE}");
+    let setup = setup("stop", &more, &mixed());
+    let (simulator, mut session, _) = setup.dialling().await;
+    active(&mut session).await;
+
+    let states: Vec<u8> = (0..CHANGES).map(|change| 2 - change % 2).collect();
+    for &state in &states {
+        assert!(simulator.set(&point("switch0"), Number::State(state)));
+        // A report of its own, most of the time.
+        sleep(Duration::from_millis(3)).await;
+    }
+    sleep(Duration::from_millis(200)).await;
+    session.stop();
+
+    let mut told = Vec::new();
+    let mut last = None;
+    while let Some(event) = timeout(LIMIT, session.events.recv())
+        .await
+        .expect("in time")
+    {
+        match event {
+            Event::Updates(updates) => {
+                let values = of(&updates, &point("switch0"));
+                told.extend(values.iter().map(|data| data.value));
+            }
+            Event::State(state) => last = Some(state),
+            Event::Failed(reason) => panic!("{reason}"),
+            Event::Lost(reports) => panic!("{reports} reports lost"),
+            _ => {}
+        }
+    }
+    let states: Vec<_> = states.into_iter().map(Number::State).collect();
+    assert_eq!(told, states);
+    assert_eq!(last, Some(State::Disconnected));
+    assert_eq!(simulator.sending(), 0);
+}
+
+/// Between two attempts, too.
+#[tokio::test]
+async fn a_session_without_a_partner_stops_when_asked() {
+    let more = format!("connect = \"127.0.0.1:102\"\n{AT_ONCE}");
+    let setup = setup("stop-waiting", &more, &mixed());
+    // Nobody listens there.
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = free.local_addr().unwrap();
+    drop(free);
+    let mut session = dial(address, setup.settings());
+    next(&mut session, |event| {
+        matches!(event, Event::Failed(_)).then_some(())
+    })
+    .await;
+    session.stop();
+    let ended = async { while session.events.recv().await.is_some() {} };
+    timeout(Duration::from_millis(500), ended)
+        .await
+        .expect("at once");
 }
 
 #[tokio::test]

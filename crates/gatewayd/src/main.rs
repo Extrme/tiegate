@@ -1,6 +1,8 @@
 //! The TieGate gateway binary.
 #![forbid(unsafe_code)]
 
+mod run;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -30,9 +32,6 @@ enum Command {
         config: PathBuf,
     },
 }
-
-/// Exit code of a start that has nothing to start yet.
-const NOT_BUILT: u8 = 3;
 
 /// The one way to a configuration, for checking and for starting alike: what
 /// is rejected here is never run.
@@ -70,8 +69,21 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Run { .. } => {
-            eprintln!("connecting to partners is not built yet");
-            ExitCode::from(NOT_BUILT)
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .init();
+            let done = tokio::runtime::Runtime::new()
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| runtime.block_on(run::run(config)));
+            match done {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(reason) => {
+                    eprintln!("error: {reason}");
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }

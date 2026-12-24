@@ -1,7 +1,8 @@
 //! The binary itself: what `check` rejects, `run` refuses too.
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// A folder of its own for one test, with the files given.
 fn folder(test: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -44,10 +45,22 @@ fn a_good_configuration_passes_and_is_warned_about() {
     assert!(check.status.success(), "{errors}");
     assert!(out.contains("1 partner(s), 1 point(s)"), "{out}");
     // Without TLS every start says so.
-    for output in [check.clone(), gatewayd("run", &folder)] {
-        let errors = String::from_utf8_lossy(&output.stderr);
-        assert!(errors.contains("without TLS"), "{errors}");
-    }
+    assert!(errors.contains("without TLS"), "{errors}");
+    let mut run = Command::new(env!("CARGO_BIN_EXE_gatewayd"))
+        .args(["run", "--config"])
+        .arg(folder.join("gateway.toml"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It runs on until it is ended, which the line that says so is read before.
+    let lines = BufReader::new(run.stderr.take().unwrap()).lines();
+    let warned = lines
+        .map_while(Result::ok)
+        .take_while(|line| !line.contains("running"))
+        .any(|line| line.contains("without TLS"));
+    run.kill().unwrap();
+    run.wait().unwrap();
+    assert!(warned);
 }
 
 #[test]

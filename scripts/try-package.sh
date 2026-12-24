@@ -12,7 +12,8 @@ apt-get install -y "$(realpath "$1")"
 
 cd /etc/tiegate
 certificate() {
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+    # RSA: an OPC UA user's certificate has to be.
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
         -subj "/CN=$1" -keyout "$1.key" -out "$1.pem"
     openssl x509 -in "$1.pem" -outform der -out "$1.der"
     chgrp tiegate "$1.key"

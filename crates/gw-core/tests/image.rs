@@ -365,3 +365,19 @@ async fn a_subscription_ends_with_the_image() {
     drop(image);
     assert_eq!(waiting.await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn what_was_published_in_one_step_is_taken_in_one() {
+    let points = [point("a", 1), point("a", 2)];
+    let image = ProcessImage::new(points.clone());
+    let mut subscription = image.subscribe("test", 10);
+    assert_eq!(subscription.recv_all().await.unwrap().len(), 2);
+    image.apply(points.clone().map(|point| update(point, 1)));
+    image.disconnected("a");
+    // Both steps, each whole: the values gave way to the loss.
+    let states = subscription.recv_all().await.unwrap();
+    let lost = |state: &PointState| state.availability == Availability::Disconnected;
+    assert!(states.len() == 2 && states.iter().all(lost));
+    drop(image);
+    assert_eq!(subscription.recv_all().await, None);
+}

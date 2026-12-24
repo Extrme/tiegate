@@ -4,13 +4,23 @@
 use std::collections::HashSet;
 
 use gw_core::config::{Point, PointKind};
+use gw_core::image::PointState;
 use gw_core::point::PointId;
-use opcua::nodes::{AccessLevel, VariableBuilder};
+use opcua::nodes::{AccessLevel, NodeType, ReferenceDirection, Variable, VariableBuilder};
+use opcua::server::SubscriptionCache;
 use opcua::server::address_space::AddressSpace;
-use opcua::types::{DataTypeId, DataValue, DateTime, NodeId, QualifiedName, StatusCode, Variant};
+use opcua::types::{
+    AttributeId, DataTypeId, DataValue, DateTime, NodeId, QualifiedName, ReferenceTypeId,
+    StatusCode, VariableTypeId, Variant,
+};
+
+use crate::values;
 
 /// The namespace of the nodes. Clients ask the server for its index.
 pub const NAMESPACE: &str = "urn:tiegate:points";
+
+/// The property of each point that holds the partner's quality.
+const QUALITY: &str = "Quality";
 
 /// A name must not be able to pass for a level of the path.
 fn escape(part: &str) -> String {
@@ -26,6 +36,31 @@ pub fn identifier(point: &PointId) -> String {
         escape(point.domain()),
         escape(point.name())
     )
+}
+
+/// Cannot be taken for a point, which has one `/` less.
+fn quality_node(index: u16, identifier: &str) -> NodeId {
+    NodeId::new(index, format!("{identifier}/{QUALITY}"))
+}
+
+/// A variable a client can read only. It has no value yet.
+fn variable(node: &NodeId, name: &str, data_type: DataTypeId) -> Variable {
+    let browse_name = QualifiedName::new(node.namespace, name);
+    let mut variable = VariableBuilder::new(node, browse_name, name)
+        .data_type(data_type)
+        .access_level(AccessLevel::CURRENT_READ)
+        .user_access_level(AccessLevel::CURRENT_READ)
+        .build();
+    // Empty, not absent: the library drops the status of an absent value,
+    // and the node would then read as good.
+    let waiting = StatusCode::BadWaitingForInitialData;
+    variable.set_data_value(values::data_value(
+        Variant::Empty,
+        waiting,
+        None,
+        DateTime::now(),
+    ));
+    variable
 }
 
 /// Puts the folders and variables of `points` into `space`, all in the
@@ -58,22 +93,55 @@ pub(crate) fn add(space: &mut AddressSpace, index: u16, points: &[Point]) {
             PointKind::Discrete => DataTypeId::Int32,
             PointKind::State => DataTypeId::Byte,
         };
-        let name = QualifiedName::new(index, id.name());
-        let mut variable = VariableBuilder::new(&node, name, id.name())
-            .data_type(data_type)
-            .access_level(AccessLevel::CURRENT_READ)
-            .user_access_level(AccessLevel::CURRENT_READ)
-            .build();
-        // Empty, not absent: the library drops the status of an absent value,
-        // and the node would then read as good.
-        variable.set_data_value(DataValue {
-            value: Some(Variant::Empty),
-            status: Some(StatusCode::BadWaitingForInitialData),
-            source_timestamp: None,
-            source_picoseconds: None,
-            server_timestamp: Some(DateTime::now()),
-            server_picoseconds: None,
-        });
-        space.add_variables(vec![variable], &parent);
+        space.add_variables(vec![variable(&node, id.name(), data_type)], &parent);
+
+        let quality = quality_node(index, &identifier(id));
+        let property_type = NodeId::from(VariableTypeId::PropertyType);
+        space.insert(
+            variable(&quality, QUALITY, DataTypeId::String),
+            Some(&[
+                (
+                    &node,
+                    &ReferenceTypeId::HasProperty,
+                    ReferenceDirection::Inverse,
+                ),
+                (
+                    &property_type,
+                    &ReferenceTypeId::HasTypeDefinition,
+                    ReferenceDirection::Forward,
+                ),
+            ]),
+        );
     }
+}
+
+/// Writes `states` into the nodes in one step and then reports every one of
+/// them to who follows its node, so that no change within the step is merged.
+/// A point without a node is passed over.
+pub(crate) fn publish(
+    space: &mut AddressSpace,
+    subscriptions: &SubscriptionCache,
+    index: u16,
+    states: &[PointState],
+) {
+    let now = DateTime::now();
+    let mut changes: Vec<(DataValue, NodeId)> = Vec::with_capacity(states.len() * 2);
+    for state in states {
+        let identifier = identifier(&state.point);
+        let quality = quality_node(index, &identifier);
+        let nodes = [
+            (NodeId::new(index, identifier), values::value(state, now)),
+            (quality, values::quality(state, now)),
+        ];
+        for (node, value) in nodes {
+            let Some(NodeType::Variable(variable)) = space.find_mut(&node) else {
+                continue;
+            };
+            variable.set_data_value(value.clone());
+            changes.push((value, node));
+        }
+    }
+    let changes = changes.iter();
+    subscriptions
+        .notify_data_change(changes.map(|(value, node)| (value.clone(), node, AttributeId::Value)));
 }

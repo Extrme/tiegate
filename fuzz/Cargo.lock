@@ -188,6 +188,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tase2-client"
+version = "0.1.0"
+dependencies = [
+ "tase2-ber",
+ "tase2-mms",
+ "thiserror",
+]
+
+[[package]]
 name = "tase2-mms"
 version = "0.1.0"
 dependencies = [
@@ -237,6 +246,7 @@ dependencies = [
  "bytes",
  "libfuzzer-sys",
  "tase2-ber",
+ "tase2-client",
  "tase2-mms",
  "tase2-osi",
  "tokio",

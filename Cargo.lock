@@ -2469,6 +2469,12 @@ dependencies = [
 [[package]]
 name = "tase2-client"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "tase2-ber",
+ "tase2-mms",
+ "thiserror",
+]
 
 [[package]]
 name = "tase2-mms"

@@ -20,7 +20,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
-use tracing::warn;
+use tracing::{Instrument, warn};
 
 use crate::MmsError;
 use crate::identify::{self, Identity};
@@ -188,7 +188,8 @@ where
             name_list_limits,
         },
         reports,
-        task: tokio::spawn(actor.run()),
+        // What it logs belongs to whoever opened the connection.
+        task: tokio::spawn(actor.run().in_current_span()),
     }
 }
 

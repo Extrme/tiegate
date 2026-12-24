@@ -318,6 +318,20 @@ fn validity(certificate: &[u8]) -> Option<(SystemTime, SystemTime)> {
     Some((from, until))
 }
 
+/// When the first of the certificates in a file ends, PEM or DER: for those
+/// that are not a partner's, so that their end is seen coming too.
+pub fn ends(path: &Path) -> Option<SystemTime> {
+    let content = std::fs::read(path).ok()?;
+    let pem: Vec<_> = CertificateDer::pem_slice_iter(&content)
+        .filter_map(Result::ok)
+        .collect();
+    if pem.is_empty() {
+        return validity(&content).map(|(_, until)| until);
+    }
+    let ends = pem.iter().filter_map(|der| validity(der));
+    ends.map(|(_, until)| until).min()
+}
+
 /// Which authority a revocation list is of, as rustls reads it.
 fn issuer(list: &[u8]) -> Result<Vec<u8>, webpki::Error> {
     let list = webpki::BorrowedCertRevocationList::from_der(list)?;

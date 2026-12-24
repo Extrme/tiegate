@@ -8,6 +8,7 @@
 
 use std::fs::OpenOptions;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use redb::{Builder, Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
@@ -103,6 +104,10 @@ pub struct Buffer {
     opener: Opener,
     path: String,
     limit: u64,
+    /// Accesses that have failed.
+    errors: AtomicU64,
+    /// The last change did not get to the disk.
+    failing: AtomicBool,
 }
 
 impl std::fmt::Debug for Buffer {
@@ -142,8 +147,10 @@ impl Buffer {
             opener,
             path,
             limit,
+            errors: AtomicU64::new(0),
+            failing: AtomicBool::new(false),
         };
-        buffer.with(|database| {
+        buffer.change(|database| {
             let transaction = database.begin_write()?;
             transaction.open_table(COUNTS)?;
             transaction.commit()?;
@@ -161,6 +168,37 @@ impl Buffer {
 
     /// Runs `run` on the database, which is opened first if need be.
     fn with<T>(
+        &self,
+        run: impl FnOnce(&Database) -> Result<T, redb::Error>,
+    ) -> Result<T, BufferError> {
+        let result = self.access(run);
+        if result.is_err() {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// [`with`](Self::with), for what changes the buffer.
+    fn change<T>(
+        &self,
+        run: impl FnOnce(&Database) -> Result<T, redb::Error>,
+    ) -> Result<T, BufferError> {
+        let result = self.with(run);
+        self.failing.store(result.is_err(), Ordering::Relaxed);
+        result
+    }
+
+    /// Whether the last change got to the disk.
+    pub fn writable(&self) -> bool {
+        !self.failing.load(Ordering::Relaxed)
+    }
+
+    /// How many accesses have failed since it was opened.
+    pub fn errors(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    fn access<T>(
         &self,
         run: impl FnOnce(&Database) -> Result<T, redb::Error>,
     ) -> Result<T, BufferError> {
@@ -192,7 +230,7 @@ impl Buffer {
     /// measured values, then the oldest states.
     pub fn store(&self, partner: &str, records: &[(Kind, Vec<u8>)]) -> Result<Stored, BufferError> {
         let names = Names::of(partner);
-        self.with(|database| {
+        self.change(|database| {
             let transaction = database.begin_write()?;
             let stored = {
                 let mut counts = transaction.open_table(COUNTS)?;
@@ -255,7 +293,7 @@ impl Buffer {
 
     /// `count` numbers that no record will get, from the one returned on.
     pub fn reserve(&self, count: u64) -> Result<u64, BufferError> {
-        self.with(|database| {
+        self.change(|database| {
             let transaction = database.begin_write()?;
             let first = {
                 let mut counts = transaction.open_table(COUNTS)?;
@@ -272,7 +310,7 @@ impl Buffer {
     /// the first to be discarded.
     pub fn refuse(&self, partner: &str, numbers: &[u64]) -> Result<(), BufferError> {
         let names = Names::of(partner);
-        self.with(|database| {
+        self.change(|database| {
             let transaction = database.begin_write()?;
             {
                 let mut measured = transaction.open_table(table(&names.measured))?;
@@ -297,7 +335,7 @@ impl Buffer {
     /// Takes out what the broker has, or what cannot be read.
     pub fn remove(&self, partner: &str, numbers: &[u64]) -> Result<(), BufferError> {
         let names = Names::of(partner);
-        self.with(|database| {
+        self.change(|database| {
             let transaction = database.begin_write()?;
             {
                 let mut counts = transaction.open_table(COUNTS)?;
@@ -360,6 +398,22 @@ impl Buffer {
         })
     }
 
+    /// How many bytes of the limit the records of `partner` take.
+    pub fn used(&self, partner: &str) -> Result<u64, BufferError> {
+        let names = Names::of(partner);
+        self.with(|database| {
+            let transaction = database.begin_read()?;
+            let counts = transaction.open_table(COUNTS)?;
+            let used = counts.get(names.bytes.as_str())?;
+            Ok(used.map_or(0, |used| used.value()))
+        })
+    }
+
+    /// The most the records of one partner may take.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
     /// What has been discarded of `partner` since the buffer was made.
     pub fn discarded(&self, partner: &str) -> Result<Discarded, BufferError> {
         let names = Names::of(partner);
@@ -404,6 +458,19 @@ mod tests {
     fn bytes(buffer: &Buffer, partner: &str) -> Vec<u8> {
         let records = buffer.read(partner, 0, 100).unwrap();
         records.into_iter().map(|record| record.data[0]).collect()
+    }
+
+    #[test]
+    fn what_a_partner_takes_of_the_limit_is_told() {
+        let buffer = Buffer::open(&path("used"), 1_000).unwrap();
+        assert_eq!(buffer.used("a").unwrap(), 0);
+        assert_eq!(buffer.limit(), 1_000);
+        let numbers = buffer.store("a", &[record(Kind::State, 0)]).unwrap().first;
+        let one = buffer.used("a").unwrap();
+        assert!(one > 0);
+        assert_eq!(buffer.used("b").unwrap(), 0);
+        buffer.remove("a", &[numbers]).unwrap();
+        assert_eq!(buffer.used("a").unwrap(), 0);
     }
 
     #[test]
@@ -528,12 +595,17 @@ mod tests {
         let disk = Disk::default();
         let buffer = disk.buffer(1_000);
         buffer.store("a", &[record(Kind::State, 1)]).unwrap();
+        assert!(buffer.writable());
+        assert_eq!(buffer.errors(), 0);
         disk.fail(true);
         for _ in 0..3 {
             assert!(buffer.store("a", &[record(Kind::State, 2)]).is_err());
         }
+        assert!(!buffer.writable());
+        assert_eq!(buffer.errors(), 3);
         disk.fail(false);
         buffer.store("a", &[record(Kind::State, 3)]).unwrap();
+        assert!(buffer.writable());
         assert_eq!(bytes(&buffer, "a"), [1, 3]);
     }
 

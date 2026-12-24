@@ -94,6 +94,8 @@ struct Waiting {
     further: usize,
     replaced: u64,
     lost: u64,
+    /// The two by partner, for those it has happened to.
+    by_partner: BTreeMap<String, Merged>,
     /// How much of `lost` the log has been told.
     reported: u64,
     loss_logged: Option<Instant>,
@@ -134,6 +136,38 @@ fn merge(older: &PointState, newer: &PointState) -> Merge {
     if same { Merge::Drop } else { Merge::Keep }
 }
 
+/// What has been merged away of one partner's points.
+#[derive(Debug, Clone, Copy, Default)]
+struct Merged {
+    replaced: u64,
+    lost: u64,
+    /// How much of `lost` the log has been told.
+    reported: u64,
+}
+
+fn counts<'a>(
+    by_partner: &'a mut BTreeMap<String, Merged>,
+    state: &PointState,
+) -> Option<&'a mut Merged> {
+    let partner = state.point.partner();
+    // Looked up first: this happens often, and a name is made once.
+    if !by_partner.contains_key(partner) {
+        by_partner.insert(partner.to_owned(), Merged::default());
+    }
+    by_partner.get_mut(partner)
+}
+
+/// What overload has done to one output for one partner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Merging {
+    pub output: String,
+    pub partner: String,
+    /// Values merged with a waiting one before they were read.
+    pub replaced: u64,
+    /// Changes that should have arrived and were overwritten.
+    pub lost: u64,
+}
+
 impl Waiting {
     fn push(&mut self, state: &PointState, limit: usize) {
         let place = self.next;
@@ -143,15 +177,24 @@ impl Waiting {
                     Merge::Replace => {
                         *newest = state.clone();
                         self.replaced += 1;
+                        if let Some(counts) = counts(&mut self.by_partner, state) {
+                            counts.replaced += 1;
+                        }
                         return;
                     }
                     Merge::Drop => {
                         self.replaced += 1;
+                        if let Some(counts) = counts(&mut self.by_partner, state) {
+                            counts.replaced += 1;
+                        }
                         return;
                     }
                     Merge::Keep if self.further >= limit => {
                         *newest = state.clone();
                         self.lost += 1;
+                        if let Some(counts) = counts(&mut self.by_partner, state) {
+                            counts.lost += 1;
+                        }
                         return;
                     }
                     Merge::Keep => {}
@@ -171,10 +214,11 @@ impl Waiting {
         self.next += 1;
     }
 
-    /// How many losses to log now, in all, if the log is due: at once for the
+    /// What to log now of the losses, if the log is due: at once for the
     /// first, then every [`LOSS_LOG_INTERVAL`], and when the queue has been
-    /// read empty.
-    fn alarm(&mut self) -> Option<u64> {
+    /// read empty. For each partner that has lost since it was last told, how
+    /// much it has lost in all.
+    fn alarm(&mut self) -> Option<Vec<(String, u64)>> {
         let due = self.lost > self.reported
             && (self.entries.is_empty()
                 || self
@@ -183,7 +227,13 @@ impl Waiting {
         due.then(|| {
             self.reported = self.lost;
             self.loss_logged = Some(Instant::now());
-            self.lost
+            let more = self.by_partner.iter_mut();
+            let more = more.filter(|(_, counts)| counts.lost > counts.reported);
+            more.map(|(partner, counts)| {
+                counts.reported = counts.lost;
+                (partner.clone(), counts.lost)
+            })
+            .collect()
         })
     }
 
@@ -223,16 +273,22 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[must_use]
 struct Alarm {
     queue: Arc<Queue>,
-    lost: u64,
+    lost: Vec<(String, u64)>,
 }
 
 impl Alarm {
     fn log(self) {
-        warn!(
-            output = self.queue.name,
-            lost = self.lost,
-            "too much waits for this output: state changes are being lost"
-        );
+        for (partner, lost) in &self.lost {
+            // Not as part of whatever happens to be going on: the one that
+            // publishes need not be the one that lost.
+            warn!(
+                parent: None,
+                output = self.queue.name,
+                %partner,
+                lost,
+                "too much waits for this output: state changes are being lost"
+            );
+        }
     }
 }
 
@@ -394,6 +450,26 @@ impl ProcessImage {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// What overload has done so far to the outputs that still follow, by
+    /// partner. Only partners it has happened to are listed.
+    pub fn merged(&self) -> Vec<Merging> {
+        let queues: Vec<_> = {
+            let inner = lock(&self.inner);
+            inner.subscribers.iter().filter_map(Weak::upgrade).collect()
+        };
+        let mut merged = Vec::new();
+        for queue in queues {
+            let waiting = lock(&queue.waiting);
+            merged.extend(waiting.by_partner.iter().map(|(partner, counts)| Merging {
+                output: queue.name.clone(),
+                partner: partner.clone(),
+                replaced: counts.replaced,
+                lost: counts.lost,
+            }));
+        }
+        merged
     }
 
     /// Follows the image for the output `name`: first every point as it is

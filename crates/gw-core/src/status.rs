@@ -52,6 +52,8 @@ pub struct Status {
     pub state: ConnectionState,
     /// When the last report arrived, by our clock.
     pub last_report: Option<Timestamp>,
+    /// Reports taken since the start.
+    pub reports: u64,
     /// The bilateral table ID as read from the partner the last time, whether
     /// or not it was the expected one.
     pub table_id: Option<String>,

@@ -34,6 +34,8 @@ pub struct Config {
     pub opcua: Option<OpcUa>,
     /// The MQTT broker to publish to, if any.
     pub mqtt: Option<Mqtt>,
+    /// Where the metrics are served, if they are.
+    pub metrics: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +208,16 @@ impl Config {
                 warnings.push(format!("partner {}: no points", partner.name));
             }
         }
+        if self
+            .metrics
+            .is_some_and(|listen| !listen.ip().is_loopback())
+        {
+            warnings.push(
+                "metrics are served to other hosts without asking who they are: partner names \
+                 and states can be read there"
+                    .to_owned(),
+            );
+        }
         warnings
     }
 }
@@ -292,6 +304,7 @@ fn read(path: &Path, points_needed: bool) -> Result<Config, Vec<Problem>> {
             state_change_limit: file.state_change_limit,
             opcua: file.opcua,
             mqtt: file.mqtt,
+            metrics: file.metrics,
         })
     } else {
         Err(found)

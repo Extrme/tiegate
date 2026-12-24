@@ -531,6 +531,26 @@ fn the_outputs_are_read_with_their_defaults() {
     assert_eq!(mqtt.buffer_limit, 512 * 1024 * 1024);
     assert_eq!(mqtt.replay_per_second.get(), 1_000);
     assert_eq!(mqtt.replay_unanswered.get(), 16);
+    assert_eq!(config.metrics, None);
+}
+
+#[test]
+fn metrics_are_for_this_host_unless_said_otherwise() {
+    let load = |test: &str, outputs: &str| {
+        let files = [
+            ("gateway.toml", with_outputs(outputs)),
+            ("points.csv", ONE_POINT.to_owned()),
+        ];
+        let files = files.each_ref().map(|(name, text)| (*name, text.as_str()));
+        config::load(&folder(test, &files).join("gateway.toml")).unwrap()
+    };
+    let by_default = load("metrics-default", "[metrics]\n");
+    assert_eq!(by_default.metrics, Some("127.0.0.1:9464".parse().unwrap()));
+    let open = |warnings: Vec<String>| warnings.iter().any(|w| w.starts_with("metrics"));
+    assert!(!open(by_default.warnings()));
+    let shown = load("metrics-open", "[metrics]\nlisten = \"0.0.0.0:9000\"\n");
+    assert_eq!(shown.metrics, Some("0.0.0.0:9000".parse().unwrap()));
+    assert!(open(shown.warnings()));
 }
 
 #[test]

@@ -44,6 +44,13 @@ state_changes = 10000
 # replay_per_second = 1000             # what was missed; the default
 # replay_unanswered = 16               # the default
 
+# What Prometheus can read at http://<listen>/metrics: how each connection
+# stands, the age and number of reports, what was replaced or given up, the MQTT
+# buffer and how long the certificates are good. Whoever can reach the address
+# can read it. `gatewayd run --log-format json` writes the log for programs.
+# [metrics]
+# listen = "127.0.0.1:9464"            # the default
+
 [[partner]]
 name = "north"
 tase2_version = "2000-08"              # or "1996-08"

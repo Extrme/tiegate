@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout, timeout_at};
-use tracing::{error, info, warn};
+use tracing::{Instrument, error, info, info_span, warn};
 
 use crate::check::{CheckError, Checked, Expected, Refusal, check};
 use crate::data_sets::{DataSet, DataSetError, Prefix, set_up};
@@ -929,18 +929,17 @@ impl<T: Transport> Driver<T> {
     async fn run(&mut self) -> Result<(), Stopped> {
         let backoff = self.settings.backoff;
         let mut step = backoff.first;
+        // Numbers the attempts, so that the lines of one are told from those
+        // of the next.
+        let mut association: u64 = 0;
         loop {
             self.was_active = false;
-            match self.attempt().await? {
-                Ok(open) => self.hold(open).await?,
-                Err(Attempt::Check(CheckError::Refused(refusal))) => {
-                    self.locked(refusal).await?;
-                    continue;
-                }
-                Err(error) => {
-                    warn!(partner = %self.settings.partner, %error, "connecting failed");
-                    self.tell(Event::Failed(error.to_string())).await?;
-                }
+            association += 1;
+            let partner = self.settings.partner.clone();
+            let span = info_span!("association", %partner, association);
+            if self.associate().instrument(span).await? {
+                // A lock was released: at once.
+                continue;
             }
             self.tell(Event::State(State::Disconnected)).await?;
             if self.was_active || self.transport.called_by_partner() {
@@ -950,6 +949,23 @@ impl<T: Transport> Driver<T> {
             Self::unless_stopped(&self.events, &mut self.ending, wait).await?;
             step = step.saturating_mul(2).min(backoff.longest);
         }
+    }
+
+    /// One attempt, and the connection for as long as it holds. `true` when
+    /// the partner was locked and has been released.
+    async fn associate(&mut self) -> Result<bool, Stopped> {
+        match self.attempt().await? {
+            Ok(open) => self.hold(open).await?,
+            Err(Attempt::Check(CheckError::Refused(refusal))) => {
+                self.locked(refusal).await?;
+                return Ok(true);
+            }
+            Err(error) => {
+                warn!(partner = %self.settings.partner, %error, "connecting failed");
+                self.tell(Event::Failed(error.to_string())).await?;
+            }
+        }
+        Ok(false)
     }
 }
 

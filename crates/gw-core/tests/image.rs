@@ -171,6 +171,34 @@ fn a_time_the_partner_does_not_vouch_for_is_left_out() {
 }
 
 #[test]
+fn what_was_merged_away_is_told_by_output_and_partner() {
+    let image = ProcessImage::new([point("a", 1), point("b", 1)]);
+    let _all = image.subscribe("all", 0);
+    let _one = image.subscribe_partner("one", "b", 0);
+    assert_eq!(image.merged(), []);
+    image.apply([update(point("a", 1), 1)]);
+    image.apply([update(point("a", 1), 2)]);
+    image.apply([switch(point("b", 1), 0)]);
+    image.apply([switch(point("b", 1), 1)]);
+    let told: Vec<_> = image
+        .merged()
+        .into_iter()
+        .map(|m| (m.output, m.partner, m.replaced, m.lost))
+        .collect();
+    let row = |output: &str, partner: &str, replaced, lost| {
+        (output.to_owned(), partner.to_owned(), replaced, lost)
+    };
+    assert_eq!(
+        told,
+        [
+            row("all", "a", 2, 0),
+            row("all", "b", 1, 1),
+            row("one", "b", 1, 1),
+        ]
+    );
+}
+
+#[test]
 fn points_outside_the_image_are_counted_not_taken_in() {
     let image = ProcessImage::new([point("a", 1)]);
     let unknown = image.apply([update(point("a", 2), 1), update(point("a", 1), 1)]);

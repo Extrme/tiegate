@@ -317,6 +317,11 @@ impl Peer {
         delete_response(count)
     }
 
+    /// Ends the current connection, after what was reported on it.
+    pub fn hang_up(&self) {
+        *self.outbox.lock().unwrap() = None;
+    }
+
     /// Sends a report on the current connection.
     pub fn report(&self, report: InformationReport) {
         let outbox = self.outbox.lock().unwrap();
@@ -332,7 +337,9 @@ impl Peer {
         loop {
             let received = tokio::select! {
                 biased;
-                Some(report) = reports.recv() => {
+                report = reports.recv() => {
+                    // Without a sender the partner is gone.
+                    let Some(report) = report else { return };
                     let report = Pdu::Unconfirmed(report_service(&report));
                     let _ = link.association.send(&report.encode()).await;
                     continue;

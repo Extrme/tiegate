@@ -121,8 +121,7 @@ fn what_does_not_fit_is_refused_or_counted() {
         })
     );
 
-    // An access error says nothing; a value of the wrong kind is counted.
-    let named = InformationReport {
+    let mut named = InformationReport {
         variables: Variables::Each(vec![point(1), point(2), point(200)]),
         results: vec![
             Err(DataAccessError(10)),
@@ -131,7 +130,100 @@ fn what_does_not_fit_is_refused_or_counted() {
         ],
     };
     let taken = points.report(&named).unwrap();
-    assert_eq!((taken.updates.len(), taken.unreadable), (0, 1));
+    assert_eq!(taken.updates, []);
+    assert_eq!((taken.refused, taken.unreadable, taken.unknown), (1, 1, 1));
+
+    named.results.pop();
+    assert_eq!(
+        points.report(&named),
+        Err(ReportError::Unmatched {
+            expected: 3,
+            got: 2
+        })
+    );
+}
+
+/// Two state points in a data set of their own, after the report variables.
+fn switches() -> Points {
+    let data_set = DataSet {
+        name: set_name(),
+        report_variables: report_variables(),
+        points: vec![point(1), point(2)],
+        states: true,
+    };
+    let kinds = [1, 2].map(|n| (point(n), PointKind::State));
+    Points::new(kinds, &[data_set], Layout::default())
+}
+
+fn state(byte: u8) -> AccessResult {
+    Ok(Data::BitString(BitString::from_byte(byte)))
+}
+
+fn named(variables: &[ObjectName], results: Vec<AccessResult>) -> InformationReport {
+    InformationReport {
+        variables: Variables::Each(variables.to_vec()),
+        results,
+    }
+}
+
+#[test]
+fn a_state_change_the_partner_tells_of_is_never_left_out() {
+    let closed = || state(0b1000_0000);
+    let count = |points: &mut Points, report: &InformationReport| {
+        points.report(report).unwrap().updates.len()
+    };
+    let mut points = switches();
+    // Sent again because it changed, and changed back in between.
+    let one = named(&[point(1)], vec![closed()]);
+    assert_eq!(count(&mut points, &one), 1);
+    assert_eq!(count(&mut points, &one), 1);
+    // Three changes in one report.
+    let thrice = named(
+        &[point(1), point(1), point(1)],
+        vec![state(0x40), state(0x40), closed()],
+    );
+    assert_eq!(count(&mut points, &thrice), 3);
+    // A whole data set does not say which changed, however it is named.
+    let members = [report_variables()[0].clone(), point(1), point(2)];
+    let results = vec![conditions(2), closed(), closed()];
+    assert_eq!(count(&mut points, &named(&members, results.clone())), 1);
+    assert_eq!(count(&mut points, &named(&members, results)), 0);
+    // Nor does an integrity report tell of a change.
+    let checked = named(
+        &[report_variables()[0].clone(), point(1)],
+        vec![conditions(1), closed()],
+    );
+    assert_eq!(count(&mut points, &checked), 0);
+}
+
+#[test]
+fn after_a_loss_or_a_refusal_the_next_value_is_told() {
+    let mut points = points();
+    points.report(&report(1, None)).unwrap();
+    points.forget();
+    assert_eq!(points.report(&report(1, None)).unwrap().updates.len(), 100);
+
+    let refused = named(&[point(7)], vec![Err(DataAccessError(10))]);
+    assert_eq!(points.report(&refused).unwrap().refused, 1);
+    assert_eq!(points.report(&report(1, None)).unwrap().updates.len(), 1);
+}
+
+#[test]
+fn a_change_of_quality_alone_counts_and_no_number_is_the_same_as_itself() {
+    let mut points = points();
+    let held = |flags| {
+        let parts = vec![
+            Data::Float(Float::Single(1.0)),
+            Data::BitString(BitString::from_byte(flags)),
+        ];
+        named(&[point(1)], vec![Ok(Data::Structure(parts))])
+    };
+    for flags in [0x00, 0x10] {
+        assert_eq!(points.report(&held(flags)).unwrap().updates.len(), 1);
+    }
+    let none = named(&[point(2)], vec![value(f32::NAN)]);
+    assert_eq!(points.report(&none).unwrap().updates.len(), 1);
+    assert_eq!(points.report(&none).unwrap().updates, []);
 }
 
 #[test]

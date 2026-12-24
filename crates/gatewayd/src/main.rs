@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use gw_core::config::{self, Config};
+use gw_core::feed;
 
 #[derive(Parser)]
 #[command(
@@ -36,21 +37,29 @@ enum Command {
 /// The one way to a configuration, for checking and for starting alike: what
 /// is rejected here is never run.
 fn configuration(path: &Path) -> Option<Config> {
-    match config::load(path) {
+    let problems = match config::load(path) {
         Ok(config) => {
             for warning in config.warnings() {
                 eprintln!("warning: {warning}");
             }
-            Some(config)
-        }
-        Err(problems) => {
-            for problem in &problems {
-                eprintln!("{problem}");
+            // Whether certificate, key and authority of a partner can be used.
+            let unusable = config.partners.iter().filter_map(|partner| {
+                let error = feed::tls(partner).err()?;
+                Some(format!("partner {}: {error}", partner.name))
+            });
+            let unusable: Vec<String> = unusable.collect();
+            if unusable.is_empty() {
+                return Some(config);
             }
-            eprintln!("the configuration has {} problem(s)", problems.len());
-            None
+            unusable
         }
+        Err(problems) => problems.iter().map(ToString::to_string).collect(),
+    };
+    for problem in &problems {
+        eprintln!("{problem}");
     }
+    eprintln!("the configuration has {} problem(s)", problems.len());
+    None
 }
 
 fn main() -> ExitCode {

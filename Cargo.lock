@@ -2512,11 +2512,13 @@ name = "tase2-client"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rcgen",
  "tase2-ber",
  "tase2-mms",
  "tase2-osi",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -2551,6 +2553,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "gw-core",
+ "rcgen",
  "tase2-ber",
  "tase2-client",
  "tase2-mms",

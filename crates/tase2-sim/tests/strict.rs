@@ -7,13 +7,12 @@ use std::time::Duration;
 
 use common::{DOMAIN, LIMIT, Setup, active, next, point, points, setup, until};
 use tase2_client::point::Number;
-use tase2_client::session::{Event, associate};
+use tase2_client::session::{Event, Transport, associate};
 use tase2_mms::connection::Connection;
 use tase2_mms::data::Data;
 use tase2_mms::variable::ObjectName;
 use tase2_mms::variable_list::Deletion;
 use tase2_sim::Simulator;
-use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
 fn invented(test: &str, reports: &str) -> Setup {
@@ -27,7 +26,7 @@ fn invented(test: &str, reports: &str) -> Setup {
 async fn raw(setup: &Setup) -> (Simulator, Connection) {
     let simulator = setup.simulator();
     let address = simulator.listen("127.0.0.1:0").await.unwrap();
-    let stream = TcpStream::connect(address).await.unwrap();
+    let stream = setup.transport(address).open().await.unwrap();
     let connection = associate(stream, false, &setup.settings()).await.unwrap();
     (simulator, connection)
 }

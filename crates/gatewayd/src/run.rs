@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gw_core::config::{Config, Endpoint, Mqtt, OpcUa, Partner, Security};
+use gw_core::config::{Config, Endpoint, Mqtt, OpcUa, Partner};
 use gw_core::feed::{self, Feed};
 use gw_core::image::ProcessImage;
 use gw_core::status::PartnerStatus;
@@ -32,21 +32,18 @@ enum Way {
 /// Finds what is wrong with a partner before anything is started.
 async fn way(partner: &Partner) -> Result<Way, String> {
     let name = &partner.name;
-    if partner.security != Security::Plain {
-        return Err(format!(
-            "partner {name}: TASE.2 over TLS is not built yet (T-59)"
-        ));
-    }
+    let tls = feed::tls(partner).map_err(|error| format!("partner {name}: {error}"))?;
     Ok(match &partner.endpoint {
         Endpoint::Connect(address) => Way::Dial(Dial {
             address: address.clone(),
             timeout: partner.limits.connect_timeout,
+            tls,
         }),
         Endpoint::Listen(address) => {
             let listener = TcpListener::bind(address)
                 .await
                 .map_err(|error| format!("partner {name}: cannot listen at {address}: {error}"))?;
-            Way::Listen(Listen::new(listener))
+            Way::Listen(Listen::new(listener, tls))
         }
     })
 }

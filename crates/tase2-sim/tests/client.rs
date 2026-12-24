@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{LIMIT, active, dial, next, point, points, setup, until};
+use common::{LIMIT, active, next, point, points, setup, until};
 use tase2_client::point::{Number, PointData, Validity};
 use tase2_client::reports::{Cause, Update};
 use tase2_client::session::{Event, State};
@@ -81,7 +81,7 @@ async fn a_session_without_a_partner_stops_when_asked() {
     let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = free.local_addr().unwrap();
     drop(free);
-    let mut session = dial(address, setup.settings());
+    let mut session = setup.dial(address, setup.settings());
     next(&mut session, |event| {
         matches!(event, Event::Failed(_)).then_some(())
     })
@@ -226,14 +226,11 @@ async fn a_partner_of_another_table_locks_the_client() {
         let (mut description, association) =
             tase2_sim::Description::from_config(&other.config, "centre").unwrap();
         description.table_id = "table-2".to_owned();
-        tase2_sim::Simulator::new(description, association)
+        // With the certificate of `setup`, whose gateway connects to it.
+        setup.secured(tase2_sim::Simulator::new(description, association))
     };
     let address = simulator.listen("127.0.0.1:0").await.unwrap();
-    let dial = tase2_client::transport::Dial {
-        address: address.to_string(),
-        timeout: LIMIT,
-    };
-    let mut session = tase2_client::session::start(dial, setup.settings());
+    let mut session = setup.dial(address, setup.settings());
     next(&mut session, |event| {
         (event == Event::State(State::Locked)).then_some(())
     })

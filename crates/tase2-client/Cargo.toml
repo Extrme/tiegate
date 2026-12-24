@@ -13,10 +13,13 @@ tase2-mms.workspace = true
 tase2-osi.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+# rustls with aws-lc-rs, the one exception to pure Rust (docs/decisions.md, T-4).
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 tracing.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

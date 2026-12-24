@@ -5,13 +5,14 @@
 
 use std::convert::Infallible;
 use std::fmt::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use gw_core::image::ProcessImage;
 use gw_core::status::{ConnectionState, PartnerStatus};
-use gw_mqtt::Buffer;
+use gw_mqtt::{Buffer, Discarded};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{ALLOW, CONTENT_TYPE};
@@ -19,15 +20,16 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use tase2_client::tls::{Dated, Tls};
+use tase2_client::tls::{Dated, Tls, ends};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
-use tracing::error;
 
-/// How many may ask at the same time, and how long one may take.
+/// How many may ask at the same time, how long one may take, and how long the
+/// page waits for what is on disk.
 const CALLERS: usize = 8;
 const PATIENCE: Duration = Duration::from_secs(10);
+const DISK_PATIENCE: Duration = Duration::from_secs(2);
 
 const STATES: [ConnectionState; 7] = [
     ConnectionState::Disconnected,
@@ -47,6 +49,14 @@ pub(crate) struct Partner {
     pub(crate) refused: Option<Arc<AtomicU64>>,
 }
 
+/// A certificate of an output, and the file it is in.
+pub(crate) struct Certificate {
+    pub(crate) output: &'static str,
+    /// `own` or `authority`.
+    pub(crate) of: &'static str,
+    pub(crate) file: PathBuf,
+}
+
 /// Where the figures come from.
 pub(crate) struct Sources {
     pub(crate) partners: Vec<Partner>,
@@ -54,6 +64,33 @@ pub(crate) struct Sources {
     pub(crate) buffer: Option<Arc<Buffer>>,
     /// The outputs there are, by the names they follow the image with.
     pub(crate) outputs: Vec<&'static str>,
+    pub(crate) certificates: Vec<Certificate>,
+}
+
+/// What has to be read from disk, which may take as long as a disk takes.
+#[derive(Default)]
+struct Disk {
+    /// Per partner, in their order: what waits, and what has been given up.
+    buffer: Vec<Option<(u64, Discarded)>>,
+    /// Per certificate of an output, when it ends.
+    certificates: Vec<Option<SystemTime>>,
+}
+
+fn disk(sources: &Sources) -> Disk {
+    let buffer = sources.buffer.iter().flat_map(|buffer| {
+        sources.partners.iter().map(|partner| {
+            let name = partner.status.partner();
+            let read = buffer
+                .used(name)
+                .and_then(|bytes| Ok((bytes, buffer.discarded(name)?)));
+            read.ok()
+        })
+    });
+    let certificates = sources.certificates.iter().map(|each| ends(&each.file));
+    Disk {
+        buffer: buffer.collect(),
+        certificates: certificates.collect(),
+    }
 }
 
 /// One family of figures, written in the order Prometheus wants them.
@@ -180,12 +217,17 @@ fn merged(sources: &Sources) -> [Family; 2] {
     [replaced, lost]
 }
 
-/// The figures of the MQTT buffer. Reads the disk.
-fn buffer(sources: &Sources) -> [Family; 5] {
+/// The figures of the MQTT buffer, with what could be read of the disk.
+fn buffer(sources: &Sources, disk: Option<&Disk>) -> [Family; 6] {
     let mut usable = Family::new(
         "tiegate_mqtt_buffer_usable",
         "gauge",
-        "0 while the buffer cannot be read",
+        "0 while the buffer cannot be read or written",
+    );
+    let mut errors = Family::new(
+        "tiegate_mqtt_buffer_errors_total",
+        "counter",
+        "Accesses to the buffer that have failed",
     );
     let mut used = Family::new(
         "tiegate_mqtt_buffer_bytes",
@@ -207,29 +249,42 @@ fn buffer(sources: &Sources) -> [Family; 5] {
         "counter",
         "Messages the broker has refused",
     );
-    for partner in &sources.partners {
-        let Some(buffer) = &sources.buffer else {
-            break;
-        };
-        let name = partner.status.partner();
-        let labels = [("partner", name)];
-        let read = buffer.used(name).and_then(|bytes| {
-            let gone = buffer.discarded(name)?;
-            Ok((bytes, gone))
-        });
-        usable.add(&labels, u8::from(read.is_ok()));
-        limit.add(&labels, buffer.limit());
-        if let Ok((bytes, gone)) = read {
-            used.add(&labels, bytes);
-            for (kind, count) in [("measured", gone.measured), ("state", gone.states)] {
-                discarded.add(&[("partner", name), ("kind", kind)], count);
+    if let Some(buffer) = &sources.buffer {
+        errors.add(&[], buffer.errors());
+        for (place, partner) in sources.partners.iter().enumerate() {
+            let name = partner.status.partner();
+            let labels = [("partner", name)];
+            let read = disk.and_then(|disk| *disk.buffer.get(place)?);
+            usable.add(&labels, u8::from(read.is_some() && buffer.writable()));
+            limit.add(&labels, buffer.limit());
+            if let Some((bytes, gone)) = read {
+                used.add(&labels, bytes);
+                for (kind, count) in [("measured", gone.measured), ("state", gone.states)] {
+                    discarded.add(&[("partner", name), ("kind", kind)], count);
+                }
+            }
+            if let Some(count) = &partner.refused {
+                refused.add(&labels, count.load(Ordering::Relaxed));
             }
         }
-        if let Some(count) = &partner.refused {
-            refused.add(&labels, count.load(Ordering::Relaxed));
+    }
+    [usable, errors, used, limit, discarded, refused]
+}
+
+/// The certificates of the outputs.
+fn outputs(sources: &Sources, disk: Option<&Disk>) -> Family {
+    let mut left = Family::new(
+        "tiegate_output_certificate_validity_seconds",
+        "gauge",
+        "Until a certificate of an output ends; negative after that",
+    );
+    for (place, each) in sources.certificates.iter().enumerate() {
+        if let Some(until) = disk.and_then(|disk| *disk.certificates.get(place)?) {
+            let labels = [("output", each.output), ("certificate", each.of)];
+            left.add(&labels, seconds_until(until));
         }
     }
-    [usable, used, limit, discarded, refused]
+    left
 }
 
 fn certificates(sources: &Sources) -> Family {
@@ -265,17 +320,35 @@ fn certificates(sources: &Sources) -> Family {
 }
 
 /// Everything, as one page.
-fn page(sources: &Sources) -> String {
+fn page(sources: &Sources, disk: Option<&Disk>) -> String {
     let families = connections(sources)
         .into_iter()
         .chain(merged(sources))
-        .chain(buffer(sources))
-        .chain([certificates(sources)]);
+        .chain(buffer(sources, disk))
+        .chain([certificates(sources), outputs(sources, disk)]);
     families.map(|family| family.text).collect()
+}
+
+/// What is on disk, unless the disk takes too long. There is one reader at a
+/// time, so that a disk that hangs holds one thread and no more, and the page
+/// goes out without its figures.
+async fn read(sources: &Arc<Sources>, turn: &Arc<Semaphore>) -> Option<Disk> {
+    let reading = async {
+        let turn = Arc::clone(turn).acquire_owned().await.ok()?;
+        let sources = Arc::clone(sources);
+        let reading = tokio::task::spawn_blocking(move || {
+            // Given back when the reading ends, not when nobody waits for it.
+            let _turn = turn;
+            disk(&sources)
+        });
+        reading.await.ok()
+    };
+    timeout(DISK_PATIENCE, reading).await.ok().flatten()
 }
 
 async fn answer(
     sources: Arc<Sources>,
+    turn: Arc<Semaphore>,
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let reply = |status: StatusCode, body: String| {
@@ -292,12 +365,8 @@ async fn answer(
         response.headers_mut().insert(ALLOW, allow);
         return Ok(response);
     }
-    // The buffer is on disk.
-    let Ok(body) = tokio::task::spawn_blocking(move || page(&sources)).await else {
-        error!("the metrics could not be put together");
-        return Ok(reply(StatusCode::INTERNAL_SERVER_ERROR, String::new()));
-    };
-    let mut response = reply(StatusCode::OK, body);
+    let disk = read(&sources, &turn).await;
+    let mut response = reply(StatusCode::OK, page(&sources, disk.as_ref()));
     let form = hyper::header::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8");
     response.headers_mut().insert(CONTENT_TYPE, form);
     Ok(response)
@@ -308,6 +377,7 @@ async fn answer(
 pub(crate) async fn serve(listener: TcpListener, sources: Sources) {
     let sources = Arc::new(sources);
     let room = Arc::new(Semaphore::new(CALLERS));
+    let turn = Arc::new(Semaphore::new(1));
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             // Out of file handles, say: not to be tried without a pause.
@@ -317,9 +387,10 @@ pub(crate) async fn serve(listener: TcpListener, sources: Sources) {
         let Ok(place) = Arc::clone(&room).try_acquire_owned() else {
             continue;
         };
-        let sources = Arc::clone(&sources);
+        let (sources, turn) = (Arc::clone(&sources), Arc::clone(&turn));
         tokio::spawn(async move {
-            let service = service_fn(move |request| answer(Arc::clone(&sources), request));
+            let service =
+                service_fn(move |request| answer(Arc::clone(&sources), Arc::clone(&turn), request));
             let connection = http1::Builder::new()
                 .keep_alive(false)
                 .max_buf_size(8 * 1024)
@@ -333,7 +404,31 @@ pub(crate) async fn serve(listener: TcpListener, sources: Sources) {
 
 #[cfg(test)]
 mod tests {
-    use super::Family;
+    use std::sync::Arc;
+
+    use gw_core::image::ProcessImage;
+    use tokio::sync::Semaphore;
+
+    use super::{Family, Sources, page, read};
+
+    /// A disk that hangs holds the one turn: the page goes out without what is
+    /// on it, and nothing more piles up.
+    #[tokio::test]
+    async fn a_disk_that_does_not_answer_does_not_hold_up_the_page() {
+        let sources = Arc::new(Sources {
+            partners: Vec::new(),
+            image: ProcessImage::new([]),
+            buffer: None,
+            outputs: Vec::new(),
+            certificates: Vec::new(),
+        });
+        let turn = Arc::new(Semaphore::new(1));
+        let hanging = Arc::clone(&turn).acquire_owned().await.unwrap();
+        assert!(read(&sources, &turn).await.is_none());
+        assert!(page(&sources, None).contains("# TYPE tiegate_partner_state gauge"));
+        drop(hanging);
+        assert!(read(&sources, &turn).await.is_some());
+    }
 
     #[test]
     fn names_with_quotes_and_the_like_stay_within_their_label() {

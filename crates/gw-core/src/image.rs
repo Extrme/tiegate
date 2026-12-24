@@ -141,15 +141,20 @@ fn merge(older: &PointState, newer: &PointState) -> Merge {
 struct Merged {
     replaced: u64,
     lost: u64,
+    /// How much of `lost` the log has been told.
+    reported: u64,
 }
 
-fn counts<'a>(by_partner: &'a mut BTreeMap<String, Merged>, state: &PointState) -> &'a mut Merged {
+fn counts<'a>(
+    by_partner: &'a mut BTreeMap<String, Merged>,
+    state: &PointState,
+) -> Option<&'a mut Merged> {
     let partner = state.point.partner();
     // Looked up first: this happens often, and a name is made once.
     if !by_partner.contains_key(partner) {
         by_partner.insert(partner.to_owned(), Merged::default());
     }
-    by_partner.entry(partner.to_owned()).or_default()
+    by_partner.get_mut(partner)
 }
 
 /// What overload has done to one output for one partner.
@@ -172,18 +177,24 @@ impl Waiting {
                     Merge::Replace => {
                         *newest = state.clone();
                         self.replaced += 1;
-                        counts(&mut self.by_partner, state).replaced += 1;
+                        if let Some(counts) = counts(&mut self.by_partner, state) {
+                            counts.replaced += 1;
+                        }
                         return;
                     }
                     Merge::Drop => {
                         self.replaced += 1;
-                        counts(&mut self.by_partner, state).replaced += 1;
+                        if let Some(counts) = counts(&mut self.by_partner, state) {
+                            counts.replaced += 1;
+                        }
                         return;
                     }
                     Merge::Keep if self.further >= limit => {
                         *newest = state.clone();
                         self.lost += 1;
-                        counts(&mut self.by_partner, state).lost += 1;
+                        if let Some(counts) = counts(&mut self.by_partner, state) {
+                            counts.lost += 1;
+                        }
                         return;
                     }
                     Merge::Keep => {}
@@ -203,10 +214,11 @@ impl Waiting {
         self.next += 1;
     }
 
-    /// How many losses to log now, in all, if the log is due: at once for the
+    /// What to log now of the losses, if the log is due: at once for the
     /// first, then every [`LOSS_LOG_INTERVAL`], and when the queue has been
-    /// read empty.
-    fn alarm(&mut self) -> Option<u64> {
+    /// read empty. For each partner that has lost since it was last told, how
+    /// much it has lost in all.
+    fn alarm(&mut self) -> Option<Vec<(String, u64)>> {
         let due = self.lost > self.reported
             && (self.entries.is_empty()
                 || self
@@ -215,7 +227,13 @@ impl Waiting {
         due.then(|| {
             self.reported = self.lost;
             self.loss_logged = Some(Instant::now());
-            self.lost
+            let more = self.by_partner.iter_mut();
+            let more = more.filter(|(_, counts)| counts.lost > counts.reported);
+            more.map(|(partner, counts)| {
+                counts.reported = counts.lost;
+                (partner.clone(), counts.lost)
+            })
+            .collect()
         })
     }
 
@@ -255,17 +273,22 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[must_use]
 struct Alarm {
     queue: Arc<Queue>,
-    lost: u64,
+    lost: Vec<(String, u64)>,
 }
 
 impl Alarm {
     fn log(self) {
-        warn!(
-            output = self.queue.name,
-            partner = self.queue.partner,
-            lost = self.lost,
-            "too much waits for this output: state changes are being lost"
-        );
+        for (partner, lost) in &self.lost {
+            // Not as part of whatever happens to be going on: the one that
+            // publishes need not be the one that lost.
+            warn!(
+                parent: None,
+                output = self.queue.name,
+                %partner,
+                lost,
+                "too much waits for this output: state changes are being lost"
+            );
+        }
     }
 }
 

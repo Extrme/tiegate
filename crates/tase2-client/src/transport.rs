@@ -12,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 use crate::session::Transport;
 use crate::tls::{Replaced, Stream, Tls};
@@ -225,7 +225,8 @@ impl Listen {
     pub fn new(listener: TcpListener, tls: Option<Tls>) -> Self {
         let latest = Arc::new(Latest::default());
         let mut answering = JoinSet::new();
-        answering.spawn(answer(listener, Arc::clone(&latest), tls));
+        let answer = answer(listener, Arc::clone(&latest), tls);
+        answering.spawn(answer.in_current_span());
         Self {
             latest,
             replaced: Replaced::never(),

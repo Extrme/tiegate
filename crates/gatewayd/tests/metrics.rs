@@ -1,6 +1,7 @@
 //! What `gatewayd run` shows of itself: a disconnect, a full buffer and an
 //! expiring certificate in the metrics, and a log that says which partner and
-//! association each line is about. All names and values are invented.
+//! association each line of a session is about. All names and values are
+//! invented.
 
 #[allow(dead_code)]
 #[path = "../../tase2-sim/tests/common/certificates.rs"]
@@ -136,6 +137,73 @@ async fn metrics_when(address: SocketAddr, what: &str, wanted: impl Fn(&str) -> 
     timeout(LIMIT, waiting).await.expect(what)
 }
 
+/// Every line of a JSON log.
+fn objects(log: &str) -> Vec<Value> {
+    log.lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("{line}")))
+        .collect()
+}
+
+/// For a partner that calls, the log is what tells why it does not get in.
+#[tokio::test]
+async fn a_refused_caller_is_logged_with_the_partner_it_was_taken_for() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("refused-caller");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("points.csv"),
+        "partner,domain,name,type\nnorth,PARTNER_1,voltage,real\n",
+    )
+    .unwrap();
+    let authority = Authority::new();
+    authority.write_ca(&folder, "ca.pem");
+    authority.issue("127.0.0.1").write(&folder, "gateway");
+    let address = free();
+    let text = format!(
+        "points = \"points.csv\"\n\
+         [[partner]]\n\
+         name = \"north\"\n\
+         tase2_version = \"2000-08\"\n\
+         bilateral_table_id = \"TABLE_1\"\n\
+         domain = \"PARTNER_1\"\n\
+         tls = {{ certificate = \"gateway.pem\", key = \"gateway.key\", ca = \"ca.pem\", \
+         partner_name = \"127.0.0.1\" }}\n\
+         listen = \"{address}\"\n"
+    );
+    std::fs::write(folder.join("gateway.toml"), text).unwrap();
+    let log = folder.join("log.jsonl");
+    let _gateway = Gateway(
+        Command::new(env!("CARGO_BIN_EXE_gatewayd"))
+            .args(["run", "--log-format", "json", "--config"])
+            .arg(folder.join("gateway.toml"))
+            .stderr(Stdio::from(std::fs::File::create(&log).unwrap()))
+            .spawn()
+            .unwrap(),
+    );
+    let refused = async {
+        loop {
+            if let Ok(mut caller) = TcpStream::connect(address).await {
+                let _ = caller.write_all(b"not TLS at all\r\n\r\n").await;
+                let mut rest = Vec::new();
+                let _ = caller.read_to_end(&mut rest).await;
+            }
+            let written = std::fs::read_to_string(&log).unwrap();
+            // Whole lines only: the last may be half written.
+            let whole = written.rsplit_once('\n').map_or("", |(whole, _)| whole);
+            let lines = objects(whole);
+            if let Some(line) = lines
+                .into_iter()
+                .find(|line| line["fields"]["message"] == "a caller was refused")
+            {
+                return line;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let line = timeout(LIMIT, refused).await.expect("refused and said");
+    assert_eq!(line["span"]["partner"], "north", "{line}");
+}
+
 #[tokio::test]
 async fn a_disconnect_a_full_buffer_and_an_expiring_certificate_show() {
     let folder = prepared();
@@ -167,6 +235,17 @@ async fn a_disconnect_a_full_buffer_and_an_expiring_certificate_show() {
     };
     assert!((0.0..367.0 * DAY).contains(&left("own")), "{page}");
     assert!(left("partner") > 10_000.0 * DAY, "{page}");
+    // The outputs have certificates of their own.
+    for of in ["own", "authority"] {
+        let series = format!(
+            "tiegate_output_certificate_validity_seconds{{output=\"mqtt\",certificate=\"{of}\"}}"
+        );
+        assert!(figure(&page, &series).is_some(), "{of}: {page}");
+    }
+    let usable = "tiegate_mqtt_buffer_usable{partner=\"north\"}";
+    assert_eq!(figure(&page, usable), Some(1.0), "{page}");
+    assert_eq!(figure(&page, "tiegate_mqtt_buffer_errors_total"), Some(0.0));
+    assert!(!page.contains("switch"), "no point is named: {page}");
 
     // Changes until the buffer has to give some up.
     let labels = "{partner=\"north\"}";
@@ -217,10 +296,8 @@ async fn a_disconnect_a_full_buffer_and_an_expiring_certificate_show() {
 
     let log = std::fs::read_to_string(log).unwrap();
     assert!(!log.contains("PRIVATE KEY"));
-    let lines: Vec<Value> = log
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("{line}")))
-        .collect();
+    assert!(!log.contains("switch"), "no point is named: {log}");
+    let lines = objects(&log);
     let of_the_session = lines.iter().filter(|line| {
         let target = line["target"].as_str().unwrap_or_default();
         target.starts_with("tase2_client") || target.starts_with("tase2_mms")

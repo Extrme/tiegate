@@ -72,7 +72,10 @@ fn configuration(path: &Path, format: LogFormat) -> Option<Config> {
                     (Err(error), _) => unusable.push(format!("partner {name}: {error}")),
                     (Ok(Some(tls)), Security::Tls { warn_before, .. }) => {
                         for text in tls.warnings(*warn_before) {
-                            warning(&format!("partner {name}: {text}"));
+                            match format {
+                                LogFormat::Text => warning(&format!("partner {name}: {text}")),
+                                LogFormat::Json => warn!(partner = %name, "{text}"),
+                            }
                         }
                     }
                     _ => {}

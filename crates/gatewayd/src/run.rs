@@ -115,6 +115,8 @@ async fn way(partner: &Partner) -> Result<(Way, Option<Watched>), String> {
             let listener = TcpListener::bind(address)
                 .await
                 .map_err(|error| format!("partner {name}: cannot listen at {address}: {error}"))?;
+            // What it says of callers is said of this partner.
+            let _partner = info_span!("partner", partner = %name).entered();
             Way::Listen(Listen::new(listener, tls))
         }
     };
@@ -224,6 +226,22 @@ async fn asked_to_end() {
     interrupted.await;
 }
 
+/// The certificate files of the outputs, for the metrics.
+fn output_certificates(config: &Config) -> Vec<metrics::Certificate> {
+    let certificate = |output, of, file| metrics::Certificate { output, of, file };
+    let mut files = Vec::new();
+    if let Some(opcua) = &config.opcua {
+        // Where the server keeps the one it made or was given.
+        let own = opcua.pki.join("own/cert.der");
+        files.push(certificate("opcua", "own", own));
+    }
+    if let Some(mqtt) = &config.mqtt {
+        files.push(certificate("mqtt", "own", mqtt.certificate.clone()));
+        files.push(certificate("mqtt", "authority", mqtt.ca.clone()));
+    }
+    files
+}
+
 async fn serve_opcua(
     settings: &OpcUa,
     config: &Config,
@@ -296,6 +314,7 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
             let listener = TcpListener::bind(address)
                 .await
                 .map_err(|error| format!("metrics: cannot listen at {address}: {error}"))?;
+            let address = listener.local_addr().unwrap_or(address);
             info!(%address, "metrics are served");
             Some(listener)
         }
@@ -351,6 +370,7 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
             .into_iter()
             .flatten()
             .collect(),
+            certificates: output_certificates(&config),
         };
         watching.spawn(metrics::serve(listener, sources));
     }
@@ -403,6 +423,8 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
         }
     };
     info!("ending");
+    // Figures of outputs that are going would be taken for true.
+    watching.shutdown().await;
     // Asked a second time, it does not wait for anybody.
     tokio::spawn(async {
         asked_to_end().await;

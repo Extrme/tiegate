@@ -159,7 +159,7 @@ impl Publisher {
         let _ = self.stop.send(true);
         for task in [self.recording, self.sending] {
             if let Err(error) = task.await {
-                error!(%error, "the MQTT publisher has failed");
+                error!(partner = %self.partner, %error, "the MQTT publisher has failed");
             }
         }
     }

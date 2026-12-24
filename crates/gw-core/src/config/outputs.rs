@@ -1,5 +1,6 @@
-//! The tables `[opcua]`, `[mqtt]`, `[metrics]` and `[capture]`: what the
-//! gateway publishes to, and what operators look at. Each may be left out.
+//! The tables `[opcua]`, `[mqtt]`, `[metrics]`, `[capture]` and `[clock]`:
+//! what the gateway publishes to, what operators look at and what it holds
+//! itself against. Each may be left out.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU32};
@@ -7,10 +8,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::partners::{Document, Table, pem};
-use super::{Capture, Mqtt, OpcUa};
+use super::{Capture, Clock, Mqtt, OpcUa};
 
 const OPC_UA_PORT: u16 = 4840;
 const METRICS_PORT: u16 = 9464;
+const NTP_PORT: u16 = 123;
 const MQTT_PORT: i64 = 8883;
 const BUFFER_MB: i64 = 512;
 
@@ -104,6 +106,44 @@ pub(super) fn capture(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) 
         buffer: usize::try_from(kilobytes.unsigned_abs() * 1024).ok()?,
         files: usize::try_from(files).ok()?,
         pause: Duration::from_secs(pause.unsigned_abs()),
+    })
+}
+
+/// A server without a port is asked on that of NTP.
+fn with_port(server: &str) -> String {
+    if let Ok(address) = server.parse::<IpAddr>() {
+        return SocketAddr::new(address, NTP_PORT).to_string();
+    }
+    let ported = server
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+    match ported {
+        true => server.to_owned(),
+        false => format!("{server}:{NTP_PORT}"),
+    }
+}
+
+pub(super) fn clock(document: &mut Document<'_, '_>, top: &mut Table<'_, '_>) -> Option<Clock> {
+    let value = top.take("clock")?;
+    let mut table = document.table(top, "clock", value)?;
+    let server = document.required(&mut table, "ntp_server");
+    let server = server.map(|(value, server)| {
+        if server.is_empty() || server.contains(char::is_whitespace) {
+            document.wrong(
+                &table,
+                value,
+                "ntp_server is a host, with a port or without",
+            );
+        }
+        with_port(server)
+    });
+    let offset = document.number(&mut table, "max_offset_ms", 10..=3_600_000, 1_000);
+    let every = document.number(&mut table, "poll_s", 1..=86_400, 64);
+    document.finish(table);
+    Some(Clock {
+        server: server?,
+        max_offset: Duration::from_millis(offset.unsigned_abs()),
+        every: Duration::from_secs(every.unsigned_abs()),
     })
 }
 

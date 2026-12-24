@@ -18,7 +18,7 @@ const FOLDER: &str = "%status";
 
 /// Each node of a partner's status: its name, type and what it holds. Empty for
 /// what is not known yet.
-fn fields(status: &Status) -> [(&'static str, DataTypeId, Variant); 6] {
+fn fields(status: &Status) -> [(&'static str, DataTypeId, Variant); 7] {
     let last_report = status.last_report.map(date_time);
     let table_id = status.table_id.as_deref();
     let errors = status.errors;
@@ -48,6 +48,11 @@ fn fields(status: &Status) -> [(&'static str, DataTypeId, Variant); 6] {
             "BadMessages",
             DataTypeId::UInt64,
             errors.bad_messages.into(),
+        ),
+        (
+            "TimeImplausible",
+            DataTypeId::Boolean,
+            status.time_implausible.into(),
         ),
     ]
 }

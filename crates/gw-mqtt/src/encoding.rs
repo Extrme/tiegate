@@ -92,6 +92,7 @@ struct ConnectionPayload<'a> {
     failed_connects: u64,
     lost_connections: u64,
     bad_messages: u64,
+    time_implausible: bool,
 }
 
 /// UTC, to the millisecond. `None` for a time outside of the years that can be
@@ -162,6 +163,7 @@ impl Encoding for Json {
                 failed_connects: status.errors.failed_connects,
                 lost_connections: status.errors.lost_connections,
                 bad_messages: status.errors.bad_messages,
+                time_implausible: status.time_implausible,
             }),
         };
         message(topic::status(partner), &payload)

@@ -13,11 +13,14 @@ tase2-ber.workspace = true
 tase2-client.workspace = true
 tase2-mms.workspace = true
 tase2-osi.workspace = true
-tokio.workspace = true
+thiserror.workspace = true
+# The gateway's own clock is held against an NTP server, over UDP.
+tokio = { workspace = true, features = ["net"] }
 toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]

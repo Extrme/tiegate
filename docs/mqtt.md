@@ -131,10 +131,15 @@ removes it there.
     "table_id": "BT-7",
     "failed_connects": 0,
     "lost_connections": 1,
-    "bad_messages": 0
+    "bad_messages": 0,
+    "time_implausible": false
   }
 }
 ```
+
+`time_implausible` is `true` while the partner's timestamps cannot be right: its
+clock or the gateway's is off. The times of the points are published as they
+came.
 
 `state` is `DISCONNECTED`, `CONNECTING`, `CHECKING_TABLE`, `TRANSFER_SETS`,
 `SYNC`, `ACTIVE` or `LOCKED`. `{"state": "OFFLINE"}` is what the broker sends

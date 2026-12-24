@@ -3,6 +3,7 @@
 //! neither OPC UA nor MQTT.
 #![forbid(unsafe_code)]
 
+pub mod clock;
 pub mod config;
 pub mod feed;
 pub mod image;

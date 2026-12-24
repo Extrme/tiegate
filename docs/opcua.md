@@ -158,6 +158,7 @@ have such an identifier):
 | `LastReport` | DateTime | When the last report arrived, by the gateway's clock |
 | `TableId` | String | The bilateral table ID as last read from the partner |
 | `FailedConnects`, `LostConnections`, `BadMessages` | UInt64 | Counted since the start |
+| `TimeImplausible` | Boolean | The partner's timestamps cannot be right: its clock or the gateway's is off |
 
 Nothing known yet reads as `Bad_WaitingForInitialData`. The values carry no
 source time. States that follow each other faster than they are read are not

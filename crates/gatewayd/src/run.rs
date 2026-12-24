@@ -7,6 +7,7 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gw_core::clock::{self, Judge, Own};
 use gw_core::config::{Config, Endpoint, Mqtt, OpcUa, Partner, Security};
 use gw_core::feed::{self, Feed};
 use gw_core::image::ProcessImage;
@@ -311,6 +312,14 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
             watching.spawn(watch.instrument(span));
         }
     }
+    let clock = config.clock.clone().map(|settings| {
+        let (told, own) = watch::channel(Own::default());
+        watching.spawn(clock::watch_own(settings, told));
+        own
+    });
+    if clock.is_none() {
+        warn!("the gateway's own clock is not checked: there is no [clock] in the configuration");
+    }
     // Before anything is started: what cannot be set up ends the start.
     if let Some(capture) = &config.capture {
         captures::prepare(capture)?;
@@ -377,6 +386,7 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
             .flatten()
             .collect(),
             certificates: output_certificates(&config),
+            clock,
         };
         watching.spawn(metrics::serve(listener, sources));
     }
@@ -406,7 +416,8 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
             Way::Dial(dial) => session::start(Recorded::new(dial, ring), settings),
             Way::Listen(listen) => session::start(Recorded::new(listen, ring), settings),
         };
-        let feed = Feed::new(&config.points, Arc::clone(&image), status);
+        let judge = Judge::new(partner.limits.time_tolerance, partner.reports.buffer_time);
+        let feed = Feed::new(&config.points, Arc::clone(&image), status).judging(judge);
         let name = partner.name.clone();
         // It stops the reports, removes the data sets and says goodbye.
         let patience = partner.limits.setup_timeout * 3 + MARGIN;

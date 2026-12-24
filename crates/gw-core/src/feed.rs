@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tase2_client::check::{Expected, Refusal, Version};
 use tase2_client::point::{Flags, Number, Source, Validity as Said};
@@ -14,9 +15,10 @@ use tase2_mms::initiate::Limits;
 use tase2_mms::variable::ObjectName;
 use tase2_osi::association::AssociationConfig;
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::{info, warn};
 
-use crate::config::{self, Partner, Security, Tase2Version};
+use crate::clock::Judge;
+use crate::config::{self, Partner, PartnerLimits, Security, Tase2Version};
 use crate::image::ProcessImage;
 use crate::point::{
     Cause, Origin, PointId, PointUpdate, Quality, State, Timestamp, Validity, Value,
@@ -148,6 +150,7 @@ pub struct Feed {
     status: PartnerStatus,
     /// Whether the connection is active.
     active: bool,
+    judge: Judge,
 }
 
 impl Feed {
@@ -163,6 +166,38 @@ impl Feed {
             image,
             status,
             active: false,
+            judge: Judge::new(PartnerLimits::default().time_tolerance, Duration::ZERO),
+        }
+    }
+
+    /// Judges the partner's timestamps by `judge` instead of the default.
+    pub fn judging(mut self, judge: Judge) -> Self {
+        self.judge = judge;
+        self
+    }
+
+    /// What the values of a report say about the partner's clock. Only looks:
+    /// no time is changed.
+    fn judge(&mut self, updates: &[PointUpdate]) {
+        let judgement = self.judge.judge(updates);
+        let was = self.status.get().time_implausible;
+        self.status.change(|status| {
+            status.time_offset_ms = judgement.offset_ms.or(status.time_offset_ms);
+            status.future_times += judgement.future;
+            status.time_implausible = judgement.off.unwrap_or(status.time_implausible);
+        });
+        let partner = &self.partner;
+        match judgement.off {
+            Some(true) if !was => {
+                let offset_ms = judgement.offset_ms;
+                warn!(
+                    %partner,
+                    offset_ms,
+                    "the partner's times cannot be right: check its clock and ours"
+                );
+            }
+            Some(false) if was => info!(%partner, "the partner's times are plausible again"),
+            _ => {}
         }
     }
 
@@ -215,7 +250,10 @@ impl Feed {
                     Reached::Locked => ConnectionState::Locked,
                 };
                 match reached {
-                    Reached::Active => self.active = true,
+                    Reached::Active => {
+                        self.active = true;
+                        self.judge.reset();
+                    }
                     Reached::Disconnected => self.lost(),
                     // A locked connection is not told to have failed.
                     Reached::Locked => {
@@ -264,6 +302,10 @@ impl Feed {
                     .into_iter()
                     .filter_map(|update| self.update(update, now))
                     .collect();
+                // What is told during the setup may have waited for its end.
+                if self.active {
+                    self.judge(&updates);
+                }
                 let refused = count - updates.len() + self.image.apply(updates);
                 if refused > 0 {
                     let partner = &self.partner;

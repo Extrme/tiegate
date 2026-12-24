@@ -18,8 +18,8 @@ use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
 use super::{
-    Capture, Endpoint, Mqtt, OpcUa, Partner, PartnerLimits, Problems, STATE_CHANGE_LIMIT, Security,
-    Tase2Version, outputs,
+    Capture, Clock, Endpoint, Mqtt, OpcUa, Partner, PartnerLimits, Problems, STATE_CHANGE_LIMIT,
+    Security, Tase2Version, outputs,
 };
 
 /// What the file says, as far as it could be read.
@@ -37,6 +37,7 @@ pub(super) struct File {
     pub mqtt: Option<Mqtt>,
     pub metrics: Option<SocketAddr>,
     pub capture: Option<Capture>,
+    pub clock: Option<Clock>,
 }
 
 pub(super) struct Document<'t, 'p> {
@@ -210,6 +211,7 @@ pub(super) fn read(
     file.mqtt = outputs::mqtt(&mut document, &mut top);
     file.metrics = outputs::metrics(&mut document, &mut top);
     file.capture = outputs::capture(&mut document, &mut top);
+    file.clock = outputs::clock(&mut document, &mut top);
 
     match top.take("partner") {
         None => document.missing(&top, "there is no [[partner]]"),
@@ -585,6 +587,7 @@ fn limits(document: &mut Document<'_, '_>, partner: &mut Table<'_, '_>) -> Partn
         ("keepalive_s", &mut limits.keepalive),
         ("backoff_first_s", &mut limits.backoff_first),
         ("backoff_longest_s", &mut limits.backoff_longest),
+        ("time_tolerance_s", &mut limits.time_tolerance),
     ] {
         let default = i64::try_from(limit.as_secs()).unwrap_or(1);
         let seconds = document.number(&mut table, key, 1..=3600, default);

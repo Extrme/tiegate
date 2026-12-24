@@ -38,6 +38,19 @@ pub struct Config {
     pub metrics: Option<SocketAddr>,
     /// Whether the latest messages are kept and written as captures.
     pub capture: Option<Capture>,
+    /// What the gateway's own clock is held against, if it is.
+    pub clock: Option<Clock>,
+}
+
+/// The NTP server the gateway's clock is held against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clock {
+    /// Host and port.
+    pub server: String,
+    /// Further off than this is an alarm.
+    pub max_offset: Duration,
+    /// How often the server is asked.
+    pub every: Duration,
 }
 
 /// Captures of what the partners and we said last. They hold partner data.
@@ -157,6 +170,9 @@ pub struct PartnerLimits {
     pub backoff_longest: Duration,
     pub max_message: usize,
     pub max_outstanding: u16,
+    /// How far a timestamp of the partner may be off before it cannot be
+    /// right.
+    pub time_tolerance: Duration,
 }
 
 impl Default for PartnerLimits {
@@ -170,6 +186,7 @@ impl Default for PartnerLimits {
             backoff_longest: Duration::from_secs(60),
             max_message: 64 * 1024,
             max_outstanding: 5,
+            time_tolerance: Duration::from_secs(60),
         }
     }
 }
@@ -324,6 +341,7 @@ fn read(path: &Path, points_needed: bool) -> Result<Config, Vec<Problem>> {
             mqtt: file.mqtt,
             metrics: file.metrics,
             capture: file.capture,
+            clock: file.clock,
         })
     } else {
         Err(found)

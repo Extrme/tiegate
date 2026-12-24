@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use gw_core::clock::Own;
 use gw_core::image::ProcessImage;
 use gw_core::status::{ConnectionState, PartnerStatus};
 use gw_mqtt::{Buffer, Discarded};
@@ -22,7 +23,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tase2_client::tls::{Dated, Tls, ends};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::{sleep, timeout};
 
 /// How many may ask at the same time, how long one may take, and how long the
@@ -65,6 +66,8 @@ pub(crate) struct Sources {
     /// The outputs there are, by the names they follow the image with.
     pub(crate) outputs: Vec<&'static str>,
     pub(crate) certificates: Vec<Certificate>,
+    /// What is known of our own clock, where it is checked.
+    pub(crate) clock: Option<watch::Receiver<Own>>,
 }
 
 /// What has to be read from disk, which may take as long as a disk takes.
@@ -319,12 +322,65 @@ fn certificates(sources: &Sources) -> Family {
     left
 }
 
+/// What the partners' timestamps and our own clock are like.
+fn clocks(sources: &Sources) -> [Family; 6] {
+    let mut implausible = Family::new(
+        "tiegate_partner_time_implausible",
+        "gauge",
+        "1 while the partner's timestamps cannot be right",
+    );
+    let mut offset = Family::new(
+        "tiegate_partner_time_offset_seconds",
+        "gauge",
+        "The newest time of a change in the latest report minus when it arrived",
+    );
+    let mut future = Family::new(
+        "tiegate_partner_future_times_total",
+        "counter",
+        "Values with a time further ahead than tolerated",
+    );
+    for partner in &sources.partners {
+        let labels = [("partner", partner.status.partner())];
+        let status = partner.status.get();
+        implausible.add(&labels, u8::from(status.time_implausible));
+        if let Some(millis) = status.time_offset_ms {
+            offset.add(&labels, millis as f64 / 1_000.0);
+        }
+        future.add(&labels, status.future_times);
+    }
+    let mut own_offset = Family::new(
+        "tiegate_clock_offset_seconds",
+        "gauge",
+        "How far the gateway's clock was ahead of the NTP server at its last answer",
+    );
+    let mut own_off = Family::new(
+        "tiegate_clock_off",
+        "gauge",
+        "1 if that was further than tolerated",
+    );
+    let mut age = Family::new(
+        "tiegate_clock_answer_age_seconds",
+        "gauge",
+        "Since the NTP server last answered",
+    );
+    if let Some(clock) = &sources.clock {
+        let own = *clock.borrow();
+        if let (Some(micros), Some(answered)) = (own.offset_us, own.answered) {
+            own_offset.add(&[], micros as f64 / 1_000_000.0);
+            own_off.add(&[], u8::from(own.off));
+            age.add(&[], answered.elapsed().as_secs_f64());
+        }
+    }
+    [implausible, offset, future, own_offset, own_off, age]
+}
+
 /// Everything, as one page.
 fn page(sources: &Sources, disk: Option<&Disk>) -> String {
     let families = connections(sources)
         .into_iter()
         .chain(merged(sources))
         .chain(buffer(sources, disk))
+        .chain(clocks(sources))
         .chain([certificates(sources), outputs(sources, disk)]);
     families.map(|family| family.text).collect()
 }
@@ -421,6 +477,7 @@ mod tests {
             buffer: None,
             outputs: Vec::new(),
             certificates: Vec::new(),
+            clock: None,
         });
         let turn = Arc::new(Semaphore::new(1));
         let hanging = Arc::clone(&turn).acquire_owned().await.unwrap();

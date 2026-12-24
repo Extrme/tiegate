@@ -1,6 +1,7 @@
 //! The server: encrypted endpoints only, users known by their certificate, and
 //! client certificates that a person has trusted.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 use gw_core::config::Point;
 use gw_core::image::Subscription;
+use gw_core::status::PartnerStatus;
 use opcua::crypto::{ApplicationCertificateKind, CertificateStore, SecurityPolicy, X509};
 use opcua::server::diagnostics::NamespaceMetadata;
 use opcua::server::node_manager::memory::{SimpleNodeManager, simple_node_manager};
@@ -18,6 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{error, warn};
 
+use crate::diagnostics;
 use crate::nodes::{self, NAMESPACE};
 use crate::users::Users;
 
@@ -99,6 +102,8 @@ pub struct Server {
     /// Of our namespace.
     index: u16,
     feed: Option<JoinHandle<()>>,
+    /// The tasks that keep the status nodes of each partner.
+    status_feeds: HashMap<String, JoinHandle<()>>,
 }
 
 impl Server {
@@ -196,6 +201,7 @@ impl Server {
             manager,
             index,
             feed: None,
+            status_feeds: HashMap::new(),
         })
     }
 
@@ -227,6 +233,52 @@ impl Server {
         }));
     }
 
+    /// Shows the status of a partner's connection from now on, in nodes under
+    /// `partner/%status`.
+    pub fn diagnostics(&mut self, status: &PartnerStatus) {
+        let partner = status.partner().to_owned();
+        let mut changes = status.follow();
+        let index = self.index;
+        let mut shown = changes.borrow_and_update().clone();
+        let space = self.manager.address_space();
+        {
+            let mut space = space.write();
+            diagnostics::add(&mut space, index, &partner);
+            // All of it: the nodes may be there from an earlier call.
+            let subscriptions = self.handle.subscriptions();
+            diagnostics::publish(&mut space, subscriptions, index, &partner, None, &shown);
+        }
+        let manager = Arc::clone(&self.manager);
+        let subscriptions = Arc::clone(self.handle.subscriptions());
+        let name = partner.clone();
+        let before = self.status_feeds.remove(&partner);
+        if let Some(before) = &before {
+            before.abort();
+        }
+        let feed = tokio::spawn(async move {
+            // It may be writing still: once it has ended, ours is written again.
+            if let Some(before) = before {
+                let _ = before.await;
+                let mut space = manager.address_space().write();
+                diagnostics::publish(&mut space, &subscriptions, index, &name, None, &shown);
+            }
+            while changes.changed().await.is_ok() {
+                let status = changes.borrow_and_update().clone();
+                let mut space = manager.address_space().write();
+                let before = Some(&shown);
+                diagnostics::publish(&mut space, &subscriptions, index, &name, before, &status);
+                shown = status;
+            }
+            error!(
+                partner = name,
+                "nobody keeps the status of this partner any more"
+            );
+            let mut space = manager.address_space().write();
+            diagnostics::abandoned(&mut space, &subscriptions, index, &name, &shown);
+        });
+        self.status_feeds.insert(partner, feed);
+    }
+
     /// Ends the server. Once this returns, the port is free.
     pub async fn stop(mut self) {
         self.handle.cancel();
@@ -244,7 +296,8 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.handle.cancel();
-        for task in [&self.task, &self.feed].into_iter().flatten() {
+        let tasks = [&self.task, &self.feed].into_iter().flatten();
+        for task in tasks.chain(self.status_feeds.values()) {
             task.abort();
         }
     }

@@ -21,6 +21,7 @@ name = "north"
 tase2_version = "2000-08"              # or "1996-08"
 bilateral_table_id = "TABLE_1"
 domain = "PARTNER_1"                  # the partner's domain with the table ID
+# data_set_prefix = "TieGate_"        # ends in _; two gateways on one domain need two
 connect = "192.0.2.10:102"             # or listen = "0.0.0.0:102"
 
 # Without TLS: nothing is encrypted and nobody is authenticated. For a test

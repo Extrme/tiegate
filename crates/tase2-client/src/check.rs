@@ -194,7 +194,7 @@ fn place(point: &ObjectName) -> (Option<&str>, &str) {
 
 /// An error of access, or "object undefined" among those of definitions: there
 /// is nothing to list for us there.
-fn says_nothing_there(error: ServiceError) -> bool {
+pub(crate) fn says_nothing_there(error: ServiceError) -> bool {
     error.class == 7 || (error.class, error.code) == (2, 1)
 }
 

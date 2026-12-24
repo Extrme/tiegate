@@ -1126,6 +1126,7 @@ version = "0.1.0"
 dependencies = [
  "csv",
  "tase2-ber",
+ "tase2-client",
  "tase2-osi",
  "tokio",
  "toml",

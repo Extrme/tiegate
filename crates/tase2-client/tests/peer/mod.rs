@@ -65,6 +65,12 @@ pub struct Holds {
     pub after_write: Vec<InformationReport>,
     /// Sent right after the answer to the next read of a data set.
     pub after_answer: Vec<InformationReport>,
+    /// Holds these once it has answered the next read of a data set.
+    pub after_read: Vec<(ObjectName, Data)>,
+    /// Sent ahead of the answer to the next write that stops a transfer set.
+    pub before_stop: Vec<InformationReport>,
+    /// Leaves the read of a data set unanswered.
+    pub ignores_list_reads: bool,
     /// Answers the read of a data set with an error.
     pub refuses_list_reads: bool,
     /// Whether it answers requests at all.
@@ -120,6 +126,9 @@ impl Default for Holds {
             before_answer: Vec::new(),
             after_answer: Vec::new(),
             after_write: Vec::new(),
+            after_read: Vec::new(),
+            before_stop: Vec::new(),
+            ignores_list_reads: false,
             refuses_list_reads: false,
             silent: false,
             drop_after: None,
@@ -389,23 +398,29 @@ impl Peer {
                     if silent {
                         continue;
                     }
-                    if service.number == 4
-                        && matches!(parse_read_request(&service), Ok(Variables::List(_)))
-                    {
-                        let (ahead, behind) = {
-                            let mut holds = self.holds.lock().unwrap();
-                            let ahead = std::mem::take(&mut holds.before_answer);
-                            (ahead, std::mem::take(&mut holds.after_answer))
-                        };
-                        for report in ahead {
-                            let report = Pdu::Unconfirmed(report_service(&report));
-                            let _ = link.association.send(&report.encode()).await;
-                        }
+                    let reads_set = service.number == 4
+                        && matches!(parse_read_request(&service), Ok(Variables::List(_)));
+                    let mut ahead = Vec::new();
+                    if reads_set {
+                        let mut holds = self.holds.lock().unwrap();
+                        ahead = std::mem::take(&mut holds.before_answer);
                         // With the answer on its way, before anything else.
-                        following = behind;
+                        following = std::mem::take(&mut holds.after_answer);
                     }
                     if service.number == 5 {
-                        following = std::mem::take(&mut self.holds.lock().unwrap().after_write);
+                        let (_, values) = parse_write_request(&service).unwrap();
+                        let mut holds = self.holds.lock().unwrap();
+                        if values.last().is_some_and(|written| !enabled(written)) {
+                            ahead = std::mem::take(&mut holds.before_stop);
+                        }
+                        following = std::mem::take(&mut holds.after_write);
+                    }
+                    for report in ahead {
+                        let report = Pdu::Unconfirmed(report_service(&report));
+                        let _ = link.association.send(&report.encode()).await;
+                    }
+                    if reads_set && self.holds.lock().unwrap().ignores_list_reads {
+                        continue;
                     }
                     let answer = match service.number {
                         1 => self.names(&service),
@@ -424,6 +439,11 @@ impl Peer {
                         },
                         other => panic!("service {other}"),
                     };
+                    if reads_set {
+                        let mut holds = self.holds.lock().unwrap();
+                        let then = std::mem::take(&mut holds.after_read);
+                        holds.variables.extend(then);
+                    }
                     match answer {
                         Ok(service) => Pdu::ConfirmedResponse { invoke_id, service },
                         Err(error) => Pdu::ConfirmedError { invoke_id, error },

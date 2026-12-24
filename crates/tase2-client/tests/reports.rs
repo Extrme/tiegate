@@ -273,6 +273,128 @@ async fn a_read_that_fails_ends_the_attempt_and_loses_no_report() {
     assert_eq!(peer.holds.lock().unwrap().sending(), Vec::<String>::new());
 }
 
+/// Two names and one value: nothing that can be decoded.
+fn garbled() -> InformationReport {
+    InformationReport {
+        variables: Variables::Each(points()[..2].to_vec()),
+        results: vec![Ok(float(1.0))],
+    }
+}
+
+/// Everything told until the attempt has failed or the session is active.
+async fn outcome(session: &mut Session) -> Vec<Event> {
+    let mut told = Vec::new();
+    loop {
+        let event = next(session).await;
+        let done = matches!(event, Event::State(State::Active | State::Disconnected));
+        told.push(event);
+        if done {
+            return told;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_lost_during_the_read_has_it_read_again() {
+    let peer = Peer::default();
+    let [_, second, _] = points().try_into().unwrap();
+    peer.change(|holds| {
+        holds.variables.insert(second.clone(), float(1.0));
+        // It changes, and the report that says so cannot be read.
+        holds.before_answer = vec![garbled()];
+        holds.after_read = vec![(second.clone(), float(2.0))];
+    });
+    let mut session = start(peer.clone(), settings());
+    let told = outcome(&mut session).await;
+    assert!(told.contains(&Event::State(State::Sync)), "{told:?}");
+    assert!(told.contains(&Event::Lost(1)), "{told:?}");
+    assert_eq!(told.last(), Some(&Event::State(State::Active)), "{told:?}");
+    let last = told.iter().rev().find_map(|event| match event {
+        Event::Updates(updates) => updates.iter().rev().find(|u| u.point == second),
+        _ => None,
+    });
+    assert_eq!(last.map(|u| u.data.value), Some(Number::Real(2.0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_lost_or_told_while_an_attempt_fails_is_not_dropped() {
+    let peer = Peer::default();
+    let [_, second, _] = points().try_into().unwrap();
+    peer.change(|holds| {
+        holds.refuses_list_reads = true;
+        holds.before_answer = vec![garbled()];
+        holds.before_stop = vec![each(&second, float(2.0))];
+    });
+    let mut session = start(peer.clone(), settings());
+    let told = outcome(&mut session).await;
+    assert!(told.contains(&Event::Lost(1)), "{told:?}");
+    let updates = told.iter().filter_map(|event| match event {
+        Event::Updates(updates) => Some(brief(updates)),
+        _ => None,
+    });
+    assert_eq!(updates.flatten().count(), 1, "{told:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_is_never_answered_ends_with_the_setup_time() {
+    let peer = Peer::default();
+    peer.change(|holds| holds.ignores_list_reads = true);
+    let mut settings = settings();
+    settings.setup_timeout = Duration::from_secs(5);
+    let mut session = start(peer.clone(), settings);
+    let reason = loop {
+        if let Event::Failed(reason) = next(&mut session).await {
+            break reason;
+        }
+    };
+    assert!(reason.contains("did not end in time"), "{reason}");
+
+    // Nobody reads any more while a read is waited for.
+    let peer = Peer::default();
+    peer.change(|holds| holds.ignores_list_reads = true);
+    let mut session = start(peer.clone(), self::settings());
+    while next(&mut session).await != Event::State(State::Sync) {}
+    let Session { events, task, .. } = session;
+    drop(events);
+    task.await.unwrap();
+    assert_eq!(peer.holds.lock().unwrap().sending(), Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_that_is_slow_is_not_taken_for_a_slow_partner() {
+    let peer = Peer::default();
+    peer.change(|holds| {
+        // More complaints than the reader has room for.
+        let unknown = InformationReport {
+            variables: Variables::List(ObjectName::domain(DOMAIN, "Other")),
+            results: vec![Ok(float(1.0))],
+        };
+        holds.before_answer = vec![unknown; 100];
+    });
+    let mut settings = settings();
+    // A second data set, asked for only after the reader is back.
+    settings.points[2].kind = PointKind::State;
+    let waited = settings.setup_timeout * 2;
+    let mut session = start(peer.clone(), settings);
+    while next(&mut session).await != Event::State(State::Sync) {}
+    sleep(waited).await;
+    let told = outcome(&mut session).await;
+    assert_eq!(told.last(), Some(&Event::State(State::Active)), "{told:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_value_that_cannot_be_read_still_outdates_the_answer() {
+    let peer = Peer::default();
+    let [_, second, _] = points().try_into().unwrap();
+    peer.change(|holds| {
+        holds.variables.insert(second.clone(), float(1.0));
+        holds.before_answer = vec![each(&second, Data::Boolean(true))];
+    });
+    let mut session = start(peer.clone(), settings());
+    let values = synchronised(&mut session).await;
+    assert_eq!(values.get(&second), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_arrived_before_the_connection_ended_still_counts() {
     let peer = Peer::default();

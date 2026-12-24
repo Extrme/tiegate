@@ -69,6 +69,8 @@ pub struct Holds {
     pub after_read: Vec<(ObjectName, Data)>,
     /// Sent ahead of the answer to the next write that stops a transfer set.
     pub before_stop: Vec<InformationReport>,
+    /// Answers the list of domains with an error.
+    pub refuses_domains: bool,
     /// Leaves the read of a data set unanswered.
     pub ignores_list_reads: bool,
     /// Answers the read of a data set with an error.
@@ -130,6 +132,7 @@ impl Default for Holds {
             after_write: Vec::new(),
             after_read: Vec::new(),
             before_stop: Vec::new(),
+            refuses_domains: false,
             ignores_list_reads: false,
             refuses_list_reads: false,
             silent: false,
@@ -285,7 +288,14 @@ impl Peer {
         if let Some(error) = holds.refuses_names {
             return Err(error);
         }
-        let names: Option<Vec<String>> = if request.class == NameClass::VariableLists {
+        if request.class == NameClass::Domains && holds.refuses_domains {
+            return Err(ServiceError { class: 7, code: 3 });
+        }
+        let names: Option<Vec<String>> = if request.class == NameClass::Domains {
+            let mut domains: Vec<String> = holds.lists.keys().flatten().cloned().collect();
+            domains.sort();
+            Some(domains)
+        } else if request.class == NameClass::VariableLists {
             let in_domain = holds
                 .data_sets
                 .keys()
@@ -578,5 +588,6 @@ pub fn settings() -> Settings {
             first: Duration::from_secs(5),
             longest: Duration::from_secs(5),
         },
+        remove_data_sets: false,
     }
 }

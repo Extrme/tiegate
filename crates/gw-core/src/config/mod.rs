@@ -211,6 +211,16 @@ impl Problems {
 /// Reads the configuration at `path` and the point list it names. Paths in it
 /// are relative to its folder. Nothing is connected to.
 pub fn load(path: &Path) -> Result<Config, Vec<Problem>> {
+    read(path, true)
+}
+
+/// Like [`load`], but a point list need not be named: enough to reach a partner
+/// before the gateway is configured.
+pub fn load_profile(path: &Path) -> Result<Config, Vec<Problem>> {
+    read(path, false)
+}
+
+fn read(path: &Path, points_needed: bool) -> Result<Config, Vec<Problem>> {
     let mut problems = Problems::new(path);
     let folder = path.parent().unwrap_or(Path::new(""));
     let text = match std::fs::read_to_string(path) {
@@ -220,7 +230,7 @@ pub fn load(path: &Path) -> Result<Config, Vec<Problem>> {
             return Err(problems.found);
         }
     };
-    let file = partners::read(&text, folder, &mut problems);
+    let file = partners::read(&text, folder, points_needed, &mut problems);
     let mut found = problems.found;
 
     let mut points = Vec::new();

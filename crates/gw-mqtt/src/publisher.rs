@@ -3,13 +3,14 @@
 //! out of the buffer before the broker has confirmed it.
 
 use std::collections::VecDeque;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gw_core::image::{PointState, ProcessImage};
 use gw_core::status::{PartnerStatus, Status};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{error, warn};
@@ -32,9 +33,34 @@ const UNANSWERED: usize = 1_000;
 const GATHER: Duration = Duration::from_millis(100);
 /// How long the broker may take to confirm that the gateway is going.
 const LEAVING: Duration = Duration::from_secs(5);
+/// How far the replay may catch up after it was held up.
+const CATCH_UP: Duration = Duration::from_millis(100);
 
-/// A message on its way, and the record it carries, if it carries one.
-type Sent = (Receipt, Option<u64>);
+/// What can be set about a publisher.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    /// How many records that are late are sent in a second, at most. Live
+    /// values are not limited and go first.
+    pub replay_per_second: NonZeroU32,
+    /// How many records that are late may wait for the broker's answer. What
+    /// happens now is queued behind no more than these, which on a slow link
+    /// also holds the replay below its rate. Brokers commonly take 20 messages
+    /// at a time.
+    pub replay_unanswered: NonZeroU16,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            replay_per_second: const { NonZeroU32::new(1_000).unwrap() },
+            replay_unanswered: const { NonZeroU16::new(16).unwrap() },
+        }
+    }
+}
+
+/// A message on its way, the record it carries, if it carries one, and the
+/// place it takes among the late ones.
+type Sent = (Receipt, Option<u64>, Option<OwnedSemaphorePermit>);
 
 /// A running publisher of one partner.
 #[derive(Debug)]
@@ -54,14 +80,16 @@ impl Publisher {
     ///
     /// Every change goes into the buffer. On every connection, the state of
     /// the partner connection is sent first, then the latest of every point, so
-    /// that the broker retains them; then what is in the buffer, oldest first:
-    /// as history what was there before the connection, and then every change.
+    /// that the broker retains them; then every change from there on. Beside
+    /// them what was in the buffer before the connection is sent as history,
+    /// oldest first and no faster than `options` say.
     pub fn start(
         image: &Arc<ProcessImage>,
         status: &PartnerStatus,
         link: impl Link,
         encoding: Arc<dyn Encoding>,
         buffer: Arc<Buffer>,
+        options: Options,
     ) -> Self {
         let partner: Arc<str> = status.partner().into();
         let (stop, stopped) = watch::channel(false);
@@ -86,6 +114,8 @@ impl Publisher {
             stored: watermark,
             refused: Arc::clone(&refused),
             stopped,
+            replay_every: Duration::from_secs(1) / options.replay_per_second.get(),
+            late_places: Arc::new(Semaphore::new(options.replay_unanswered.get().into())),
         };
         Self {
             partner,
@@ -142,7 +172,7 @@ async fn answers(
         let gathered = !confirmed.is_empty() || !set_aside.is_empty();
         let answer = async {
             match waiting.front_mut() {
-                Some((receipt, _)) => receipt.await,
+                Some((receipt, _, _)) => receipt.await,
                 None => std::future::pending().await,
             }
         };
@@ -152,7 +182,7 @@ async fn answers(
                 None => open = false,
             },
             delivery = answer => {
-                let record = waiting.pop_front().and_then(|(_, record)| record);
+                let record = waiting.pop_front().and_then(|(_, record, _)| record);
                 if !gathered {
                     due = Instant::now() + GATHER;
                 }
@@ -206,6 +236,10 @@ struct Worker {
     stored: watch::Receiver<Option<u64>>,
     refused: Arc<AtomicU64>,
     stopped: watch::Receiver<bool>,
+    /// The time between two records of the replay.
+    replay_every: Duration,
+    /// One for each record of the replay that may be without an answer.
+    late_places: Arc<Semaphore>,
 }
 
 /// What there is to send next.
@@ -217,6 +251,14 @@ enum Next {
     Buffered(u64, PointState, bool),
 }
 
+/// A place in the buffer: what has been read and not yet sent, and where to
+/// read on.
+#[derive(Default)]
+struct Cursor {
+    from: u64,
+    read: VecDeque<Record>,
+}
+
 /// Where a connection has got to.
 #[derive(Default)]
 struct Position {
@@ -224,10 +266,15 @@ struct Position {
     snapshot: VecDeque<(u64, PointState)>,
     /// Records before this number are late.
     since: u64,
-    /// The number to read the buffer from.
-    from: u64,
-    /// Read and not yet sent.
-    read: VecDeque<Record>,
+    /// In the records that are newer than the connection.
+    live: Cursor,
+    /// Points whose newer record was discarded before it could be sent. They
+    /// are told as they now are, after what was read with them.
+    lost: VecDeque<(u64, PointState)>,
+    /// In those that are late.
+    late: Cursor,
+    /// Whether all that are late have been read.
+    replayed: bool,
 }
 
 impl Worker {
@@ -248,6 +295,8 @@ impl Worker {
         // points.
         let mut after_status = false;
         let mut failures = Seldom::default();
+        // When the replay may send its next record.
+        let mut replay_at = Instant::now();
         loop {
             if *self.stopped.borrow() {
                 break;
@@ -274,9 +323,13 @@ impl Worker {
                 position = Position {
                     snapshot: picture.points.into_values().collect(),
                     since: picture.next,
-                    from: 0,
-                    read: VecDeque::new(),
+                    live: Cursor {
+                        from: picture.next,
+                        ..Cursor::default()
+                    },
+                    ..Position::default()
                 };
+                replay_at = Instant::now();
                 statuses.mark_changed();
                 // The status goes first: a reader learns how far to trust the
                 // rest.
@@ -284,43 +337,56 @@ impl Worker {
             }
             let status_waits = statuses.has_changed().unwrap_or(false);
             let watermark = self.stored.borrow_and_update().unwrap_or_default();
+            let replay_open = !position.replayed && self.late_places.available_permits() > 0;
+            let replay_due = replay_open && Instant::now() >= replay_at;
+            // In this order: the latest of every point, what happens now, and
+            // beside that what is late.
             let next = if status_waits && !after_status {
                 statuses.borrow_and_update();
                 Next::Status
             } else if let Some((number, state)) = position.snapshot.pop_front() {
                 Next::Snapshot(number, state)
-            } else if let Some(held) = position.read.pop_front() {
-                match record::read(&held.data) {
-                    Some(state) => {
-                        let late = held.number < position.since;
-                        Next::Buffered(held.number, state, late)
-                    }
-                    None => {
-                        self.drop_unreadable(held.number).await;
-                        continue;
-                    }
+            } else if let Some(held) = position.live.read.pop_front() {
+                match self.buffered(held, false).await {
+                    Some(next) => next,
+                    None => continue,
                 }
-            } else if position.from < watermark {
-                let (from, partner) = (position.from, Arc::clone(&self.partner));
-                let read = access(&self.buffer, move |buffer| {
-                    buffer.read(&partner, from, CHUNK)
-                });
-                match read.await {
-                    Ok(records) => {
-                        position.from = records.last().map_or(watermark, |last| last.number + 1);
-                        position.read = records.into();
+            } else if let Some((number, state)) = position.lost.pop_front() {
+                Next::Snapshot(number, state)
+            } else if position.live.from < watermark {
+                let from = position.live.from;
+                match self.read(from, &mut failures).await {
+                    Some(records) => {
+                        let next = records.last().map_or(watermark, |last| last.number + 1);
+                        position.lost = self.latest.lock().unread(from..next, &records);
+                        position.live.from = next;
+                        position.live.read = records.into();
                     }
-                    Err(problem) => {
-                        if failures.now() {
-                            error!(
-                                partner = &*self.partner,
-                                problem, "the buffer cannot be read"
-                            );
+                    // The status needs no buffer and keeps going out.
+                    None => after_status = false,
+                }
+                continue;
+            } else if replay_due && let Some(held) = position.late.read.pop_front() {
+                let catch_up = Instant::now().checked_sub(CATCH_UP);
+                replay_at = catch_up.map_or(replay_at, |from| replay_at.max(from));
+                replay_at += self.replay_every;
+                match self.buffered(held, true).await {
+                    Some(next) => next,
+                    None => continue,
+                }
+            } else if replay_due {
+                let from = position.late.from;
+                match self.read(from, &mut failures).await {
+                    Some(records) => {
+                        let since = position.since;
+                        let older = records.into_iter().take_while(|held| held.number < since);
+                        position.late.read = older.collect();
+                        match position.late.read.back() {
+                            Some(last) => position.late.from = last.number + 1,
+                            None => position.replayed = true,
                         }
-                        sleep(RETRY).await;
-                        // The status needs no buffer and keeps going out.
-                        after_status = false;
                     }
+                    None => after_status = false,
                 }
                 continue;
             } else if status_waits {
@@ -344,13 +410,20 @@ impl Worker {
                         // The recorder has ended: the image is gone.
                         Err(_) => break,
                     },
+                    _ = sleep_until(replay_at), if replay_open => continue,
+                    // A place for the next late record becomes free.
+                    _ = self.late_places.acquire(), if !position.replayed && !replay_open => continue,
                 }
             };
             after_status = matches!(next, Next::Status);
             let (message, record) = self.message(&next);
+            let late = matches!(next, Next::Buffered(_, _, true));
+            let place = late.then(|| Arc::clone(&self.late_places).try_acquire_owned());
+            let place = place.and_then(Result::ok);
             let send = async {
                 let receipt = link.publish(message).await?;
-                receipts.send((receipt, record)).await.map_err(|_| Closed)
+                let sent = (receipt, record, place);
+                receipts.send(sent).await.map_err(|_| Closed)
             };
             tokio::select! {
                 biased;
@@ -390,7 +463,33 @@ impl Worker {
         }
     }
 
-    async fn drop_unreadable(&self, number: u64) {
+    /// The records from `from` on; `None`, after a wait, if the buffer fails.
+    async fn read(&self, from: u64, failures: &mut Seldom) -> Option<Vec<Record>> {
+        let partner = Arc::clone(&self.partner);
+        let read = access(&self.buffer, move |buffer| {
+            buffer.read(&partner, from, CHUNK)
+        });
+        match read.await {
+            Ok(records) => Some(records),
+            Err(problem) => {
+                if failures.now() {
+                    error!(
+                        partner = &*self.partner,
+                        problem, "the buffer cannot be read"
+                    );
+                }
+                sleep(RETRY).await;
+                None
+            }
+        }
+    }
+
+    /// What a record says. One that cannot be read is taken out of the buffer.
+    async fn buffered(&self, held: Record, late: bool) -> Option<Next> {
+        if let Some(state) = record::read(&held.data) {
+            return Some(Next::Buffered(held.number, state, late));
+        }
+        let number = held.number;
         error!(
             partner = &*self.partner,
             number, "a record in the buffer cannot be read and is dropped"
@@ -405,6 +504,7 @@ impl Worker {
                 problem, "the buffer cannot be emptied"
             );
         }
+        None
     }
 
     /// A broker sends out no last will for who takes leave, so it has to be

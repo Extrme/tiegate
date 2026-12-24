@@ -3,7 +3,8 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +13,10 @@ use std::time::Duration;
 use gw_core::image::ProcessImage;
 use gw_core::point::PointId;
 use gw_core::status::{ConnectionState, PartnerStatus};
-use gw_mqtt::{Buffer, Closed, Delivery, Json, Link, Message, Publisher, Receipt};
+use gw_mqtt::{Buffer, Closed, Delivery, Json, Link, Message, Options, Publisher, Receipt};
 use serde_json::Value as JsonValue;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use common::*;
 
@@ -32,6 +33,8 @@ struct Broker {
     silent_at_the_end: bool,
     /// How long it takes for each message.
     takes: Duration,
+    /// Whether it never answers for a late message.
+    silent_on_late: bool,
 }
 
 struct Fake {
@@ -59,8 +62,9 @@ impl Link for Fake {
             .broker
             .refuses
             .is_some_and(|end| message.topic.ends_with(end));
+        let late = point && !message.retain;
         self.sent.send(message).map_err(|_| Closed)?;
-        if goodbye && self.broker.silent_at_the_end {
+        if goodbye && self.broker.silent_at_the_end || late && self.broker.silent_on_late {
             return Ok(Box::pin(std::future::pending()));
         }
         let answer = if refused || point && self.broker.refuses_points {
@@ -106,6 +110,10 @@ async fn setup(test: &str) -> Setup {
 }
 
 async fn setup_with(path: &Path, limit: u64, broker: Broker) -> Setup {
+    setup_replaying(path, limit, broker, Options::default()).await
+}
+
+async fn setup_replaying(path: &Path, limit: u64, broker: Broker, options: Options) -> Setup {
     let foreign = PointId::new("other", "D", "x");
     let image = ProcessImage::new([point("a"), point("b"), foreign]);
     let status = PartnerStatus::new("centre");
@@ -119,7 +127,9 @@ async fn setup_with(path: &Path, limit: u64, broker: Broker) -> Setup {
         closed: Arc::clone(&closed),
     };
     let buffer = Arc::new(Buffer::open(path, limit).unwrap());
-    let publisher = Publisher::start(&image, &status, link, Arc::new(Json), Arc::clone(&buffer));
+    let encoding = Arc::new(Json);
+    let records = Arc::clone(&buffer);
+    let publisher = Publisher::start(&image, &status, link, encoding, records, options);
     // Every point is taken in before the test goes on.
     settle().await;
     Setup {
@@ -286,6 +296,141 @@ async fn old_state_changes_never_stand_in_place_of_newer_ones() {
     for seen in retained {
         assert_eq!(seen.payload["av"], "DISCONNECTED", "{seen:?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_happens_now_goes_ahead_of_the_replay_which_is_limited() {
+    let options = Options {
+        replay_per_second: NonZeroU32::new(10).unwrap(),
+        ..Options::default()
+    };
+    let path = file("replay");
+    let mut setup = setup_replaying(&path, 1_000_000, Broker::default(), options).await;
+    for number in 0..100_u8 {
+        setup.image.apply([switch("a", number % 4)]);
+    }
+    settle().await;
+    setup.connection.send_replace(Some(1));
+    // Status, the two points and the first of the replay.
+    let seen = setup.take(4).await;
+    assert!(!seen[3].retained, "{seen:?}");
+
+    setup.image.apply([switch("b", 1)]);
+    let started = Instant::now();
+    let mut late = 0;
+    loop {
+        let next = setup.next().await;
+        if next.retained {
+            assert_eq!(next.brief(), ("centre/D/b", Some(1.0), true));
+            break;
+        }
+        late += 1;
+    }
+    // It did not wait for the replay, which takes ten seconds.
+    assert!(late <= 2, "{late}");
+    assert!(started.elapsed() < Duration::from_millis(500));
+
+    let started = Instant::now();
+    let rest = setup.rest().await;
+    assert_eq!(late + rest.len(), 99);
+    assert!(rest.iter().all(|seen| !seen.retained), "{rest:?}");
+    let took = started.elapsed() - Duration::from_secs(1);
+    assert!(
+        took > Duration::from_secs(9) && took < Duration::from_secs(11),
+        "{took:?}"
+    );
+    assert_eq!(setup.waiting(), 0);
+}
+
+/// The last retained value of each point.
+fn retained(seen: &[Seen]) -> BTreeMap<&str, Option<f64>> {
+    seen.iter()
+        .filter(|seen| seen.retained && seen.topic != "centre/$status")
+        .map(|seen| (seen.topic.as_str(), seen.payload["v"].as_f64()))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_value_the_full_buffer_gives_up_at_once_still_reaches_the_broker() {
+    let mut setup = setup_with(&file("given-up"), 30_000, Broker::default()).await;
+    for bits in (0..400_u32).map(|n| (n % 4) as u8) {
+        setup.image.apply([switch("a", bits)]);
+    }
+    settle().await;
+    assert!(setup.publisher.discarded().unwrap().states > 0);
+    setup.connection.send_replace(Some(1));
+    // Nothing of the backlog is confirmed and out of the way yet, so the only
+    // measured value is the first to go.
+    setup.image.apply([update("b", 7.0)]);
+    let seen = setup.rest().await;
+    assert!(setup.publisher.discarded().unwrap().measured > 0);
+    assert_eq!(retained(&seen)["centre/D/b"], Some(7.0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_happens_while_the_latest_is_told_comes_after_it() {
+    let broker = Broker {
+        takes: Duration::from_millis(200),
+        ..Broker::default()
+    };
+    let mut setup = setup_with(&file("meanwhile"), 1_000_000, broker).await;
+    setup.connection.send_replace(Some(1));
+    sleep(Duration::from_millis(10)).await;
+    setup.image.apply([update("a", 1.0), update("b", 2.0)]);
+    let seen = setup.rest().await;
+    let expected = BTreeMap::from([("centre/D/a", Some(1.0)), ("centre/D/b", Some(2.0))]);
+    assert_eq!(retained(&seen), expected, "{:?}", briefs(&seen));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_few_late_records_wait_for_the_broker() {
+    let broker = Broker {
+        silent_on_late: true,
+        ..Broker::default()
+    };
+    let mut setup = setup_with(&file("few-late"), 1_000_000, broker).await;
+    for number in 0..100_u8 {
+        setup.image.apply([switch("a", number % 4)]);
+    }
+    settle().await;
+    setup.connection.send_replace(Some(1));
+    let seen = setup.rest().await;
+    let late = seen
+        .iter()
+        .filter(|seen| !seen.retained && seen.topic != "centre/$status");
+    assert_eq!(late.count(), 16);
+    // What happens now still goes.
+    setup.image.apply([switch("b", 1)]);
+    assert_eq!(setup.next().await.brief(), ("centre/D/b", Some(1.0), true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_sent_twice_is_known_by_its_number() {
+    let broker = Broker {
+        loses_points: true,
+        ..Broker::default()
+    };
+    let mut setup = setup_with(&file("twice"), 1_000_000, broker).await;
+    setup.image.apply([switch("a", 1), switch("b", 2)]);
+    settle().await;
+    setup.image.apply([switch("a", 3)]);
+    settle().await;
+    let mut seen = Vec::new();
+    for connection in 1..=3 {
+        setup.connection.send_replace(Some(connection));
+        seen.extend(setup.rest().await);
+    }
+    // Three connections tell the same three states, and nothing else.
+    let mut states = BTreeMap::new();
+    for seen in seen.iter().filter(|seen| seen.topic != "centre/$status") {
+        let state = (seen.topic.clone(), seen.payload["v"].as_i64());
+        assert_eq!(
+            *states.entry(seen.number()).or_insert(state.clone()),
+            state,
+            "one number for two states"
+        );
+    }
+    assert_eq!(states.len(), 3, "{states:?}");
 }
 
 #[tokio::test(start_paused = true)]

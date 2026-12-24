@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use gw_core::image::ProcessImage;
 use gw_core::status::{ConnectionState, PartnerStatus};
-use gw_mqtt::{Buffer, Encoding, Json, Link, Message, Publisher, Rumqtt, Settings};
+use gw_mqtt::{Buffer, Encoding, Json, Link, Message, Options, Publisher, Rumqtt, Settings};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rumqttc::{
     AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS, TlsConfiguration, Transport,
@@ -172,7 +172,14 @@ fn gateway_of(
     // Beside the certificates.
     let buffer = settings.ca.with_file_name("buffer.redb");
     let buffer = Buffer::open(&buffer, 1_000_000).unwrap();
-    let publisher = Publisher::start(&image, &status, link, Arc::new(Json), Arc::new(buffer));
+    let publisher = Publisher::start(
+        &image,
+        &status,
+        link,
+        Arc::new(Json),
+        Arc::new(buffer),
+        Options::default(),
+    );
     (image, status, publisher)
 }
 

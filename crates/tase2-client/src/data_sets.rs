@@ -1,6 +1,8 @@
 //! Our data sets on the partner's server. After every connect, what an earlier
 //! run left behind is removed and the data sets are created again. Only names
-//! with our prefix are ever removed.
+//! made of our prefix and a number are ever removed. The requests go out side by
+//! side, as many as the association allows, so that a long point list is set up
+//! in time.
 //!
 //! A data set starts with the variables TASE.2 adds to a report (which transfer
 //! set sent it, when and why), as far as the partner lists them.
@@ -15,7 +17,10 @@ use tase2_mms::connection::Handle;
 use tase2_mms::name_list::{NameClass, Scope};
 use tase2_mms::variable::ObjectName;
 use tase2_mms::variable_list::Deletion;
+use tokio::task::JoinSet;
 use tracing::info;
+
+use crate::check::says_nothing_there;
 
 /// The variables that tell about a report, in the order they are added.
 pub const REPORT_VARIABLES: [&str; 3] = [
@@ -27,22 +32,27 @@ pub const REPORT_VARIABLES: [&str; 3] = [
 /// The most one value may take in a report: a structure of value, quality,
 /// time stamp with milliseconds and change counter.
 const VALUE_BYTES: usize = 40;
-/// What a definition takes for a member besides the two names.
-const MEMBER_BYTES: usize = 12;
-/// What a message takes besides its members, the report variables included.
+/// What a definition takes for a member besides the two names, however long
+/// those are.
+const MEMBER_BYTES: usize = 20;
+/// What a message takes besides its members and the report variables.
 const MESSAGE_BYTES: usize = 512;
 
-/// What the names of our data sets begin with. Whatever begins with it on the
-/// partner's server counts as ours, so two gateways that serve the same partner
-/// domain need different ones.
+/// What the names of our data sets begin with; a number follows. Whatever is
+/// named so on the partner's server counts as ours, so two gateways that serve
+/// the same partner domain need different ones.
+///
+/// It ends in `_`, so that no other prefix can make the same name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prefix(String);
 
 impl Prefix {
-    /// From 3 to 16 letters, digits and `_`, beginning with a letter.
+    /// From 3 to 16 letters, digits and `_`, beginning with a letter and ending
+    /// in `_`.
     pub fn new(prefix: &str) -> Option<Self> {
         let fits = (3..=16).contains(&prefix.len())
             && prefix.starts_with(|c: char| c.is_ascii_alphabetic())
+            && prefix.ends_with('_')
             && prefix
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -51,6 +61,12 @@ impl Prefix {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Whether `name` is one of a data set of ours.
+    fn made(&self, name: &str) -> bool {
+        name.strip_prefix(&self.0)
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
     }
 }
 
@@ -80,6 +96,8 @@ pub struct DataSet {
 pub enum DataSetError {
     #[error("the partner keeps the data set {name}, which an earlier run left behind")]
     Kept { name: String },
+    #[error("the data set {name}: {source}")]
+    List { name: String, source: MmsError },
     #[error(transparent)]
     Mms(#[from] MmsError),
 }
@@ -122,7 +140,7 @@ async fn report_variables(handle: &Handle, domain: &str) -> Result<Vec<ObjectNam
     // A scope the partner does not list holds none of them.
     let listed = |scope| async {
         match handle.name_list(NameClass::Variables, scope).await {
-            Err(MmsError::Service(_)) => Ok(Vec::new()),
+            Err(MmsError::Service(error)) if says_nothing_there(error) => Ok(Vec::new()),
             answer => answer,
         }
     };
@@ -139,20 +157,32 @@ async fn report_variables(handle: &Handle, domain: &str) -> Result<Vec<ObjectNam
     Ok(REPORT_VARIABLES.into_iter().filter_map(found).collect())
 }
 
-/// Removes the data sets of `domain` that begin with `prefix`.
+/// Waits for all of `requests` and stops at the first that fails; the others
+/// are then given up.
+async fn all(mut requests: JoinSet<Result<(), DataSetError>>) -> Result<(), DataSetError> {
+    while let Some(done) = requests.join_next().await {
+        done.map_err(|error| MmsError::Ended(error.to_string()))??;
+    }
+    Ok(())
+}
+
+/// Removes the data sets of `domain` that are named as ours.
 async fn remove_ours(handle: &Handle, domain: &str, prefix: &Prefix) -> Result<(), DataSetError> {
     let scope = Scope::Domain(domain.to_owned());
     let listed = handle.name_list(NameClass::VariableLists, scope).await?;
-    for name in listed.iter().filter(|name| name.starts_with(&prefix.0)) {
-        let list = ObjectName::domain(domain, name);
-        match handle.delete_list(&list).await? {
-            Deletion::Deleted | Deletion::NotFound => {}
-            Deletion::NotDeletable => {
-                return Err(DataSetError::Kept { name: name.clone() });
+    let mut removals = JoinSet::new();
+    for name in listed.into_iter().filter(|name| prefix.made(name)) {
+        let handle = handle.clone();
+        let list = ObjectName::domain(domain, &name);
+        removals.spawn(async move {
+            match handle.delete_list(&list).await {
+                Ok(Deletion::Deleted | Deletion::NotFound) => Ok(()),
+                Ok(Deletion::NotDeletable) => Err(DataSetError::Kept { name }),
+                Err(source) => Err(DataSetError::List { name, source }),
             }
-        }
+        });
     }
-    Ok(())
+    all(removals).await
 }
 
 /// Replaces our data sets in `domain` by ones that hold `points`.
@@ -167,17 +197,27 @@ pub async fn set_up(
         return Ok(Vec::new());
     }
     let report_variables = report_variables(handle, domain).await?;
+    // What the report variables and a long domain take beside the points.
+    let beside: usize = report_variables.iter().map(cost).sum::<usize>() + 2 * domain.len();
+    let room = handle.max_message().saturating_sub(beside);
     let mut data_sets = Vec::new();
-    for (number, group) in (1..).zip(split(points, handle.max_message())) {
-        let name = ObjectName::domain(domain, format!("{prefix}{number}"));
+    let mut definitions = JoinSet::new();
+    for (number, group) in (1..).zip(split(points, room)) {
+        let item = format!("{prefix}{number}");
+        let name = ObjectName::domain(domain, &item);
         let members: Vec<ObjectName> = report_variables.iter().chain(group).cloned().collect();
-        handle.define_list(&name, &members).await?;
+        let (handle, list) = (handle.clone(), name.clone());
+        definitions.spawn(async move {
+            let defined = handle.define_list(&list, &members).await;
+            defined.map_err(|source| DataSetError::List { name: item, source })
+        });
         data_sets.push(DataSet {
             name,
             report_variables: report_variables.clone(),
             points: group.to_vec(),
         });
     }
+    all(definitions).await?;
     info!(count = data_sets.len(), "data sets created");
     Ok(data_sets)
 }

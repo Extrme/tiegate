@@ -397,10 +397,22 @@ fn what_is_not_there_is_said() {
 #[test]
 fn a_prefix_that_would_take_in_data_sets_of_others_is_refused() {
     let points = "partner,domain,name,type\nnorth,D,a,real\n";
-    for prefix in ["", "T", "1abc"] {
+    for prefix in ["", "T", "1abc", "TieGate"] {
         let setting = format!("{PLAIN_PARTNER}data_set_prefix = \"{prefix}\"\n");
         let found = problems("prefix", &setting, points);
         assert_eq!(found.len(), 1, "{found:#?}");
         assert!(found[0].2.contains("data_set_prefix"), "{found:#?}");
     }
+}
+
+#[test]
+fn two_partners_that_would_remove_each_others_data_sets_are_refused() {
+    let points = "partner,domain,name,type\nnorth,D,a,real\neast,D,a,real\n";
+    let second = PLAIN_PARTNER
+        .replace("points = \"points.csv\"\n", "")
+        .replace("\"north\"", "\"east\"");
+    let both = format!("{PLAIN_PARTNER}{second}");
+    let found = problems("shared", &both, points);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].2.contains("partner north reaches"), "{found:#?}");
 }

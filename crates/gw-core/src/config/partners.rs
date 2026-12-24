@@ -201,7 +201,8 @@ pub(super) fn read(text: &str, folder: &Path, problems: &mut Problems) -> File {
                     let Some(table) = document.table(&top, "partner", entry) else {
                         continue;
                     };
-                    if let Some(partner) = partner(&mut document, table, &mut file.partner_names) {
+                    let names = &mut file.partner_names;
+                    if let Some(partner) = partner(&mut document, table, names, &file.partners) {
                         file.partners.push(partner);
                     }
                 }
@@ -232,6 +233,7 @@ fn partner(
     document: &mut Document<'_, '_>,
     mut table: Table<'_, '_>,
     names: &mut Vec<String>,
+    others: &[Partner],
 ) -> Option<Partner> {
     let before = document.problems.found.len();
 
@@ -291,7 +293,7 @@ fn partner(
     let data_set_prefix = match document.string(&mut table, "data_set_prefix") {
         Some((value, text)) => Prefix::new(text).unwrap_or_else(|| {
             let message = "data_set_prefix is 3 to 16 letters, digits and _, \
-                           beginning with a letter";
+                           beginning with a letter and ending in _";
             document.wrong(&table, value, message);
             Prefix::default()
         }),
@@ -302,6 +304,22 @@ fn partner(
     let remote = address(document, &mut table, "remote");
     let security = security(document, &mut table);
     let limits = limits(document, &mut table);
+    // Two entries for one server with one prefix would remove each other's data
+    // sets.
+    let shares = |other: &Partner| {
+        Some(&other.endpoint) == endpoint.as_ref()
+            && other.remote == remote
+            && Some(&other.domain) == domain.as_ref()
+            && other.data_set_prefix == data_set_prefix
+    };
+    if let Some(other) = others.iter().find(|other| shares(other)) {
+        let message = format!(
+            "partner {} reaches the same server and domain; one of the two needs \
+             its own data_set_prefix",
+            other.name
+        );
+        document.missing(&table, &message);
+    }
     document.finish(table);
 
     let partner = Partner {

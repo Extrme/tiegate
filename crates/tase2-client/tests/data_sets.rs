@@ -149,6 +149,54 @@ async fn another_prefix_leaves_ours_alone() {
     assert_eq!(names_on(&peer), ["Second_1", "TieGate_1"]);
 }
 
+/// Names a partner might well hold that are not ours, though they look it.
+const NOT_OURS: [&str; 5] = [
+    "My_TieGate_1",
+    "tiegate_1",
+    "TieGate_",
+    "TieGate_B_1",
+    "TieGate_2x",
+];
+
+#[tokio::test(start_paused = true)]
+async fn many_points_in_small_messages_survive_restarts() {
+    let names: Vec<String> = (0..100).map(|n| format!("p{n:02}")).collect();
+    let mapped: Vec<ObjectName> = names
+        .iter()
+        .map(|name| ObjectName::domain(DOMAIN, name))
+        .collect();
+    let peer = Peer::default();
+    peer.change(|holds| {
+        let mut listed = names.clone();
+        listed.extend(REPORT_VARIABLES.map(str::to_owned));
+        holds.lists.insert(Some(DOMAIN.into()), listed);
+        // More leftovers than the run will create, and what only looks ours.
+        let left = (1..=30).map(|n| format!("TieGate_{n}"));
+        for name in left.chain(NOT_OURS.map(str::to_owned)) {
+            holds
+                .data_sets
+                .insert((DOMAIN.into(), name), mapped.clone());
+        }
+    });
+    let mut small = settings();
+    small.points = mapped.clone();
+    small.limits.max_message = 1024;
+    for _ in 0..3 {
+        let created = run_once(&peer, small.clone()).await;
+        assert!(created.len() > 5, "{}", created.len());
+        let held: Vec<ObjectName> = created.iter().flat_map(|set| set.points.clone()).collect();
+        assert_eq!(held, mapped);
+        let mut expected: Vec<String> = (1..=created.len())
+            .map(|n| format!("TieGate_{n}"))
+            .chain(NOT_OURS.map(str::to_owned))
+            .collect();
+        expected.sort();
+        let mut there = names_on(&peer);
+        there.sort();
+        assert_eq!(there, expected);
+    }
+}
+
 #[test]
 fn a_prefix_too_short_to_tell_our_data_sets_apart_is_refused() {
     for wrong in [
@@ -159,6 +207,8 @@ fn a_prefix_too_short_to_tell_our_data_sets_apart_is_refused() {
         "a b c",
         "abcdefghijklmnopq",
         "Ti-Gate",
+        "TieGate",
+        "TieGate_2",
     ] {
         assert_eq!(Prefix::new(wrong), None, "{wrong:?}");
     }

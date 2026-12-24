@@ -1,7 +1,8 @@
 //! Puts every change of a partner's points into the buffer, whether the broker
 //! is there or not. Nothing that happens to the broker holds this up.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use tokio::sync::watch;
 use tokio::time::sleep;
 use tracing::{error, warn};
 
-use crate::buffer::{Buffer, BufferError, Discarded, Kind, Stored};
+use crate::buffer::{Buffer, BufferError, Discarded, Kind, Record, Stored};
 use crate::record;
 
 /// While records are being discarded or refused, or the buffer fails, how often
@@ -30,6 +31,28 @@ pub(crate) struct Picture {
     pub(crate) points: BTreeMap<PointId, (u64, PointState)>,
     /// Records from this number on are newer than all of them.
     pub(crate) next: u64,
+}
+
+impl Picture {
+    /// The points whose newest number is in `numbers` and not among `read`,
+    /// which is in the order of its numbers.
+    pub(crate) fn unread(
+        &self,
+        numbers: Range<u64>,
+        read: &[Record],
+    ) -> VecDeque<(u64, PointState)> {
+        let missing = |number: &u64| {
+            numbers.contains(number)
+                && read
+                    .binary_search_by_key(number, |held| held.number)
+                    .is_err()
+        };
+        let points = self.points.values();
+        points
+            .filter(|(number, _)| missing(number))
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Debug, Default)]

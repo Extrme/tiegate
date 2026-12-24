@@ -3,14 +3,14 @@
 //! out of the buffer before the broker has confirmed it.
 
 use std::collections::VecDeque;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gw_core::image::{PointState, ProcessImage};
 use gw_core::status::{PartnerStatus, Status};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{error, warn};
@@ -42,18 +42,25 @@ pub struct Options {
     /// How many records that are late are sent in a second, at most. Live
     /// values are not limited and go first.
     pub replay_per_second: NonZeroU32,
+    /// How many records that are late may wait for the broker's answer. What
+    /// happens now is queued behind no more than these, which on a slow link
+    /// also holds the replay below its rate. Brokers commonly take 20 messages
+    /// at a time.
+    pub replay_unanswered: NonZeroU16,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             replay_per_second: const { NonZeroU32::new(1_000).unwrap() },
+            replay_unanswered: const { NonZeroU16::new(16).unwrap() },
         }
     }
 }
 
-/// A message on its way, and the record it carries, if it carries one.
-type Sent = (Receipt, Option<u64>);
+/// A message on its way, the record it carries, if it carries one, and the
+/// place it takes among the late ones.
+type Sent = (Receipt, Option<u64>, Option<OwnedSemaphorePermit>);
 
 /// A running publisher of one partner.
 #[derive(Debug)]
@@ -108,6 +115,7 @@ impl Publisher {
             refused: Arc::clone(&refused),
             stopped,
             replay_every: Duration::from_secs(1) / options.replay_per_second.get(),
+            late_places: Arc::new(Semaphore::new(options.replay_unanswered.get().into())),
         };
         Self {
             partner,
@@ -164,7 +172,7 @@ async fn answers(
         let gathered = !confirmed.is_empty() || !set_aside.is_empty();
         let answer = async {
             match waiting.front_mut() {
-                Some((receipt, _)) => receipt.await,
+                Some((receipt, _, _)) => receipt.await,
                 None => std::future::pending().await,
             }
         };
@@ -174,7 +182,7 @@ async fn answers(
                 None => open = false,
             },
             delivery = answer => {
-                let record = waiting.pop_front().and_then(|(_, record)| record);
+                let record = waiting.pop_front().and_then(|(_, record, _)| record);
                 if !gathered {
                     due = Instant::now() + GATHER;
                 }
@@ -230,6 +238,8 @@ struct Worker {
     stopped: watch::Receiver<bool>,
     /// The time between two records of the replay.
     replay_every: Duration,
+    /// One for each record of the replay that may be without an answer.
+    late_places: Arc<Semaphore>,
 }
 
 /// What there is to send next.
@@ -258,6 +268,9 @@ struct Position {
     since: u64,
     /// In the records that are newer than the connection.
     live: Cursor,
+    /// Points whose newer record was discarded before it could be sent. They
+    /// are told as they now are, after what was read with them.
+    lost: VecDeque<(u64, PointState)>,
     /// In those that are late.
     late: Cursor,
     /// Whether all that are late have been read.
@@ -324,7 +337,8 @@ impl Worker {
             }
             let status_waits = statuses.has_changed().unwrap_or(false);
             let watermark = self.stored.borrow_and_update().unwrap_or_default();
-            let replay_due = !position.replayed && Instant::now() >= replay_at;
+            let replay_open = !position.replayed && self.late_places.available_permits() > 0;
+            let replay_due = replay_open && Instant::now() >= replay_at;
             // In this order: the latest of every point, what happens now, and
             // beside that what is late.
             let next = if status_waits && !after_status {
@@ -337,11 +351,14 @@ impl Worker {
                     Some(next) => next,
                     None => continue,
                 }
+            } else if let Some((number, state)) = position.lost.pop_front() {
+                Next::Snapshot(number, state)
             } else if position.live.from < watermark {
                 let from = position.live.from;
                 match self.read(from, &mut failures).await {
                     Some(records) => {
                         let next = records.last().map_or(watermark, |last| last.number + 1);
+                        position.lost = self.latest.lock().unread(from..next, &records);
                         position.live.from = next;
                         position.live.read = records.into();
                     }
@@ -393,14 +410,20 @@ impl Worker {
                         // The recorder has ended: the image is gone.
                         Err(_) => break,
                     },
-                    _ = sleep_until(replay_at), if !position.replayed => continue,
+                    _ = sleep_until(replay_at), if replay_open => continue,
+                    // A place for the next late record becomes free.
+                    _ = self.late_places.acquire(), if !position.replayed && !replay_open => continue,
                 }
             };
             after_status = matches!(next, Next::Status);
             let (message, record) = self.message(&next);
+            let late = matches!(next, Next::Buffered(_, _, true));
+            let place = late.then(|| Arc::clone(&self.late_places).try_acquire_owned());
+            let place = place.and_then(Result::ok);
             let send = async {
                 let receipt = link.publish(message).await?;
-                receipts.send((receipt, record)).await.map_err(|_| Closed)
+                let sent = (receipt, record, place);
+                receipts.send(sent).await.map_err(|_| Closed)
             };
             tokio::select! {
                 biased;

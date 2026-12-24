@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Value of a point, tase2/v1/<partner>/<domain>/<point>",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "q", "src", "ts", "tq", "nv", "rx", "av", "since", "seq", "hist"],
+  "properties": {
+    "v": {
+      "anyOf": [
+        { "type": ["number", "null"] },
+        { "enum": ["NaN", "Infinity", "-Infinity"] }
+      ]
+    },
+    "q": { "enum": ["VALID", "HELD", "SUSPECT", "NOTVALID"] },
+    "src": { "enum": ["TELEMETERED", "CALCULATED", "ENTERED", "ESTIMATED", null] },
+    "ts": { "$ref": "#/$defs/time" },
+    "tq": { "enum": ["VALID", "INVALID", null] },
+    "nv": { "type": ["boolean", "null"] },
+    "rx": { "$ref": "#/$defs/time" },
+    "av": { "enum": ["WAITING", "CURRENT", "DISCONNECTED", "NOT_AT_PARTNER"] },
+    "since": { "$ref": "#/$defs/time" },
+    "seq": { "type": "integer", "minimum": 0 },
+    "hist": { "type": "boolean" }
+  },
+  "allOf": [
+    {
+      "$comment": "A time the partner does not vouch for is not passed on.",
+      "if": { "properties": { "tq": { "const": "INVALID" } } },
+      "then": { "properties": { "ts": { "type": "null" } } }
+    },
+    {
+      "$comment": "A value that no longer stands, or never did, is not valid.",
+      "if": { "properties": { "av": { "enum": ["WAITING", "DISCONNECTED", "NOT_AT_PARTNER"] } } },
+      "then": { "properties": { "q": { "const": "NOTVALID" } } }
+    },
+    {
+      "$comment": "Nothing has arrived for a point that is waiting.",
+      "if": { "properties": { "av": { "const": "WAITING" } } },
+      "then": { "properties": { "v": { "type": "null" } } }
+    },
+    {
+      "$comment": "What is current has a value.",
+      "if": { "properties": { "av": { "const": "CURRENT" } } },
+      "then": { "properties": { "v": { "not": { "type": "null" } } } }
+    },
+    {
+      "$comment": "A value comes with all that is known about it, and without one there is nothing to know.",
+      "if": { "properties": { "v": { "type": "null" } } },
+      "then": {
+        "properties": {
+          "src": { "type": "null" },
+          "ts": { "type": "null" },
+          "tq": { "type": "null" },
+          "nv": { "type": "null" },
+          "rx": { "type": "null" }
+        }
+      },
+      "else": {
+        "properties": {
+          "src": { "type": "string" },
+          "tq": { "type": "string" },
+          "nv": { "type": "boolean" },
+          "rx": { "type": "string" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "time": {
+      "type": ["string", "null"],
+      "pattern": "^-?[0-9]{4,6}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    }
+  }
+}

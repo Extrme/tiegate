@@ -8,6 +8,16 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+gw-core = { path = "../gw-core" }
+# Times in the payloads are written as RFC 3339.
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# Without fetching schemas from anywhere.
+jsonschema = { version = "0.67", default-features = false }
+proptest.workspace = true
 
 [lints]
 workspace = true

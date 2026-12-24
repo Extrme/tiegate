@@ -67,6 +67,13 @@ state_changes = 10000
 # pause_s = 600                        # between captures for faults of a kind; a
 #                                      # fault in between is written at its end
 
+# The gateway's own clock is held against this NTP server, the one the host takes
+# its time from. Without it, a wrong clock of the gateway is not noticed.
+# [clock]
+# ntp_server = "192.0.2.1"             # port 123 unless said otherwise
+# max_offset_ms = 1000                 # further off is an alarm; the default
+# poll_s = 64                          # the default
+
 [[partner]]
 name = "north"
 tase2_version = "2000-08"              # or "1996-08"
@@ -121,6 +128,7 @@ request_timeout_s = 10
 keepalive_s = 30
 backoff_first_s = 1
 backoff_longest_s = 60
+time_tolerance_s = 60                  # a timestamp further off cannot be right
 max_message = 65536
 max_outstanding = 5
 

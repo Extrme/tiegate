@@ -120,6 +120,21 @@ async fn the_state_of_a_partner_connection_is_seen_as_it_changes() {
     assert_eq!(got.value, Some(Variant::UInt64(1)));
     let got = read(&session, node("BadMessages")).await;
     assert_eq!(got.value, Some(Variant::UInt64(0)));
+    let got = read(&session, node("TimeImplausible")).await;
+    assert_eq!(got.value, Some(Variant::Boolean(false)));
+    status.change(|status| status.time_implausible = true);
+    let raised = async {
+        loop {
+            let got = read(&session, node("TimeImplausible")).await;
+            if got.value == Some(Variant::Boolean(true)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), raised)
+        .await
+        .expect("the alarm is shown");
 
     // Back to what it was at the start, and then twice within one sampling
     // interval: without a source time nothing is held back.

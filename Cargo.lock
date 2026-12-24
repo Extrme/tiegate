@@ -1142,10 +1142,12 @@ name = "gw-core"
 version = "0.1.0"
 dependencies = [
  "csv",
+ "proptest",
  "tase2-ber",
  "tase2-client",
  "tase2-mms",
  "tase2-osi",
+ "thiserror",
  "tokio",
  "toml",
  "tracing",

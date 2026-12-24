@@ -15,6 +15,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+gw-core = { path = "../crates/gw-core" }
 tase2-ber = { path = "../crates/tase2-ber" }
 tase2-client = { path = "../crates/tase2-client" }
 tase2-mms = { path = "../crates/tase2-mms" }
@@ -22,6 +23,13 @@ tase2-osi = { path = "../crates/tase2-osi" }
 tokio = { version = "1", features = ["io-util", "rt"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 bytes = "1"
+
+[[bin]]
+name = "ntp"
+path = "fuzz_targets/ntp.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "ber"

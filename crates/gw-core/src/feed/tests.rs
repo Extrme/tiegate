@@ -108,6 +108,69 @@ fn values_reach_the_image_with_their_quality_and_the_partners_time() {
     assert_eq!(availability(&image, &other), Availability::Waiting);
 }
 
+/// What the task asks for: a partner clock five minutes off raises an alarm,
+/// and what is delivered keeps the partner's time.
+#[test]
+fn a_partner_clock_five_minutes_off_raises_an_alarm_and_changes_no_time() {
+    for slow in [true, false] {
+        let (mut feed, image, status) = setup();
+        connect(&mut feed);
+        feed.take(Event::State(Reached::Active));
+        let now = Timestamp::now();
+        let off = Duration::from_secs(300);
+        let theirs = if slow { now - off } else { now + off };
+        let report = |value| {
+            let mut changed = power(value, Some(Flags::default()));
+            changed.data.time = Some(theirs);
+            Event::Updates(vec![changed])
+        };
+        feed.take(report(1.0));
+        feed.take(report(2.0));
+        assert!(!status.get().time_implausible, "one or two may be chance");
+        feed.take(report(3.0));
+        let now_says = status.get();
+        assert!(now_says.time_implausible);
+        let offset = now_says.time_offset_ms.unwrap();
+        let expected = if slow { -300_000 } else { 300_000 };
+        assert!((offset - expected).abs() < 10_000, "{offset}");
+        assert_eq!(now_says.future_times, if slow { 0 } else { 3 });
+        let last = image.get(&id("D", "power")).unwrap().last.unwrap();
+        assert_eq!(last.source_time, Some(theirs));
+
+        // A lost connection does not put the clock right.
+        feed.take(Event::Failed("lost".to_owned()));
+        assert!(status.get().time_implausible);
+        connect(&mut feed);
+        feed.take(Event::State(Reached::Active));
+        for value in [4.0, 5.0, 6.0] {
+            assert!(status.get().time_implausible);
+            let mut right = power(value, Some(Flags::default()));
+            right.data.time = Some(Timestamp::now());
+            feed.take(Event::Updates(vec![right]));
+        }
+        assert!(!status.get().time_implausible);
+    }
+}
+
+/// What is taken in during the setup may have waited for its end; it cannot be
+/// from the future for that.
+#[test]
+fn before_the_connection_is_active_only_a_time_ahead_is_judged() {
+    let (mut feed, _image, status) = setup();
+    connect(&mut feed);
+    for value in [1.0, 2.0, 3.0] {
+        // The time of `update` is long ago.
+        feed.take(Event::Updates(vec![power(value, Some(Flags::default()))]));
+    }
+    assert!(!status.get().time_implausible);
+    assert_eq!(status.get().time_offset_ms, None);
+    let mut ahead = power(4.0, Some(Flags::default()));
+    ahead.data.time = Some(Timestamp::now() + Duration::from_secs(300));
+    feed.take(Event::Updates(vec![ahead]));
+    assert!(status.get().time_implausible);
+    assert_eq!(status.get().future_times, 1);
+}
+
 #[test]
 fn a_lost_connection_takes_every_value_with_it_until_new_ones_come() {
     let (mut feed, image, status) = setup();

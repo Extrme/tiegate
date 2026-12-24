@@ -20,7 +20,14 @@
     "connection": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["last_report", "table_id", "failed_connects", "lost_connections", "bad_messages"],
+      "required": [
+        "last_report",
+        "table_id",
+        "failed_connects",
+        "lost_connections",
+        "bad_messages",
+        "time_implausible"
+      ],
       "properties": {
         "last_report": {
           "type": ["string", "null"],
@@ -29,7 +36,8 @@
         "table_id": { "type": ["string", "null"] },
         "failed_connects": { "type": "integer", "minimum": 0 },
         "lost_connections": { "type": "integer", "minimum": 0 },
-        "bad_messages": { "type": "integer", "minimum": 0 }
+        "bad_messages": { "type": "integer", "minimum": 0 },
+        "time_implausible": { "type": "boolean" }
       }
     }
   },

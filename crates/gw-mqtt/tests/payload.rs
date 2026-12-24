@@ -230,6 +230,7 @@ fn the_status_of_a_connection_and_its_end_are_written() {
             "failed_connects": 0,
             "lost_connections": 0,
             "bad_messages": 0,
+            "time_implausible": false,
         },
     });
     assert_eq!(payload, expected);
@@ -238,8 +239,10 @@ fn the_status_of_a_connection_and_its_end_are_written() {
     troubled.errors.failed_connects = 1;
     troubled.errors.lost_connections = 2;
     troubled.errors.bad_messages = 3;
+    troubled.time_implausible = true;
     let payload = checked(&schema, &Json.status("centre", &troubled));
     let connection = &payload["connection"];
+    assert_eq!(connection["time_implausible"], json!(true));
     assert_eq!(
         (
             &connection["failed_connects"],

@@ -536,6 +536,60 @@ fn the_outputs_are_read_with_their_defaults() {
 }
 
 #[test]
+fn the_ntp_server_is_asked_on_its_port_unless_said_otherwise() {
+    for (number, (written, server)) in [
+        ("192.0.2.1", "192.0.2.1:123"),
+        ("192.0.2.1:1123", "192.0.2.1:1123"),
+        ("2001:db8::1", "[2001:db8::1]:123"),
+        ("[2001:db8::1]:1123", "[2001:db8::1]:1123"),
+        ("time.example", "time.example:123"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let outputs = format!("[clock]\nntp_server = \"{written}\"\n");
+        let files = [
+            ("gateway.toml", with_outputs(&outputs)),
+            ("points.csv", ONE_POINT.to_owned()),
+        ];
+        let files = files.each_ref().map(|(name, text)| (*name, text.as_str()));
+        let folder = folder(&format!("clock-{number}"), &files);
+        let config = config::load(&folder.join("gateway.toml")).unwrap();
+        let expected = config::Clock {
+            server: server.to_owned(),
+            max_offset: Duration::from_secs(1),
+            every: Duration::from_secs(64),
+        };
+        assert_eq!(config.clock, Some(expected), "{written}");
+        let tolerance = config.partners[0].limits.time_tolerance;
+        assert_eq!(tolerance, Duration::from_secs(60));
+    }
+
+    for (number, written) in [
+        "",
+        ":123",
+        "time.example:",
+        "time.example:0",
+        "time.example:99999",
+        "ntp://time.example",
+        "time example",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let outputs = format!("[clock]\nntp_server = \"{written}\"\n");
+        let files = [
+            ("gateway.toml", with_outputs(&outputs)),
+            ("points.csv", ONE_POINT.to_owned()),
+        ];
+        let files = files.each_ref().map(|(name, text)| (*name, text.as_str()));
+        let folder = folder(&format!("clock-wrong-{number}"), &files);
+        let refused = config::load(&folder.join("gateway.toml"));
+        assert!(refused.is_err(), "{written}");
+    }
+}
+
+#[test]
 fn captures_are_kept_within_what_is_set() {
     let load = |test: &str, outputs: &str| {
         let files = [

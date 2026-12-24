@@ -58,6 +58,13 @@ pub struct Status {
     /// or not it was the expected one.
     pub table_id: Option<String>,
     pub errors: Errors,
+    /// The partner's timestamps cannot be right: its clock or ours is off.
+    /// Stays until a report shows that they are right again.
+    pub time_implausible: bool,
+    /// The newest time of a change in the latest report minus when it arrived.
+    pub time_offset_ms: Option<i64>,
+    /// Values taken with a time further ahead than tolerated.
+    pub future_times: u64,
 }
 
 /// The status of one partner. Clones write and show the same one. Whoever runs

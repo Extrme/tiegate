@@ -29,6 +29,8 @@ jobs:
           done
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # The load generator is no default target, but must keep compiling.
+      - run: cargo clippy --locked -p gatewayd --test load -- -D warnings
       - run: cargo test --locked
       # Fuzzing runs at night, but the targets must keep compiling.
       - run: cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
@@ -80,6 +82,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The tests start their own broker in Docker.
       - run: cargo test --locked -p gw-mqtt --test broker -- --ignored
+      # From the simulated partner through the gateway to both outputs.
+      - run: cargo test --locked -p gatewayd --test run -- --ignored
 
   deny:
     name: licences and forbidden crates

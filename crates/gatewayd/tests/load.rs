@@ -49,12 +49,12 @@ fn main() -> ExitCode {
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     let report = runtime.block_on(run(&load, &folder));
     report.print();
-    let lost = report
-        .outputs
-        .iter()
-        .any(|output| output.states < report.states);
-    match lost {
-        true => ExitCode::FAILURE,
-        false => ExitCode::SUCCESS,
+    let failures = report.failures();
+    for failure in &failures {
+        println!("failed: {failure}");
+    }
+    match failures.is_empty() {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::FAILURE,
     }
 }

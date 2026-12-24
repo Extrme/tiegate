@@ -16,7 +16,7 @@ use tase2_mms::report::InformationReport;
 use tase2_mms::variable::ObjectName;
 use tase2_osi::association::{Association, AssociationConfig};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout, timeout_at};
 use tracing::{error, info, warn};
@@ -155,11 +155,13 @@ pub enum Event {
     Failed(String),
 }
 
-/// A running session. Dropping it concludes the association and ends it.
+/// A running session. Dropping it concludes the association and ends it, and
+/// what has not been read by then is gone; [`Session::stop`] loses nothing.
 #[derive(Debug)]
 pub struct Session {
     pub events: mpsc::Receiver<Event>,
     release: mpsc::Sender<()>,
+    end: watch::Sender<bool>,
     /// Ends with what could not be taken back from the partner, if anything.
     pub task: JoinHandle<Option<String>>,
 }
@@ -170,6 +172,20 @@ impl Session {
     pub fn release(&self) {
         // One that already waits is as good.
         let _ = self.release.try_send(());
+    }
+
+    /// Asks the session to end. The partner is told to stop sending, what it
+    /// has reported until then is told, then that the connection is over, and
+    /// `events` ends. Read it to the end.
+    pub fn stop(&self) {
+        let _ = self.end.send(true);
+    }
+}
+
+/// Resolves once the session is asked to stop; never if nobody can ask.
+async fn asked(ending: &mut watch::Receiver<bool>) {
+    if ending.wait_for(|&ending| ending).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -213,6 +229,8 @@ struct Driver<T> {
     settings: Settings,
     events: mpsc::Sender<Event>,
     release: mpsc::Receiver<()>,
+    /// Whether the session is asked to stop.
+    ending: watch::Receiver<bool>,
     /// When the last complaint about the partner was logged.
     logged: Option<Instant>,
     /// How long telling the reader has taken since the connection was open.
@@ -388,31 +406,25 @@ impl<T: Transport> Driver<T> {
         told.map_err(|_| Stopped)
     }
 
-    /// Runs `work` unless the reader goes away first.
-    async fn unless_stopped<R>(
-        events: &mpsc::Sender<Event>,
-        work: impl Future<Output = R>,
-    ) -> Result<R, Stopped> {
-        tokio::select! {
-            () = events.closed() => Err(Stopped),
-            result = work => Ok(result),
-        }
-    }
-
     /// Connects, checks and sets up.
     async fn attempt(&mut self) -> Result<Result<Open, Attempt>, Stopped> {
         self.tell(Event::State(State::Connecting)).await?;
-        let stream = match Self::unless_stopped(&self.events, self.transport.open()).await? {
+        let opening = self.transport.open();
+        let opened = Self::unless_stopped(&self.events, &mut self.ending, opening).await?;
+        let stream = match opened {
             Ok(stream) => stream,
             Err(error) => return Ok(Err(error.into())),
         };
         let called = self.transport.called_by_partner();
         let Self {
-            settings, events, ..
+            settings,
+            events,
+            ending,
+            ..
         } = self;
         let deadline = Instant::now() + settings.setup_timeout;
         let associated = timeout_at(deadline, associate(stream, called, settings));
-        let connection = match Self::unless_stopped(events, associated).await? {
+        let connection = match Self::unless_stopped(events, ending, associated).await? {
             Ok(Ok(connection)) => connection,
             Ok(Err(error)) => return Ok(Err(error.into())),
             Err(_) => return Ok(Err(Attempt::Slow)),
@@ -425,7 +437,7 @@ impl<T: Transport> Driver<T> {
         let handle = &connection.handle;
         let preparing = prepare(handle, settings, events, &mut started, &mut touched);
         let preparing = timeout_at(deadline, preparing);
-        let prepared = Self::unless_stopped(events, preparing).await;
+        let prepared = Self::unless_stopped(events, ending, preparing).await;
         self.remains |= touched;
         let error = match prepared {
             Ok(Ok(Ok((checked, data_sets)))) => {
@@ -443,16 +455,13 @@ impl<T: Transport> Driver<T> {
         };
         // The verdict stands; how the goodbye goes does not change it.
         let (handle, reports) = self.end(connection, &started, touched).await;
-        let Some(error) = error else {
-            return Err(Stopped);
-        };
         // Without the data sets set up, what was reported cannot be taken.
         let dropped = handle.lost_reports() + reports.len() as u64;
         if dropped > 0 {
             error!(partner = %self.settings.partner, dropped, "reports were lost");
             self.tell(Event::Lost(dropped)).await?;
         }
-        Ok(Err(error))
+        error.map(Err).ok_or(Stopped)
     }
 
     /// Takes back what was set up at the partner: stops what may be sending
@@ -679,6 +688,7 @@ impl<T: Transport> Driver<T> {
                 tokio::select! {
                     biased;
                     () = self.events.closed() => return Err(GivenUp::Stopped),
+                    () = asked(&mut self.ending) => return Ok(Some("asked to stop".to_owned())),
                     results = &mut reading => break Some(results),
                     () = sleep_until(deadline + self.waited) => break None,
                     Some(report) = connection.reports.recv() => {
@@ -743,7 +753,12 @@ impl<T: Transport> Driver<T> {
                 Err(Stopped)
             }
             Err(GivenUp::Sync(reason)) => {
-                warn!(partner = %self.settings.partner, %reason, "connecting failed");
+                let asked = *self.ending.borrow();
+                if asked {
+                    info!(partner = %self.settings.partner, "ending the connection");
+                } else {
+                    warn!(partner = %self.settings.partner, %reason, "connecting failed");
+                }
                 let Connection {
                     handle,
                     mut reports,
@@ -760,7 +775,12 @@ impl<T: Transport> Driver<T> {
                     while let Ok(report) = reports.try_recv() {
                         self.take(&mut points, &report).await?;
                     }
-                    self.tell(Event::Failed(reason)).await
+                    // Ending on request is no failure of the partner's.
+                    self.tell(match asked {
+                        true => Event::State(State::Disconnected),
+                        false => Event::Failed(reason),
+                    })
+                    .await
                 };
                 let told = told.await;
                 goodbye(&handle, task, wait).await;
@@ -809,6 +829,9 @@ impl<T: Transport> Driver<T> {
             tokio::select! {
                 biased;
                 () = self.events.closed() => return Err(GivenUp::Stopped),
+                () = asked(&mut self.ending) => {
+                    return Err(GivenUp::Sync("asked to stop".to_owned()));
+                }
                 _ = look.tick() => {
                     self.count_lost(&connection.handle, points, lost).await?;
                 }
@@ -839,6 +862,19 @@ impl<T: Transport> Driver<T> {
         Ok(())
     }
 
+    /// Runs `work` unless the reader goes away or the session is asked to stop.
+    async fn unless_stopped<R>(
+        events: &mpsc::Sender<Event>,
+        ending: &mut watch::Receiver<bool>,
+        work: impl Future<Output = R>,
+    ) -> Result<R, Stopped> {
+        tokio::select! {
+            () = events.closed() => Err(Stopped),
+            () = asked(ending) => Err(Stopped),
+            result = work => Ok(result),
+        }
+    }
+
     /// Waits for a person.
     async fn locked(&mut self, refusal: Refusal) -> Result<(), Stopped> {
         warn!(partner = %self.settings.partner, %refusal, "the connection is locked");
@@ -857,7 +893,7 @@ impl<T: Transport> Driver<T> {
                 None => std::future::pending().await,
             }
         };
-        Self::unless_stopped(&self.events, released).await?;
+        Self::unless_stopped(&self.events, &mut self.ending, released).await?;
         info!(partner = %self.settings.partner, "the lock was released");
         Ok(())
     }
@@ -882,7 +918,8 @@ impl<T: Transport> Driver<T> {
             if self.was_active || self.transport.called_by_partner() {
                 step = backoff.first;
             }
-            Self::unless_stopped(&self.events, sleep(jittered(step))).await?;
+            let wait = sleep(jittered(step));
+            Self::unless_stopped(&self.events, &mut self.ending, wait).await?;
             step = step.saturating_mul(2).min(backoff.longest);
         }
     }
@@ -892,11 +929,13 @@ impl<T: Transport> Driver<T> {
 pub fn start<T: Transport>(transport: T, settings: Settings) -> Session {
     let (event_sender, events) = mpsc::channel(EVENTS);
     let (release, released) = mpsc::channel(1);
+    let (end, ending) = watch::channel(false);
     let mut driver = Driver {
         transport,
         settings,
         events: event_sender,
         release: released,
+        ending,
         logged: None,
         waited: Duration::ZERO,
         was_active: false,
@@ -910,6 +949,7 @@ pub fn start<T: Transport>(transport: T, settings: Settings) -> Session {
     Session {
         events,
         release,
+        end,
         task,
     }
 }

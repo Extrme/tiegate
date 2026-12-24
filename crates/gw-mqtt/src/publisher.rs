@@ -22,7 +22,7 @@ use crate::record;
 use crate::recorder::{Latest, RETRY, Recorder, Seldom, access};
 
 /// How many further changes of state points wait while the buffer does not
-/// take them.
+/// take them, unless the options say otherwise.
 const WAITING: usize = 10_000;
 /// How many records are read from the buffer at once.
 const CHUNK: usize = 256;
@@ -47,6 +47,9 @@ pub struct Options {
     /// also holds the replay below its rate. Brokers commonly take 20 messages
     /// at a time.
     pub replay_unanswered: NonZeroU16,
+    /// How many changes of state points may wait for the buffer, beyond one
+    /// per point; what goes past it is lost and counted.
+    pub state_changes: usize,
 }
 
 impl Default for Options {
@@ -54,6 +57,7 @@ impl Default for Options {
         Self {
             replay_per_second: const { NonZeroU32::new(1_000).unwrap() },
             replay_unanswered: const { NonZeroU16::new(16).unwrap() },
+            state_changes: WAITING,
         }
     }
 }
@@ -100,7 +104,7 @@ impl Publisher {
         let recorder = Recorder {
             partner: Arc::clone(&partner),
             buffer: Arc::clone(&buffer),
-            subscription: image.subscribe_partner(&name, &partner, WAITING),
+            subscription: image.subscribe_partner(&name, &partner, options.state_changes),
             latest: Arc::clone(&latest),
             stored,
             stopped: stopped.clone(),
@@ -125,6 +129,12 @@ impl Publisher {
             recording: tokio::spawn(recorder.run()),
             sending: tokio::spawn(worker.run(link)),
         }
+    }
+
+    /// Whether both of its tasks still work; one that has ended before
+    /// [`Publisher::stop`] has failed.
+    pub fn is_running(&self) -> bool {
+        !self.recording.is_finished() && !self.sending.is_finished()
     }
 
     /// How many messages the broker has refused.

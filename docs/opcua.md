@@ -167,8 +167,7 @@ all seen: the latest counts. The folder is `%status` by browse path and
 If whatever writes the status is gone, the nodes keep their last values with
 `Bad_NoCommunication`.
 
-The TASE.2 client fills these in once it exists (T-26, T-31); until then
-`gatewayd` starts no OPC UA server and nothing writes them.
+`gatewayd run` fills these in from the sessions of the TASE.2 client.
 
 ## To keep in mind
 

@@ -36,7 +36,8 @@ const DOMAIN: &str = "LoadDomain";
 const EVERY_STATE: u64 = 10;
 /// How long all points may take to show up at the outputs.
 const START: Duration = Duration::from_secs(120);
-/// The run is over when nothing has arrived for this long.
+/// The run is over when nothing has arrived for this long, beyond the time the
+/// partner collects changes.
 const QUIET: Duration = Duration::from_secs(3);
 
 pub struct Load {
@@ -63,12 +64,41 @@ pub struct Output {
     pub name: &'static str,
     pub measured: u64,
     pub states: u64,
+    /// Points whose last value is not the one the partner holds.
+    pub stale: usize,
+    /// Changes received in a second, from the first change made to the last
+    /// one received.
+    pub rate: f64,
     pub median_ms: i64,
     pub p99_ms: i64,
     pub max_ms: i64,
 }
 
 impl Report {
+    /// What must not happen in a run, for each case that did.
+    pub fn failures(&self) -> Vec<String> {
+        let mut failures = Vec::new();
+        if self.lost_at_partner > 0 {
+            let lost = self.lost_at_partner;
+            failures.push(format!("the simulator gave up {lost} changes"));
+        }
+        for output in &self.outputs {
+            let name = output.name;
+            if output.measured + output.states == 0 {
+                failures.push(format!("{name} received nothing"));
+            }
+            if output.states < self.states {
+                let missing = self.states - output.states;
+                failures.push(format!("{name} missed {missing} state changes"));
+            }
+            if output.stale > 0 {
+                let stale = output.stale;
+                failures.push(format!("{name} is behind for {stale} points"));
+            }
+        }
+        failures
+    }
+
     pub fn print(&self) {
         let changes = self.measured + self.states;
         println!(
@@ -85,18 +115,24 @@ impl Report {
             let received = output.measured + output.states;
             println!(
                 "{}: {received} received ({:.0}/s), delay median {} ms, p99 {} ms, max {} ms; \
-                 {} measured values replaced, {} state changes missing",
+                 {} measured values replaced (by the partner within its buffer time or by \
+                 the gateway), {} state changes missing, {} points behind",
                 output.name,
-                received as f64 / self.seconds,
+                output.rate,
                 output.median_ms,
                 output.p99_ms,
                 output.max_ms,
                 self.measured.saturating_sub(output.measured),
                 self.states.saturating_sub(output.states),
+                output.stale,
             );
         }
     }
 }
+
+/// What the partner holds of each point that has changed during the run: the
+/// time of the last change, in milliseconds, and its value.
+type Held = HashMap<usize, (i64, f64)>;
 
 /// What one output has delivered.
 struct Tally {
@@ -108,9 +144,13 @@ struct Tally {
     from: i64,
     /// Changes seen, by point and source time.
     seen: HashSet<(usize, i64)>,
+    /// The newest of each point.
+    newest: Held,
     state_changes: u64,
     delays: Vec<i64>,
     latest: Instant,
+    /// The same, in milliseconds of the clock the changes are stamped with.
+    latest_ms: i64,
 }
 
 impl Tally {
@@ -120,13 +160,15 @@ impl Tally {
             there: HashSet::new(),
             from: i64::MAX,
             seen: HashSet::new(),
+            newest: Held::new(),
             state_changes: 0,
             delays: Vec::new(),
             latest: Instant::now(),
+            latest_ms: 0,
         }))
     }
 
-    fn take(&mut self, point: usize, source_ms: Option<i64>, good: bool) {
+    fn take(&mut self, point: usize, source_ms: Option<i64>, value: Option<f64>, good: bool) {
         let now = milliseconds(SystemTime::now());
         if good {
             self.there.insert(point);
@@ -138,10 +180,15 @@ impl Tally {
             self.state_changes += u64::from(point < self.states);
             self.delays.push(now - source);
             self.latest = Instant::now();
+            self.latest_ms = now;
+            let newest = self.newest.entry(point).or_insert((source, f64::NAN));
+            if source >= newest.0 {
+                *newest = (source, value.unwrap_or(f64::NAN));
+            }
         }
     }
 
-    fn output(&mut self, name: &'static str) -> Output {
+    fn output(&mut self, name: &'static str, held: &Held) -> Output {
         self.delays.sort_unstable();
         let count = self.delays.len();
         let at = |share: usize| {
@@ -152,6 +199,11 @@ impl Tally {
             name,
             measured: count as u64 - self.state_changes,
             states: self.state_changes,
+            stale: held
+                .iter()
+                .filter(|&(point, held)| self.newest.get(point) != Some(held))
+                .count(),
+            rate: count as f64 * 1000.0 / (self.latest_ms - self.from).max(1) as f64,
             median_ms: at(50),
             p99_ms: at(99),
             max_ms: at(100),
@@ -479,7 +531,13 @@ async fn follow(session: &Session, load: &Load, states: usize, tally: &Arc<Mutex
             let source = value.source_timestamp;
             let source = source.map(|time| time.as_chrono().timestamp_millis());
             let good = value.status.is_none_or(|status| status.is_good());
-            tally.lock().unwrap().take(point, source, good);
+            let number = value.value.as_ref().and_then(|value| match value {
+                Variant::Float(value) => Some(f64::from(*value)),
+                Variant::Byte(value) => Some(f64::from(*value)),
+                Variant::Int32(value) => Some(f64::from(*value)),
+                _ => None,
+            });
+            tally.lock().unwrap().take(point, source, number, good);
         });
         let publishing = Duration::from_millis(100);
         let subscription = session
@@ -560,14 +618,15 @@ async fn read(folder: &Path, port: u16, states: usize, tally: Arc<Mutex<Tally>>)
             let source = source.and_then(|ts| ts.parse::<jiff::Timestamp>().ok());
             let source = source.map(jiff::Timestamp::as_millisecond);
             let good = payload["av"] == "CURRENT";
-            tally.lock().unwrap().take(point, source, good);
+            let number = payload["v"].as_f64();
+            tally.lock().unwrap().take(point, source, number, good);
         }
     })
 }
 
 /// Changes values at the rate of the load; returns how many measured values
-/// and states have changed.
-async fn generate(simulator: &Simulator, load: &Load, states: usize) -> (u64, u64) {
+/// and states have changed, and what the partner then holds of the points.
+async fn generate(simulator: &Simulator, load: &Load, states: usize) -> (u64, u64, Held) {
     let measured_points = (load.points - states) as u64;
     // Picks are spread as chance would spread them, the same in every run.
     let mut seed = 1_u64;
@@ -575,15 +634,16 @@ async fn generate(simulator: &Simulator, load: &Load, states: usize) -> (u64, u6
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         usize::try_from((seed >> 33) % among).unwrap()
     };
-    let mut latest = vec![0_i64; load.points];
+    let mut held = Held::new();
     let mut switched = vec![false; states];
     let (mut measured, mut switches) = (0_u64, 0_u64);
     let started = Instant::now();
-    let end = Duration::from_secs(load.seconds);
+    let changes = load.rate * load.seconds;
     let mut tick = interval(Duration::from_millis(10));
-    while started.elapsed() < end {
+    while measured + switches < changes {
         tick.tick().await;
-        let due = (started.elapsed().min(end).as_secs_f64() * load.rate as f64) as u64;
+        let due = (started.elapsed().as_secs_f64() * load.rate as f64) as u64;
+        let due = due.min(changes);
         while measured + switches < due {
             let change = measured + switches;
             let (point, value) = if change % EVERY_STATE == EVERY_STATE - 1 {
@@ -598,8 +658,14 @@ async fn generate(simulator: &Simulator, load: &Load, states: usize) -> (u64, u6
             };
             // No two changes of a point have the same time, which is how they
             // are told apart at the outputs.
-            let now = milliseconds(SystemTime::now()).max(latest[point] + 1);
-            latest[point] = now;
+            let before = held.get(&point).map_or(0, |held| held.0);
+            let now = milliseconds(SystemTime::now()).max(before + 1);
+            let number = match value {
+                Number::Real(value) => f64::from(value),
+                Number::Discrete(value) => f64::from(value),
+                Number::State(value) => f64::from(value),
+            };
+            held.insert(point, (now, number));
             let time = UNIX_EPOCH + Duration::from_millis(now.unsigned_abs());
             let data = PointData {
                 value,
@@ -611,7 +677,7 @@ async fn generate(simulator: &Simulator, load: &Load, states: usize) -> (u64, u6
             assert!(simulator.set_data(&name, data));
         }
     }
-    (measured, switches)
+    (measured, switches, held)
 }
 
 /// Waits until `done` holds of every tally.
@@ -667,17 +733,18 @@ pub async fn run(load: &Load, folder: &Path) -> Report {
         tally.lock().unwrap().from = from;
     }
     let started = Instant::now();
-    let (measured, switches) = generate(&simulator, load, states).await;
+    let (measured, switches, held) = generate(&simulator, load, states).await;
     let seconds = started.elapsed().as_secs_f64();
     let end = Instant::now();
+    let still = QUIET + Duration::from_secs(load.buffer_time_s);
     let quiet = all(&tallies, |tally| {
-        end.elapsed() >= QUIET && tally.latest.elapsed() >= QUIET
+        end.elapsed() >= still && tally.latest.elapsed() >= still
     });
-    let _ = timeout(Duration::from_secs(60), quiet).await;
+    let _ = timeout(still + Duration::from_secs(60), quiet).await;
 
     let outputs = tallies
         .iter()
-        .map(|(name, tally)| tally.lock().unwrap().output(name))
+        .map(|(name, tally)| tally.lock().unwrap().output(name, &held))
         .collect();
     let _ = session.disconnect().await;
     gateway.end().await;

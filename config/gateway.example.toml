@@ -17,7 +17,9 @@ points = "points.example.csv"
 state_changes = 10000
 
 # The outputs of `gatewayd run`. Leave a table out to do without that output;
-# take the comment signs away once the files are there.
+# take the comment signs away once the files are there. A partner with the wrong
+# table ID or version stays locked until a person sends the process SIGHUP,
+# which releases all locked partners.
 
 # The OPC UA server, read-only. `host` is what clients reach it by. A client's
 # certificate is first refused and kept in pki/rejected: move it to pki/trusted

@@ -279,6 +279,14 @@ impl Server {
         self.status_feeds.insert(partner, feed);
     }
 
+    /// Whether it serves and follows the image; a task of it that has ended
+    /// before [`Server::stop`] has failed.
+    pub fn is_running(&self) -> bool {
+        let tasks = [&self.task, &self.feed].into_iter().flatten();
+        let mut all = tasks.chain(self.status_feeds.values());
+        all.all(|task| !task.is_finished())
+    }
+
     /// Ends the server. Once this returns, the port is free.
     pub async fn stop(mut self) {
         self.handle.cancel();

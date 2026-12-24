@@ -85,11 +85,8 @@ impl Setup {
     pub async fn dialling(&self) -> (Simulator, Session, SocketAddr) {
         let simulator = self.simulator();
         let address = simulator.listen("127.0.0.1:0").await.unwrap();
-        let dial = Dial {
-            address: address.to_string(),
-            timeout: LIMIT,
-        };
-        (simulator, session::start(dial, self.settings()), address)
+        let session = dial(address, self.settings());
+        (simulator, session, address)
     }
 
     /// A session that listens, on any free port, and the simulator calling it.
@@ -101,6 +98,14 @@ impl Setup {
         simulator.call(address.to_string());
         (simulator, session)
     }
+}
+
+pub fn dial(address: SocketAddr, settings: Settings) -> Session {
+    let dial = Dial {
+        address: address.to_string(),
+        timeout: LIMIT,
+    };
+    session::start(dial, settings)
 }
 
 /// The next event that `wanted` takes; those before it are dropped.

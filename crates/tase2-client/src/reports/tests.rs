@@ -209,6 +209,33 @@ fn after_a_loss_or_a_refusal_the_next_value_is_told() {
 }
 
 #[test]
+fn a_state_report_sent_twice_is_told_once_where_time_or_counter_show_it() {
+    let at = |seconds| {
+        Data::Structure(vec![
+            Data::Integer(seconds),
+            Data::BitString(BitString::from_byte(0x80)),
+        ])
+    };
+    let counted = |counter| {
+        Data::Structure(vec![
+            Data::BitString(BitString::from_byte(0x80)),
+            Data::Unsigned(counter),
+        ])
+    };
+    for (one, next) in [(at(100), at(101)), (counted(1), counted(2))] {
+        let mut points = switches();
+        let mut count = |value: &Data| {
+            let report = named(&[point(1)], vec![Ok(value.clone())]);
+            points.report(&report).unwrap().updates.len()
+        };
+        assert_eq!(count(&one), 1);
+        assert_eq!(count(&one), 0, "{one:?}");
+        // Changed and changed back, as the new time or counter says.
+        assert_eq!(count(&next), 1, "{next:?}");
+    }
+}
+
+#[test]
 fn a_change_of_quality_alone_counts_and_no_number_is_the_same_as_itself() {
     let mut points = points();
     let held = |flags| {

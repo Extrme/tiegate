@@ -4,7 +4,9 @@
 //! report that finds nothing to correct.
 //!
 //! A state change is never left out where the report tells that this point
-//! changed: one that names only what changed, or one with a single point. A
+//! changed: one that names only what changed, or one with a single point. There
+//! a value is told even if it shows what was last seen, unless it has a time or
+//! a change counter and both are as before: then the report was sent twice. A
 //! report of a whole data set does not tell which of its members changed, so a
 //! state point that shows the same value, quality, time and counter as before
 //! is taken not to have.
@@ -196,8 +198,11 @@ impl Points {
                 continue;
             };
             taken.points.push(name.clone());
-            // Sent because it changed, whatever it now shows.
-            let changed = cause == Cause::Change && kind == PointKind::State && (named || alone);
+            // Sent because it changed, whatever it now shows. One that shows the
+            // time or the change counter it had before is the same report again.
+            let stamped = data.time.is_some() || data.counter.is_some();
+            let changed =
+                cause == Cause::Change && kind == PointKind::State && (named || alone) && !stamped;
             if !changed && self.last.get(name).is_some_and(|last| same(last, &data)) {
                 continue;
             }

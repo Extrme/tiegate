@@ -172,9 +172,20 @@ struct Point {
     data: PointData,
 }
 
+/// A value that changes while a client reads the data set that holds it.
+#[derive(Debug, Clone)]
+pub(crate) struct OnRead {
+    pub(crate) point: ObjectName,
+    pub(crate) value: Number,
+    /// The report of it goes ahead of the answer, which still has the old
+    /// value; otherwise it follows.
+    pub(crate) ahead: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct Model {
     pub(crate) description: Description,
+    on_read: Vec<OnRead>,
     points: HashMap<ObjectName, Point>,
     /// By domain and name. They outlive the association that defined them.
     data_sets: BTreeMap<(String, String), Vec<ObjectName>>,
@@ -293,6 +304,7 @@ impl Model {
             .collect();
         Self {
             description,
+            on_read: Vec::new(),
             points,
             data_sets: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -311,6 +323,40 @@ impl Model {
 
     pub(crate) fn data(&self, name: &ObjectName) -> Option<PointData> {
         self.points.get(name).map(|point| point.data)
+    }
+
+    /// Gives a point a value, now and with the quality it has.
+    pub(crate) fn set_value(&mut self, name: &ObjectName, value: Number) -> bool {
+        let fits = matches!(
+            (self.kind(name), value),
+            (Some(PointKind::Real), Number::Real(_))
+                | (Some(PointKind::Discrete), Number::Discrete(_))
+                | (Some(PointKind::State), Number::State(0..=3))
+        );
+        let Some(mut data) = self.data(name).filter(|_| fits) else {
+            return false;
+        };
+        data.value = value;
+        data.time = Some(SystemTime::now());
+        self.set(name, data)
+    }
+
+    pub(crate) fn change_on_read(&mut self, change: OnRead) {
+        self.on_read.push(change);
+    }
+
+    /// What is to change now that `list` is read; each once.
+    pub(crate) fn take_on_read(&mut self, list: &ObjectName) -> Vec<OnRead> {
+        let (domain, item) = place(list);
+        let key = (domain.to_owned(), item.to_owned());
+        let Some(members) = self.data_sets.get(&key) else {
+            return Vec::new();
+        };
+        let (taken, left) = std::mem::take(&mut self.on_read)
+            .into_iter()
+            .partition(|change| members.contains(&change.point));
+        self.on_read = left;
+        taken
     }
 
     /// Changes a point and puts the change in line wherever it is reported.

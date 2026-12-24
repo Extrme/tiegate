@@ -311,6 +311,26 @@ fn a_partner_that_calls_over_tls_needs_the_name_its_certificate_carries() {
     };
     // Where we dial, the host will do.
     assert_eq!(found("tls-dialled", &format!("{base}{tls}")), [""; 0]);
+
+    let toml = format!("{base}{tls}");
+    let files = [
+        ("gateway.toml", toml.as_str()),
+        ("points.csv", points),
+        ("cert.pem", CERTIFICATE),
+        ("key.pem", KEY),
+    ];
+    let folder_of = folder("tls-defaults", &files);
+    let config = config::load(&folder_of.join("gateway.toml")).unwrap();
+    let Security::Tls {
+        warn_before,
+        reload_every,
+        ..
+    } = &config.partners[0].security
+    else {
+        panic!("TLS is set");
+    };
+    assert_eq!(*warn_before, Duration::from_secs(30 * 24 * 60 * 60));
+    assert_eq!(*reload_every, Duration::from_secs(30));
     let unnamed = found("tls-unnamed", &format!("{listening}{tls}"));
     assert_eq!(unnamed.len(), 1, "{unnamed:?}");
     assert!(unnamed[0].contains("partner_name"), "{unnamed:?}");

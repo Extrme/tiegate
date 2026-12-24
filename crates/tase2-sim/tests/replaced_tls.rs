@@ -52,7 +52,7 @@ async fn after_a_replacement_every_value_is_right_again_over_one_new_connection(
         let setup = invented(&format!("replaced-{called}"));
         let tls = setup.gateway_tls().unwrap();
         let (simulator, mut session) = started(&setup, tls.clone(), called).await;
-        active(&mut session).await;
+        let first = active(&mut session).await;
         let before = simulator.connections();
 
         let (authority, _) = setup.certificates.as_ref().unwrap();
@@ -73,12 +73,18 @@ async fn after_a_replacement_every_value_is_right_again_over_one_new_connection(
         .await;
         assert_eq!(failures, [""; 0], "the old connection was ended in order");
         let updates = active(&mut session).await;
-        let real1 = updates.iter().rfind(|u| u.point == point("real1"));
-        assert_eq!(real1.unwrap().data.value, Number::Real(7.0), "{called}");
-        let mut told: Vec<_> = updates.iter().map(|u| u.point.clone()).collect();
-        told.sort_by_key(ToString::to_string);
-        told.dedup();
-        assert_eq!(told.len(), 5);
+        // Every point, with what the partner holds and as good as it was.
+        for name in ["real0", "real1", "real2", "switch0", "switch1"] {
+            let told = updates.iter().rfind(|u| u.point == point(name));
+            let told = &told.unwrap_or_else(|| panic!("{name}")).data;
+            let first = first.iter().rfind(|u| u.point == point(name)).unwrap();
+            let value = match name {
+                "real1" => Number::Real(7.0),
+                _ => first.data.value,
+            };
+            assert_eq!(told.value, value, "{name} {called}");
+            assert_eq!(told.flags, first.data.flags, "{name} {called}");
+        }
         assert_eq!(simulator.connections(), before + 1);
 
         // Once, not again and again.
@@ -91,25 +97,32 @@ async fn after_a_replacement_every_value_is_right_again_over_one_new_connection(
 
 #[tokio::test]
 async fn a_certificate_revoked_while_connected_ends_the_connection_for_good() {
-    let setup = invented("revoked");
-    let (authority, partner) = setup.certificates.as_ref().unwrap();
-    let list = setup.folder.join("list.pem");
-    std::fs::write(&list, authority.revocations(&[], 2200)).unwrap();
-    let material = Material {
-        crl: Some(list.clone()),
-        ..setup.material("gateway")
-    };
-    let tls = Tls::load(material, LIMIT).unwrap();
-    let (_simulator, mut session) = started(&setup, tls.clone(), false).await;
-    active(&mut session).await;
+    for called in [false, true] {
+        let setup = invented(&format!("revoked-{called}"));
+        let (authority, partner) = setup.certificates.as_ref().unwrap();
+        let list = setup.folder.join("list.pem");
+        std::fs::write(&list, authority.revocations(&[], 2200)).unwrap();
+        let material = Material {
+            crl: Some(list.clone()),
+            ..setup.material("gateway")
+        };
+        let tls = Tls::load(material, LIMIT).unwrap();
+        let (_simulator, mut session) = started(&setup, tls.clone(), called).await;
+        active(&mut session).await;
 
-    std::fs::write(&list, authority.revocations(&[partner], 2200)).unwrap();
-    take(&tls);
-    let reason = next(&mut session, |event| match event {
-        Event::Failed(reason) => Some(reason),
-        Event::State(State::Active) => panic!("taken again"),
-        _ => None,
-    })
-    .await;
-    assert!(reason.contains("Revoked"), "{reason}");
+        std::fs::write(&list, authority.revocations(&[partner], 2200)).unwrap();
+        take(&tls);
+        let reason = next(&mut session, |event| match event {
+            Event::Failed(reason) => Some(reason),
+            Event::State(State::Active) => panic!("taken again"),
+            _ => None,
+        })
+        .await;
+        assert!(reason.contains("Revoked"), "{reason}");
+        // Nothing gets in from then on.
+        let again = next(&mut session, |event| {
+            (event == Event::State(State::Active)).then_some(())
+        });
+        assert!(timeout(Duration::from_secs(1), again).await.is_err());
+    }
 }

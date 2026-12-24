@@ -6,6 +6,10 @@
 //! the association. TLS 1.2 and 1.3 are offered, without session resumption, so
 //! every connection checks the certificates anew.
 //!
+//! An authority whose own certificate is not valid at the time of a handshake
+//! vouches for nobody. A certificate that ends while its connection is held
+//! does not end that connection; it is warned about ahead.
+//!
 //! The files can be replaced while the gateway runs, see [`Tls::reload`].
 
 use std::fmt;
@@ -21,11 +25,12 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::timeout;
+use tokio_rustls::rustls::client::danger::ServerCertVerifier;
 use tokio_rustls::rustls::client::{Resumption, WebPkiServerVerifier, verify_server_name};
-use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{
-    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName,
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
 };
 use tokio_rustls::rustls::server::{
     NoServerSessionStorage, ParsedCertificate, WebPkiClientVerifier,
@@ -96,14 +101,28 @@ impl fmt::Display for Dated {
     }
 }
 
+/// What a partner's certificate is judged by.
+struct Trust {
+    authorities: Vec<CertificateDer<'static>>,
+    lists: Vec<CertificateRevocationListDer<'static>>,
+}
+
 /// The files as loaded.
 struct Loaded {
     connector: TlsConnector,
     acceptor: TlsAcceptor,
     contents: Contents,
+    trust: Trust,
+    /// Until when each is good.
     dates: Vec<(Dated, SystemTime)>,
+    /// From when each is good.
+    starts: Vec<(Dated, SystemTime)>,
+    /// Whose dates cannot be read.
+    unreadable: Vec<Dated>,
     /// Counts the replacements.
     generation: u64,
+    /// Counts those of our certificate, our key and the authorities.
+    identity: u64,
 }
 
 struct Shared {
@@ -114,8 +133,9 @@ struct Shared {
     current: watch::Sender<Arc<Loaded>>,
     /// Files that differ from those in use, seen once.
     seen: Mutex<Option<Contents>>,
-    /// Until when the partner's certificate is good, once shown.
-    partner_until: Mutex<Option<SystemTime>>,
+    /// Until when the partner's certificate is good, once shown; `None` within
+    /// where that cannot be read.
+    partner_until: Mutex<Option<Option<SystemTime>>>,
 }
 
 /// What we show a partner and what we accept from them. Clones share it, and a
@@ -131,10 +151,87 @@ impl fmt::Debug for Tls {
     }
 }
 
-/// Tells when the certificates a connection was made with are no longer those in
-/// use.
+/// What a partner showed, kept to judge it again.
+struct Shown {
+    chain: Vec<CertificateDer<'static>>,
+    /// The name it has to carry where we dialled it; `None` where it called.
+    dialled: Option<ServerName<'static>>,
+}
+
+/// Whether what the partner showed holds, with the authorities that are valid
+/// now and the lists in use.
+fn vouched(trust: &Trust, shown: &Shown) -> Result<(), String> {
+    let now = SystemTime::now();
+    let mut roots = RootCertStore::empty();
+    for authority in &trust.authorities {
+        let valid = validity(authority).is_none_or(|(from, until)| from <= now && now <= until);
+        if valid {
+            let added = roots.add(authority.clone());
+            added.map_err(|error| error.to_string())?;
+        }
+    }
+    if roots.is_empty() {
+        return Err("no authority's certificate is valid now".to_owned());
+    }
+    let (leaf, intermediates) = shown
+        .chain
+        .split_first()
+        .ok_or("no certificate was shown")?;
+    let (roots, provider) = (Arc::new(roots), provider());
+    let unbuilt = |error: tokio_rustls::rustls::server::VerifierBuilderError| error.to_string();
+    let judged = match &shown.dialled {
+        None => WebPkiClientVerifier::builder_with_provider(roots, provider)
+            .with_crls(trust.lists.clone())
+            .build()
+            .map_err(unbuilt)?
+            .verify_client_cert(leaf, intermediates, UnixTime::now())
+            .map(drop),
+        Some(name) => WebPkiServerVerifier::builder_with_provider(roots, provider)
+            .with_crls(trust.lists.clone())
+            .build()
+            .map_err(unbuilt)?
+            .verify_server_cert(leaf, intermediates, name, &[], UnixTime::now())
+            .map(drop),
+    };
+    judged
+        .map_err(|error| format!("no authority that is valid now vouches for the partner: {error}"))
+}
+
+/// What became of the certificates a connection was made with.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Ours or the authorities are others now; the partner still holds.
+    Replaced,
+    /// The partner's certificate does not hold any more.
+    Distrusted(String),
+}
+
 #[derive(Clone)]
-pub struct Replaced(Option<(watch::Receiver<Arc<Loaded>>, u64)>);
+struct Made {
+    current: watch::Receiver<Arc<Loaded>>,
+    generation: u64,
+    identity: u64,
+    shown: Arc<Shown>,
+}
+
+impl Made {
+    /// Whether the connection has to go, now that `loaded` is in use. Lists that
+    /// leave the partner as it was are no reason.
+    fn change(&self, loaded: &Loaded) -> Option<Change> {
+        if loaded.generation == self.generation {
+            return None;
+        }
+        match vouched(&loaded.trust, &self.shown) {
+            Err(reason) => Some(Change::Distrusted(reason)),
+            Ok(()) => (loaded.identity != self.identity).then_some(Change::Replaced),
+        }
+    }
+}
+
+/// Tells when a connection has to go because of what became of the certificates
+/// it was made with.
+#[derive(Clone)]
+pub struct Replaced(Option<Made>);
 
 impl fmt::Debug for Replaced {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -149,22 +246,28 @@ impl Replaced {
     }
 
     pub fn is_now(&self) -> bool {
-        let replaced = |(current, made): &(watch::Receiver<Arc<Loaded>>, u64)| {
-            current.borrow().generation != *made
+        let changed = |made: &Made| {
+            let loaded = Arc::clone(&made.current.borrow());
+            made.change(&loaded).is_some()
         };
-        self.0.as_ref().is_some_and(replaced)
+        self.0.as_ref().is_some_and(changed)
     }
 
-    /// Resolves once they are replaced; never if they cannot be.
-    pub async fn wait(&mut self) {
-        let Some((current, made)) = &mut self.0 else {
+    /// Resolves once the connection has to go; never if nothing can change.
+    pub async fn wait(&mut self) -> Change {
+        let Some(made) = &mut self.0 else {
             return pending().await;
         };
-        let made = *made;
-        let replaced = current.wait_for(|loaded| loaded.generation != made);
-        let gone = replaced.await.is_err();
-        if gone {
-            pending().await
+        loop {
+            let loaded = Arc::clone(&made.current.borrow_and_update());
+            if let Some(change) = made.change(&loaded) {
+                return change;
+            }
+            // Judged, and need not be judged again.
+            made.generation = loaded.generation;
+            if made.current.changed().await.is_err() {
+                return pending().await;
+            }
         }
     }
 }
@@ -202,11 +305,23 @@ fn all<T: PemObject>(path: &Path, content: &[u8], what: &str) -> Result<Vec<T>, 
     Ok(found)
 }
 
-/// Until when a certificate is good.
-fn not_after(certificate: &[u8]) -> Option<SystemTime> {
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(aws_lc_rs::default_provider())
+}
+
+/// From when until when a certificate is good.
+fn validity(certificate: &[u8]) -> Option<(SystemTime, SystemTime)> {
     let certificate = Certificate::from_der(certificate).ok()?;
     let validity = certificate.tbs_certificate().validity();
-    UNIX_EPOCH.checked_add(validity.not_after.to_unix_duration())
+    let from = UNIX_EPOCH.checked_add(validity.not_before.to_unix_duration())?;
+    let until = UNIX_EPOCH.checked_add(validity.not_after.to_unix_duration())?;
+    Some((from, until))
+}
+
+/// Which authority a revocation list is of, as rustls reads it.
+fn issuer(list: &[u8]) -> Result<Vec<u8>, webpki::Error> {
+    let list = webpki::BorrowedCertRevocationList::from_der(list)?;
+    Ok(webpki::CertRevocationList::Borrowed(list).issuer().to_vec())
 }
 
 /// When the next list of the same authority is due.
@@ -216,7 +331,12 @@ fn next_update(list: &[u8]) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(due.to_unix_duration())
 }
 
-fn build(material: &Material, contents: Contents, generation: u64) -> Result<Loaded, TlsError> {
+fn build(
+    material: &Material,
+    contents: Contents,
+    generation: u64,
+    identity: u64,
+) -> Result<Loaded, TlsError> {
     let chain: Vec<CertificateDer<'static>> =
         all(&material.certificate, &contents.certificate, "certificate")?;
     let private = PrivateKeyDer::from_pem_slice(&contents.key).map_err(|_| {
@@ -231,24 +351,43 @@ fn build(material: &Material, contents: Contents, generation: u64) -> Result<Loa
         _ => Vec::new(),
     };
 
-    let ours = chain.iter().filter_map(|der| not_after(der)).min();
-    let mut dates: Vec<_> = ours
-        .map(|at| (Dated::OurCertificate, at))
-        .into_iter()
-        .collect();
-    let authority = authorities.iter().filter_map(|der| not_after(der));
-    dates.extend(authority.map(|at| (Dated::AuthorityCertificate, at)));
+    // Of lists of one authority only the first would be looked at.
+    if let Some(path) = &material.crl {
+        let mut issuers = Vec::new();
+        for list in &lists {
+            let issuer = issuer(list).map_err(|error| file(path, format!("{error:?}")))?;
+            if issuers.contains(&issuer) {
+                return Err(file(path, "it holds two lists of the same authority"));
+            }
+            issuers.push(issuer);
+        }
+    }
+
+    let (mut dates, mut starts, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
+    let ours = chain.iter().map(|der| (Dated::OurCertificate, der));
+    let theirs = authorities
+        .iter()
+        .map(|der| (Dated::AuthorityCertificate, der));
+    for (what, der) in ours.chain(theirs) {
+        match validity(der) {
+            Some((from, until)) => {
+                starts.push((what, from));
+                dates.push((what, until));
+            }
+            None => unreadable.push(what),
+        }
+    }
     let due = lists.iter().filter_map(|der| next_update(der));
     dates.extend(due.map(|at| (Dated::RevocationList, at)));
 
     let mut roots = RootCertStore::empty();
-    for authority in authorities {
+    for authority in &authorities {
         roots
-            .add(authority)
+            .add(authority.clone())
             .map_err(|error| file(&material.ca, format!("not an authority: {error}")))?;
     }
     let roots = Arc::new(roots);
-    let provider = Arc::new(aws_lc_rs::default_provider());
+    let provider = provider();
 
     // A list that cannot be used is the only thing the two can fail on.
     let list = |error| match &material.crl {
@@ -261,7 +400,7 @@ fn build(material: &Material, contents: Contents, generation: u64) -> Result<Loa
             .build()
             .map_err(list)?;
     let called = WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
-        .with_crls(lists)
+        .with_crls(lists.clone())
         .build()
         .map_err(list)?;
 
@@ -286,9 +425,29 @@ fn build(material: &Material, contents: Contents, generation: u64) -> Result<Loa
         connector: TlsConnector::from(Arc::new(client)),
         acceptor: TlsAcceptor::from(Arc::new(server)),
         contents,
+        trust: Trust { authorities, lists },
         dates,
+        starts,
+        unreadable,
         generation,
+        identity,
     })
+}
+
+/// Whether every certificate of ours is good now, as far as that can be read.
+fn ours_is_valid(loaded: &Loaded) -> bool {
+    let now = SystemTime::now();
+    let ours = |(what, _): &&(Dated, SystemTime)| *what == Dated::OurCertificate;
+    loaded
+        .starts
+        .iter()
+        .filter(ours)
+        .all(|(_, from)| *from <= now)
+        && loaded
+            .dates
+            .iter()
+            .filter(ours)
+            .all(|(_, until)| now <= *until)
 }
 
 impl Tls {
@@ -300,7 +459,7 @@ impl Tls {
             }
             None => None,
         };
-        let loaded = build(&material, read(&material)?, 0)?;
+        let loaded = build(&material, read(&material)?, 0, 0)?;
         Ok(Self {
             shared: Arc::new(Shared {
                 material,
@@ -317,14 +476,20 @@ impl Tls {
         Arc::clone(&self.shared.current.borrow())
     }
 
-    fn replaced_after(&self, loaded: &Loaded) -> Replaced {
-        Replaced(Some((self.shared.current.subscribe(), loaded.generation)))
+    fn replaced_after(&self, loaded: &Loaded, shown: Shown) -> Replaced {
+        Replaced(Some(Made {
+            current: self.shared.current.subscribe(),
+            generation: loaded.generation,
+            identity: loaded.identity,
+            shown: Arc::new(shown),
+        }))
     }
 
     /// Reads the files again, and takes them once they differ from those in use
     /// and have been the same twice in a row, so that no half of a replacement
     /// is used. `true` when they were taken. Files that cannot be used leave
-    /// those in use as they are.
+    /// those in use as they are, and so does a new certificate of ours that is
+    /// not valid now; it is taken by a later call once it is.
     pub fn reload(&self) -> Result<bool, TlsError> {
         let found = read(&self.shared.material)?;
         let current = self.current();
@@ -341,7 +506,16 @@ impl Tls {
             *seen = Some(found);
             return Ok(false);
         }
-        let loaded = build(&self.shared.material, found, current.generation + 1)?;
+        let new_certificate = found.certificate != current.contents.certificate;
+        let same = !new_certificate
+            && found.key == current.contents.key
+            && found.ca == current.contents.ca;
+        let identity = current.identity + u64::from(!same);
+        let generation = current.generation + 1;
+        let loaded = build(&self.shared.material, found, generation, identity)?;
+        if new_certificate && !ours_is_valid(&loaded) {
+            return Err(unusable("our new certificate is not valid now"));
+        }
         *seen = None;
         self.shared.current.send_replace(Arc::new(loaded));
         Ok(true)
@@ -355,12 +529,13 @@ impl Tls {
             .partner_until
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        dates.extend(partner.map(|at| (Dated::PartnerCertificate, at)));
+        dates.extend(partner.flatten().map(|at| (Dated::PartnerCertificate, at)));
         dates
     }
 
-    /// What a person should see to: certificates that end within `before`, and
-    /// revocation lists that are overdue.
+    /// What a person should see to: certificates that end within `before` or are
+    /// not valid yet, dates that cannot be read, and revocation lists that are
+    /// overdue.
     pub fn warnings(&self, before: Duration) -> Vec<String> {
         let now = SystemTime::now();
         let warning = |(what, at): (Dated, SystemTime)| {
@@ -377,19 +552,44 @@ impl Tls {
                 _ => None,
             }
         };
-        self.dates().into_iter().filter_map(warning).collect()
+        let mut warnings: Vec<String> = self.dates().into_iter().filter_map(warning).collect();
+        let loaded = self.current();
+        let early = loaded.starts.iter().filter(|(_, from)| *from > now);
+        warnings.extend(early.map(|(what, _)| format!("{what} is not valid yet")));
+        let partner = *self
+            .shared
+            .partner_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let partner = (partner == Some(None)).then_some(Dated::PartnerCertificate);
+        let unreadable = loaded.unreadable.iter().copied().chain(partner);
+        warnings.extend(unreadable.map(|what| format!("the expiry date of {what} cannot be read")));
+        warnings
     }
 
-    /// Keeps until when the certificate the partner showed is good.
-    fn shown(&self, certificates: Option<&[CertificateDer<'_>]>) {
-        let until = certificates
-            .and_then(<[_]>::first)
-            .and_then(|der| not_after(der));
+    /// Judges what the partner showed once the handshake is done, and keeps
+    /// until when it is good.
+    fn admit(
+        &self,
+        loaded: &Loaded,
+        certificates: Option<&[CertificateDer<'_>]>,
+        dialled: Option<ServerName<'static>>,
+    ) -> io::Result<Shown> {
+        let chain = certificates.unwrap_or_default().iter();
+        let chain = chain.map(|der| der.clone().into_owned()).collect();
+        let shown = Shown { chain, dialled };
+        vouched(&loaded.trust, &shown)
+            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
+        let until = shown
+            .chain
+            .first()
+            .map(|der| validity(der).map(|(_, until)| until));
         *self
             .shared
             .partner_until
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = until;
+        Ok(shown)
     }
 
     /// As the side that opened the connection to `address` (host and port). The
@@ -407,12 +607,16 @@ impl Tls {
             }
         };
         let loaded = self.current();
-        let connecting = loaded.connector.connect(name, stream);
-        let secured = self.within(connecting).await?;
-        self.shown(secured.get_ref().1.peer_certificates());
+        let connecting = async {
+            let secured = loaded.connector.connect(name.clone(), stream).await?;
+            let certificates = secured.get_ref().1.peer_certificates();
+            let shown = self.admit(&loaded, certificates, Some(name))?;
+            Ok((secured, shown))
+        };
+        let (secured, shown) = self.within(connecting).await?;
         Ok(Stream::Tls(
             Box::new(secured.into()),
-            self.replaced_after(&loaded),
+            self.replaced_after(&loaded, shown),
         ))
     }
 
@@ -421,29 +625,29 @@ impl Tls {
         &self,
         loaded: &Loaded,
         stream: TcpStream,
-    ) -> io::Result<tokio_rustls::server::TlsStream<TcpStream>> {
+    ) -> io::Result<(tokio_rustls::server::TlsStream<TcpStream>, Shown)> {
         let secured = loaded.acceptor.accept(stream).await?;
-        let shown = secured.get_ref().1.peer_certificates();
+        let certificates = secured.get_ref().1.peer_certificates();
         if let Some(name) = &self.shared.partner {
             let wrong = |error| io::Error::new(io::ErrorKind::InvalidData, format!("{error}"));
-            let certificate = shown.and_then(<[_]>::first).ok_or_else(|| {
+            let certificate = certificates.and_then(<[_]>::first).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "no certificate was shown")
             })?;
             let certificate = ParsedCertificate::try_from(certificate).map_err(wrong)?;
             verify_server_name(&certificate, name).map_err(wrong)?;
         }
-        self.shown(shown);
-        Ok(secured)
+        let shown = self.admit(loaded, certificates, None)?;
+        Ok((secured, shown))
     }
 
     /// As the side that was called. The caller has to show a certificate of the
     /// authority, with the partner's name if there is one.
     pub async fn accept(&self, stream: TcpStream) -> io::Result<Stream> {
         let loaded = self.current();
-        let secured = self.within(self.take(&loaded, stream)).await?;
+        let (secured, shown) = self.within(self.take(&loaded, stream)).await?;
         Ok(Stream::Tls(
             Box::new(secured.into()),
-            self.replaced_after(&loaded),
+            self.replaced_after(&loaded, shown),
         ))
     }
 
@@ -452,17 +656,17 @@ impl Tls {
     pub(crate) async fn accept_speaking(&self, stream: TcpStream) -> io::Result<Stream> {
         let loaded = self.current();
         let speaking = async {
-            let mut secured = self.take(&loaded, stream).await?;
+            let (mut secured, shown) = self.take(&loaded, stream).await?;
             if secured.fill_buf().await?.is_empty() {
                 let reason = "the caller hung up without a word";
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, reason));
             }
-            Ok(secured)
+            Ok((secured, shown))
         };
-        let secured = self.within(speaking).await?;
+        let (secured, shown) = self.within(speaking).await?;
         Ok(Stream::Tls(
             Box::new(secured.into()),
-            self.replaced_after(&loaded),
+            self.replaced_after(&loaded, shown),
         ))
     }
 

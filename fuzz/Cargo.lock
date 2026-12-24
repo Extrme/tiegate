@@ -368,6 +368,7 @@ dependencies = [
 name = "tase2-client"
 version = "0.1.0"
 dependencies = [
+ "rustls-webpki",
  "tase2-ber",
  "tase2-mms",
  "tase2-osi",

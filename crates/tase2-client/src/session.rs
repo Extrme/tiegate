@@ -25,7 +25,7 @@ use crate::check::{CheckError, Checked, Expected, Refusal, check};
 use crate::data_sets::{DataSet, DataSetError, Prefix, set_up};
 use crate::point::{Layout, PointKind};
 use crate::reports::{Points, ReportError, Taken, Update};
-use crate::tls::Replaced;
+use crate::tls::{Change, Replaced};
 use crate::transfer_sets::{self, ReportSettings, TransferSet, TransferSetError};
 
 /// Events that may wait to be read before the session waits for its reader.
@@ -846,10 +846,20 @@ impl<T: Transport> Driver<T> {
                 () = asked(&mut self.ending) => {
                     return Err(GivenUp::Sync("asked to stop".to_owned()));
                 }
-                () = replaced.wait() => {
-                    info!(%partner, "the certificates were replaced, connecting anew");
-                    return Err(GivenUp::Replaced);
-                }
+                change = replaced.wait() => match change {
+                    Change::Replaced => {
+                        info!(%partner, "the certificates were replaced, connecting anew");
+                        return Err(GivenUp::Replaced);
+                    }
+                    Change::Distrusted(reason) => {
+                        // Nothing more is said to it, and nothing more of it
+                        // is taken.
+                        warn!(%partner, %reason, "the partner is not trusted any more");
+                        connection.task.abort();
+                        self.tell(Event::Failed(reason)).await?;
+                        return Ok(());
+                    }
+                },
                 _ = look.tick() => {
                     self.count_lost(&connection.handle, points, lost).await?;
                 }

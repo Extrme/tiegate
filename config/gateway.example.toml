@@ -64,7 +64,10 @@ insecure_without_tls = true
 # certificate = "certs/gateway.pem"    # ours, with any intermediate after it
 # key = "certs/gateway.key"
 # ca = "certs/partner-ca.pem"          # what signs the partner's certificate
-# crl = "certs/partner.crl"            # revocation lists, one per authority
+# crl = "certs/partner.crl"            # revocation lists, one per authority;
+#                                      # replace them, do not append. A new list
+#                                      # ends a connection only if it takes the
+#                                      # partner's certificate away
 # partner_name = "partner.example"     # required with listen
 # expiry_warning_days = 30             # the default
 # reload_s = 30                        # how often the files are looked at

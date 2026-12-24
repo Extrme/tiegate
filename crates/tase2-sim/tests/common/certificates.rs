@@ -33,9 +33,16 @@ impl Issued {
 
 impl Authority {
     pub fn new() -> Self {
+        Self::between(2000, 2300)
+    }
+
+    /// Itself valid from the start of the year `from` to the start of `to`.
+    pub fn between(from: i32, to: i32) -> Self {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.not_before = date_time_ymd(from, 1, 1);
+        params.not_after = date_time_ymd(to, 1, 1);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         // Each its own name, so that a stranger is told from a forger.
         static MADE: AtomicU32 = AtomicU32::new(1);

@@ -46,8 +46,7 @@ struct Watched {
 async fn watch_certificates(partner: String, watched: Watched) {
     let mut look = interval(watched.every);
     look.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // What was said lately, so that it is not said at every look.
-    let mut said: HashMap<String, Instant> = HashMap::new();
+    let mut said = Said::default();
     loop {
         look.tick().await;
         let complaint = match watched.tls.reload() {
@@ -58,14 +57,30 @@ async fn watch_certificates(partner: String, watched: Watched) {
             Ok(false) => None,
             Err(error) => Some(format!("the new certificate files are not used: {error}")),
         };
-        said.retain(|_, at| at.elapsed() < SAY_AGAIN);
         let warnings = watched.tls.warnings(watched.warn_before);
-        for warning in complaint.into_iter().chain(warnings) {
-            if let Entry::Vacant(new) = said.entry(warning) {
-                warn!(%partner, "{}", new.key());
-                new.insert(Instant::now());
-            }
+        for warning in said.news(complaint.into_iter().chain(warnings).collect()) {
+            warn!(%partner, "{warning}");
         }
+    }
+}
+
+/// What was said lately, so that it is not said at every look. What was put
+/// right in between is said anew when it comes back.
+#[derive(Default)]
+struct Said(HashMap<String, Instant>);
+
+impl Said {
+    /// Those of `wrong_now` that are to be said.
+    fn news(&mut self, wrong_now: Vec<String>) -> Vec<String> {
+        self.0
+            .retain(|said, at| wrong_now.contains(said) && at.elapsed() < SAY_AGAIN);
+        let new = wrong_now.into_iter().filter(|wrong| {
+            let entry = self.0.entry(wrong.clone());
+            let new = matches!(entry, Entry::Vacant(_));
+            entry.or_insert_with(Instant::now);
+            new
+        });
+        new.collect()
     }
 }
 
@@ -370,4 +385,19 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
         server.stop().await;
     }
     failed.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Said;
+
+    #[test]
+    fn what_stays_wrong_is_said_once_and_what_comes_back_again() {
+        let mut said = Said::default();
+        let wrong = |all: &[&str]| all.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(said.news(wrong(&["key", "list"])), ["key", "list"]);
+        assert_eq!(said.news(wrong(&["key", "list"])), [""; 0]);
+        assert_eq!(said.news(wrong(&["list"])), [""; 0]);
+        assert_eq!(said.news(wrong(&["key", "list"])), ["key"]);
+    }
 }

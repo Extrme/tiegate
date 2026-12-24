@@ -2,11 +2,15 @@
 //! nothing.
 #![forbid(unsafe_code)]
 
+mod buffer;
 mod encoding;
 mod link;
 mod publisher;
+mod record;
+mod recorder;
 pub mod topic;
 
+pub use buffer::{Buffer, BufferError, Discarded, Kind, Record, Stored};
 pub use encoding::{Encoding, Json, Message};
 pub use link::{Closed, Delivery, Error, Link, Receipt, Rumqtt, Settings};
-pub use publisher::{Publisher, Sequence};
+pub use publisher::Publisher;

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use gw_core::image::ProcessImage;
 use gw_core::status::{ConnectionState, PartnerStatus};
-use gw_mqtt::{Encoding, Json, Link, Message, Publisher, Rumqtt, Sequence, Settings};
+use gw_mqtt::{Buffer, Encoding, Json, Link, Message, Publisher, Rumqtt, Settings};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rumqttc::{
     AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS, TlsConfiguration, Transport,
@@ -169,14 +169,10 @@ fn gateway_of(
     let status = PartnerStatus::new("centre");
     let will = Json.offline("centre");
     let link = Rumqtt::connect(settings, "centre", will).unwrap();
-    let publisher = Publisher::start(
-        &image,
-        points,
-        &status,
-        link,
-        Arc::new(Json),
-        Sequence::default(),
-    );
+    // Beside the certificates.
+    let buffer = settings.ca.with_file_name("buffer.redb");
+    let buffer = Buffer::open(&buffer, 1_000_000).unwrap();
+    let publisher = Publisher::start(&image, &status, link, Arc::new(Json), Arc::new(buffer));
     (image, status, publisher)
 }
 
@@ -185,6 +181,8 @@ struct Reader {
     client: AsyncClient,
     events: EventLoop,
     latest: BTreeMap<String, serde_json::Value>,
+    /// What came as history, in the order it came.
+    late: Vec<serde_json::Value>,
 }
 
 impl Reader {
@@ -198,22 +196,39 @@ impl Reader {
         };
         let mut options = MqttOptions::new("reader", ("127.0.0.1", broker.port));
         options.set_transport(Transport::Tls(tls));
-        let (client, events) = AsyncClient::builder(options).try_build().unwrap();
+        let (client, mut events) = AsyncClient::builder(options).try_build().unwrap();
         client
             .subscribe("tase2/v1/#", QoS::AtLeastOnce)
             .await
             .unwrap();
+        // So that nothing published from here on can pass it by.
+        let subscribed = async {
+            loop {
+                match events.poll().await {
+                    Ok(Event::Incoming(Packet::SubAck(_))) => break,
+                    Ok(_) => {}
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        };
+        timeout(Duration::from_secs(30), subscribed).await.unwrap();
         Self {
             client,
             events,
             latest: BTreeMap::new(),
+            late: Vec::new(),
         }
     }
 
-    /// Reads on until `done` holds of what has arrived.
+    /// Reads on until `done` holds of what is latest.
     async fn until(&mut self, done: impl Fn(&BTreeMap<String, serde_json::Value>) -> bool) {
+        self.read_until(|reader| done(&reader.latest)).await;
+    }
+
+    /// Reads on until `done` holds of what has arrived.
+    async fn read_until(&mut self, done: impl Fn(&Self) -> bool) {
         let reading = async {
-            while !done(&self.latest) {
+            while !done(self) {
                 match self.events.poll().await {
                     Ok(Event::Incoming(Packet::Publish(publish))) => {
                         let message = Message {
@@ -222,7 +237,13 @@ impl Reader {
                             retain: publish.retain,
                         };
                         let payload = checked(&message);
-                        self.latest.insert(message.topic, payload);
+                        // As a reader should: what is late changes nothing
+                        // about how things are now.
+                        if payload["hist"] == true {
+                            self.late.push(payload);
+                        } else {
+                            self.latest.insert(message.topic, payload);
+                        }
                     }
                     Ok(_) => {}
                     // The broker may still be starting.
@@ -308,6 +329,28 @@ async fn killing_the_gateway_sets_the_status_offline() {
     drop(reader);
     // It is retained: whoever comes now learns it too.
     Reader::new(&broker).await.until(state_is("OFFLINE")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker"]
+async fn what_happened_without_a_broker_arrives_after_a_restart() {
+    let broker = Broker::start("outage");
+    // Nothing listens here.
+    let nowhere = settings(&broker.folder, 1, "gateway");
+    let (image, _status, publisher) = gateway(&nowhere);
+    for bits in [1, 2, 3] {
+        image.apply([switch("a", bits)]);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    publisher.stop().await;
+
+    let mut reader = Reader::new(&broker).await;
+    let (_image, _status, publisher) = gateway(&broker.settings("gateway"));
+    reader.read_until(|reader| reader.late.len() >= 3).await;
+    publisher.stop().await;
+    reader.until(state_is("OFFLINE")).await;
+    let values: Vec<_> = reader.late.iter().map(|late| late["v"].as_i64()).collect();
+    assert_eq!(values, [1, 2, 3].map(Some));
 }
 
 #[tokio::test(flavor = "multi_thread")]

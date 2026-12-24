@@ -1,17 +1,22 @@
 //! A configuration with invented points, the simulator that plays its partner
-//! and a client session of the gateway against it, over TCP.
+//! and a client session of the gateway against it, over TCP. Test programs
+//! whose names end in `_tls` run all of it over TLS.
 
 // Each test file uses a part of it.
 #![allow(dead_code)]
+
+pub mod certificates;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use certificates::Authority;
 use gw_core::config::{self, Config};
 use gw_core::feed;
 use tase2_client::reports::Update;
 use tase2_client::session::{self, Event, Session, Settings, State};
+use tase2_client::tls::Tls;
 use tase2_client::transport::{Dial, Listen};
 use tase2_mms::variable::ObjectName;
 use tase2_sim::{Description, Simulator};
@@ -20,6 +25,10 @@ use tokio::time::timeout;
 
 pub const DOMAIN: &str = "TestDomain";
 pub const LIMIT: Duration = Duration::from_secs(20);
+
+pub fn over_tls() -> bool {
+    env!("CARGO_CRATE_NAME").ends_with("_tls")
+}
 
 /// A configuration in a folder of its own, which goes with it.
 pub struct Setup {
@@ -44,6 +53,15 @@ pub fn setup(test: &str, more: &str, points: &[String]) -> Setup {
         list.push_str(&format!("centre,{point}\n"));
     }
     std::fs::write(folder.join("points.csv"), list).unwrap();
+    let security = if over_tls() {
+        let authority = Authority::new();
+        authority.write_ca(&folder, "ca.pem");
+        authority.issue("127.0.0.1").write(&folder, "gateway");
+        authority.issue("127.0.0.1").write(&folder, "partner");
+        "tls = { certificate = \"gateway.pem\", key = \"gateway.key\", ca = \"ca.pem\" }"
+    } else {
+        "insecure_without_tls = true"
+    };
     let text = format!(
         "points = \"points.csv\"\n\
          [[partner]]\n\
@@ -51,7 +69,7 @@ pub fn setup(test: &str, more: &str, points: &[String]) -> Setup {
          tase2_version = \"2000-08\"\n\
          bilateral_table_id = \"table-1\"\n\
          domain = \"{DOMAIN}\"\n\
-         insecure_without_tls = true\n\
+         {security}\n\
          {more}"
     );
     let path = folder.join("gateway.toml");
@@ -76,16 +94,50 @@ impl Setup {
         feed::settings(&self.config.partners[0], &self.config.points)
     }
 
+    /// The TLS of the gateway, if this test program uses any.
+    pub fn gateway_tls(&self) -> Option<Tls> {
+        feed::tls(&self.config.partners[0]).unwrap()
+    }
+
+    fn partner_tls(&self) -> Option<Tls> {
+        over_tls().then(|| {
+            let file = |name: &str| self.folder.join(name);
+            let (certificate, key) = (file("partner.pem"), file("partner.key"));
+            Tls::load(&certificate, &key, &file("ca.pem"), LIMIT).unwrap()
+        })
+    }
+
     pub fn simulator(&self) -> Simulator {
         let (description, association) = Description::from_config(&self.config, "centre").unwrap();
-        Simulator::new(description, association)
+        self.secured(Simulator::new(description, association))
+    }
+
+    /// The simulator with the partner's certificate, if TLS is used.
+    pub fn secured(&self, simulator: Simulator) -> Simulator {
+        match self.partner_tls() {
+            Some(tls) => simulator.with_tls(tls),
+            None => simulator,
+        }
+    }
+
+    /// How the gateway connects to `address`.
+    pub fn transport(&self, address: SocketAddr) -> Dial {
+        Dial {
+            address: address.to_string(),
+            timeout: LIMIT,
+            tls: self.gateway_tls(),
+        }
+    }
+
+    pub fn dial(&self, address: SocketAddr, settings: Settings) -> Session {
+        session::start(self.transport(address), settings)
     }
 
     /// The simulator listening, and a session that connects to it.
     pub async fn dialling(&self) -> (Simulator, Session, SocketAddr) {
         let simulator = self.simulator();
         let address = simulator.listen("127.0.0.1:0").await.unwrap();
-        let session = dial(address, self.settings());
+        let session = self.dial(address, self.settings());
         (simulator, session, address)
     }
 
@@ -93,19 +145,12 @@ impl Setup {
     pub async fn called(&self) -> (Simulator, Session) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let session = session::start(Listen::new(listener), self.settings());
+        let listen = Listen::new(listener, self.gateway_tls());
+        let session = session::start(listen, self.settings());
         let simulator = self.simulator();
         simulator.call(address.to_string());
         (simulator, session)
     }
-}
-
-pub fn dial(address: SocketAddr, settings: Settings) -> Session {
-    let dial = Dial {
-        address: address.to_string(),
-        timeout: LIMIT,
-    };
-    session::start(dial, settings)
 }
 
 /// The next event that `wanted` takes; those before it are dropped.

@@ -38,6 +38,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo deny check                               # licences and forbidden crates
 cargo audit                                    # known vulnerabilities
+cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets   # as CI does; new dependencies change fuzz/Cargo.lock
 ```
 
 Run `fmt`, `clippy` and `test` before every commit; CI (T-8) treats warnings as errors. Fuzz targets (`cargo-fuzz`) run nightly in CI, not per commit.
@@ -99,7 +100,7 @@ Configuration is TOML (connections, partner profiles) plus CSV (point list).
 
 ## Testing
 
-`tase2-sim` plays the partner of a gateway configuration (`cargo run -p tase2-sim -- --config gateway.toml`, changes as lines on standard input). Its tests run a real client session against it over TCP.
+`tase2-sim` plays the partner of a gateway configuration (`cargo run -p tase2-sim -- --config gateway.toml`, changes as lines on standard input). Its tests run a real client session against it over TCP. Each test file also runs over TLS, as a test target of the same name ending in `_tls`, with certificates made at test time; a new test file there needs its `_tls` twin. `tase2-cli`'s `tool.rs` has one too.
 
 `cargo test --release -p gatewayd --test load` is the load generator: it runs `gatewayd run` against the simulator at twice the load target, with an OPC UA client and an MQTT broker, and prints throughput, delays and replaced values (options after `--`). The broker needs Docker, as do the tests that are ignored by default: `cargo test -p gw-mqtt --test broker -- --ignored` and `cargo test -p gatewayd --test run -- --ignored` (end to end).
 

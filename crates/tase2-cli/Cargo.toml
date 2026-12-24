@@ -19,6 +19,7 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tase2-ber.workspace = true
 tase2-osi.workspace = true
 

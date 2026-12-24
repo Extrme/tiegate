@@ -58,10 +58,15 @@ connect = "192.0.2.10:102"             # or listen = "0.0.0.0:102"
 # the files under [partner.tls].
 insecure_without_tls = true
 
+# TLS 1.2 or 1.3, with certificates on both sides. Secure ICCP usually uses
+# port 3782; agree on it with the partner.
 # [partner.tls]
-# certificate = "certs/gateway.pem"
+# certificate = "certs/gateway.pem"    # ours, with any intermediate after it
 # key = "certs/gateway.key"
-# ca = "certs/partner-ca.pem"
+# ca = "certs/partner-ca.pem"          # what signs the partner's certificate
+# Where the gateway connects, the partner's certificate has to name the host
+# written in `connect`. A certificate that lists what it may be used for has to
+# list both server and client authentication.
 
 # How the two sides are named. Selectors are hex.
 [partner.local]

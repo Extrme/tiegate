@@ -7,9 +7,10 @@ use gw_core::feed;
 use tase2_client::check::check;
 use tase2_client::data_sets::Prefix;
 use tase2_client::session::{Settings, Transport, associate};
+use tase2_client::tls::{Stream, Tls};
 use tase2_client::transport::{Dial, Listen};
 use tase2_mms::connection::Connection;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 use crate::{Arguments, Failure, show};
@@ -23,6 +24,8 @@ pub(crate) struct Target {
     pub endpoint: Endpoint,
     pub points: Vec<config::Point>,
     connect_timeout: std::time::Duration,
+    /// `None` where the profile switches TLS off.
+    tls: Option<Tls>,
 }
 
 /// Picks the partner by name, or the only one there is.
@@ -51,17 +54,13 @@ pub(crate) fn target(arguments: &Arguments, out: &mut dyn Write) -> Result<Targe
         Failure::Profile(problems.join("\n"))
     })?;
     let partner = pick(&config.partners, arguments.partner.as_deref())?;
-    match partner.security {
-        Security::Plain => writeln!(
+    if partner.security == Security::Plain {
+        writeln!(
             out,
             "warning: without TLS, neither encrypted nor authenticated"
-        )?,
-        Security::Tls { .. } => {
-            let reason = "TLS is not built yet; only a partner with insecure_without_tls = true \
-                          can be reached";
-            return Err(Failure::Profile(reason.to_owned()));
-        }
+        )?;
     }
+    let tls = feed::tls(partner).map_err(|error| Failure::Profile(error.to_string()))?;
     let mut settings = feed::settings(partner, &config.points);
     if let Some(prefix) = Prefix::new(PREFIX) {
         settings.prefix = prefix;
@@ -74,6 +73,7 @@ pub(crate) fn target(arguments: &Arguments, out: &mut dyn Write) -> Result<Targe
         endpoint: partner.endpoint.clone(),
         points: points.cloned().collect(),
         connect_timeout: partner.limits.connect_timeout,
+        tls,
     })
 }
 
@@ -84,9 +84,9 @@ pub(crate) enum Reach {
 }
 
 impl Transport for Reach {
-    type Stream = TcpStream;
+    type Stream = Stream;
 
-    async fn open(&mut self) -> io::Result<TcpStream> {
+    async fn open(&mut self) -> io::Result<Stream> {
         match self {
             Reach::Dial(dial) => dial.open().await,
             Reach::Listen(listen) => listen.open().await,
@@ -104,12 +104,13 @@ impl Target {
             Endpoint::Connect(address) => Reach::Dial(Dial {
                 address: address.clone(),
                 timeout: self.connect_timeout,
+                tls: self.tls.clone(),
             }),
             Endpoint::Listen(address) => {
                 let listener = TcpListener::bind(address).await;
                 let listener = listener.map_err(Failure::Network)?;
                 writeln!(out, "waiting for the partner on {address}")?;
-                Reach::Listen(Listen::new(listener))
+                Reach::Listen(Listen::new(listener, self.tls.clone()))
             }
         })
     }

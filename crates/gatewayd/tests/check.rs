@@ -1,8 +1,14 @@
 //! The binary itself: what `check` rejects, `run` refuses too.
 
+#[allow(dead_code)]
+#[path = "../../tase2-sim/tests/common/certificates.rs"]
+mod certificates;
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+use certificates::Authority;
 
 /// A folder of its own for one test, with the files given.
 fn folder(test: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -35,6 +41,32 @@ domain = "PARTNER_1"
 connect = "192.0.2.10:102"
 insecure_without_tls = true
 "#;
+
+#[test]
+fn certificates_that_cannot_be_used_are_found_before_anything_starts() {
+    let tls = "tls = { certificate = \"own.pem\", key = \"own.key\", ca = \"ca.pem\" }";
+    let text = GOOD.replace("insecure_without_tls = true", tls);
+    let folder = folder("tls", &[("gateway.toml", &text), ("points.csv", POINTS)]);
+    let authority = Authority::new();
+    authority.write_ca(&folder, "ca.pem");
+    authority.issue("north.invalid").write(&folder, "own");
+
+    let check = gatewayd("check", &folder);
+    let errors = String::from_utf8_lossy(&check.stderr);
+    assert!(check.status.success(), "{errors}");
+    assert!(!errors.contains("without TLS"), "{errors}");
+
+    // The key of another certificate.
+    let other = authority.issue("north.invalid");
+    std::fs::write(folder.join("own.key"), other.key).unwrap();
+    for command in ["check", "run"] {
+        let refused = gatewayd(command, &folder);
+        let errors = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{command}: {errors}");
+        let said = "partner north: certificate and key cannot be used";
+        assert!(errors.contains(said), "{command}: {errors}");
+    }
+}
 
 #[test]
 fn a_good_configuration_passes_and_is_warned_about() {

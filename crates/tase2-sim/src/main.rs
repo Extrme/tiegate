@@ -16,8 +16,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use gw_core::config::{self, Config, Endpoint};
+use gw_core::config::{self, Config, Endpoint, Security};
 use tase2_client::point::{Flags, Number, PointKind, Validity};
+use tase2_client::tls::Tls;
 use tase2_mms::variable::ObjectName;
 use tase2_sim::{Description, Simulator};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -39,6 +40,15 @@ struct Arguments {
     /// Connect to the gateway here, instead of where it listens
     #[arg(long)]
     call: Option<String>,
+    /// The simulator's certificate, for a partner that uses TLS
+    #[arg(long)]
+    certificate: Option<PathBuf>,
+    /// The key of that certificate
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// The authority that signs the gateway's certificate
+    #[arg(long)]
+    ca: Option<PathBuf>,
 }
 
 fn load(arguments: &Arguments) -> Result<(Config, String), String> {
@@ -122,7 +132,24 @@ async fn run(arguments: Arguments) -> Result<(), String> {
     let endpoint = partner.endpoint.clone();
     let (description, association) = Description::from_config(&config, &name)
         .ok_or_else(|| format!("there is no partner {name}"))?;
-    let simulator = Simulator::new(description, association);
+    let mut simulator = Simulator::new(description, association);
+    // The simulator's own files: those in the configuration are the gateway's.
+    let files = (&arguments.certificate, &arguments.key, &arguments.ca);
+    match (&partner.security, files) {
+        (Security::Tls { .. }, (Some(certificate), Some(key), Some(ca))) => {
+            let handshake = partner.limits.connect_timeout;
+            let tls = Tls::load(certificate, key, ca, handshake).map_err(|e| e.to_string())?;
+            simulator = simulator.with_tls(tls);
+        }
+        (Security::Tls { .. }, _) => {
+            let reason = "uses TLS: name the simulator's --certificate, --key and --ca";
+            return Err(format!("partner {name} {reason}"));
+        }
+        (Security::Plain, (None, None, None)) => {}
+        (Security::Plain, _) => {
+            return Err(format!("partner {name} is configured without TLS"));
+        }
+    }
     let listen = match (&arguments.listen, &arguments.call, &endpoint) {
         (Some(address), ..) => Some(address.clone()),
         (None, None, Endpoint::Connect(address)) => Some(address.clone()),

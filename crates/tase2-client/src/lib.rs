@@ -18,5 +18,6 @@ pub mod data_sets;
 pub mod point;
 pub mod reports;
 pub mod session;
+pub mod tls;
 pub mod transfer_sets;
 pub mod transport;

@@ -8,6 +8,7 @@ use tase2_client::check::{Expected, Refusal, Version};
 use tase2_client::point::{Flags, Number, Source, Validity as Said};
 use tase2_client::reports::{Cause as Why, Update};
 use tase2_client::session::{Backoff, Event, Mapped, Settings, State as Reached};
+use tase2_client::tls::{Tls, TlsError};
 use tase2_mms::connection::Options;
 use tase2_mms::initiate::Limits;
 use tase2_mms::variable::ObjectName;
@@ -15,7 +16,7 @@ use tase2_osi::association::AssociationConfig;
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::config::{self, Partner, Tase2Version};
+use crate::config::{self, Partner, Security, Tase2Version};
 use crate::image::ProcessImage;
 use crate::point::{
     Cause, Origin, PointId, PointUpdate, Quality, State, Timestamp, Validity, Value,
@@ -38,6 +39,22 @@ fn of_partner<'a>(
     points
         .iter()
         .filter(move |point| point.id.partner() == partner)
+}
+
+/// The TLS of the connections to `partner`, from the files the configuration
+/// names; `None` where it switches TLS off.
+pub fn tls(partner: &Partner) -> Result<Option<Tls>, TlsError> {
+    match &partner.security {
+        Security::Plain => Ok(None),
+        Security::Tls {
+            certificate,
+            key,
+            ca,
+        } => {
+            let handshake = partner.limits.connect_timeout;
+            Tls::load(certificate, key, ca, handshake).map(Some)
+        }
+    }
 }
 
 /// What the client of `partner` is to do, from the configuration.

@@ -1,3 +1,7 @@
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use tase2_ber::Oid;
 use tase2_osi::acse::{Aare, Apdu, Diagnostic, Naming, UserInformation, mms_application_context};
 use tase2_osi::association::{Association, AssociationConfig, OsiAddress, Received};
@@ -5,7 +9,7 @@ use tase2_osi::cotp::{CotpConfig, CotpConnection};
 use tase2_osi::presentation::{self, Pdv};
 use tase2_osi::session::{SessionConnect, Spdu};
 use tase2_osi::{Layer, OsiError};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
 // Stand-ins for the MMS initiate messages: any encoded value will do here.
 const REQUEST: &[u8] = &[0xa8, 0x03, 0x80, 0x01, 0x01];
@@ -419,6 +423,48 @@ async fn a_close_during_the_setup_names_what_was_not_confirmed() {
     let (result, ()) = tokio::join!(Association::connect(left, &caller, REQUEST), peer);
     let text = result.unwrap_err().to_string();
     assert!(text.contains("remote.p_selector=00000002"), "{text}");
+    assert!(!text.contains("t_selector"), "{text}");
+}
+
+/// A stream that takes what is sent and cannot read what comes back, as TLS
+/// after an alert.
+struct Alerted;
+
+impl AsyncRead for Alerted {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let alert = io::Error::new(io::ErrorKind::InvalidData, "TLS: UnknownCA");
+        Poll::Ready(Err(alert))
+    }
+}
+
+impl AsyncWrite for Alerted {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn what_the_stream_cannot_read_is_not_blamed_on_a_setting() {
+    let (caller, _) = configs();
+    let result = Association::connect(Alerted, &caller, REQUEST).await;
+    let text = result.err().expect("no association").to_string();
+    assert!(text.contains("TLS: UnknownCA"), "{text}");
     assert!(!text.contains("t_selector"), "{text}");
 }
 

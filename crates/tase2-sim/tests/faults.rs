@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use common::{LIMIT, Setup, active, dial, next, point, points, setup};
+use common::{LIMIT, Setup, active, next, point, points, setup};
 use gw_core::feed::Feed;
 use gw_core::image::{Availability, PointState, ProcessImage, Subscription};
 use gw_core::point::{State as Switch, Value};
@@ -50,7 +50,7 @@ fn hasty(setup: &Setup) -> Settings {
 async fn started(setup: &Setup) -> (Simulator, Session) {
     let simulator = setup.simulator();
     let address = simulator.listen("127.0.0.1:0").await.unwrap();
-    (simulator, dial(address, hasty(setup)))
+    (simulator, setup.dial(address, hasty(setup)))
 }
 
 /// The reason of a failure, which is never a panic in the client.
@@ -186,7 +186,7 @@ async fn a_missing_answer_runs_into_a_timeout() {
     let setup = invented("silent");
     let simulator = setup.simulator();
     let address = simulator.listen("127.0.0.1:0").await.unwrap();
-    let mut session = dial(address, patient(&setup));
+    let mut session = setup.dial(address, patient(&setup));
     active(&mut session).await;
 
     let failed_in = at_every_request(&simulator, &mut session, |requests| Faults {
@@ -222,7 +222,7 @@ async fn a_slow_answer_runs_into_a_timeout() {
     let setup = invented("slow");
     let simulator = setup.simulator();
     let address = simulator.listen("127.0.0.1:0").await.unwrap();
-    let mut session = dial(address, patient(&setup));
+    let mut session = setup.dial(address, patient(&setup));
     active(&mut session).await;
 
     simulator.set_faults(Faults {
@@ -427,7 +427,7 @@ async fn of_values_that_change_during_synchronisation_the_newest_stands() {
         simulator.change_on_read(&point("real0"), Number::Real(7.0), ahead);
         simulator.change_on_read(&point("switch0"), Number::State(2), ahead);
         let address = simulator.listen("127.0.0.1:0").await.unwrap();
-        let mut gateway = Gateway::new(&setup, dial(address, hasty(&setup)));
+        let mut gateway = Gateway::new(&setup, setup.dial(address, hasty(&setup)));
         gateway.until_active().await;
         gateway.settle().await;
         assert_eq!(gateway.value("real0"), Value::Real(7.0), "{ahead}");

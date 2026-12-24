@@ -199,7 +199,7 @@ async fn a_partner_that_calls_is_waited_for_and_read_like_any_other() {
 async fn listening() -> (Listen, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    (Listen::new(listener), address)
+    (Listen::new(listener, None), address)
 }
 
 /// A call that says something.
@@ -250,11 +250,13 @@ async fn dialled_and_called_over_tcp() {
     let mut dialling = Dial {
         address,
         timeout: Duration::from_secs(5),
+        tls: None,
     };
     let mut dialled = dialling.open().await.unwrap();
     dialled.write_all(b"?").await.unwrap();
     let mut called = listening.open().await.unwrap();
-    assert_eq!(dialled.local_addr().unwrap(), called.peer_addr().unwrap());
+    let (ours, theirs) = (dialled.tcp().local_addr(), called.tcp().peer_addr());
+    assert_eq!(ours.unwrap(), theirs.unwrap());
     // What it said is still to be read.
     let mut first = [0];
     called.read_exact(&mut first).await.unwrap();
@@ -271,13 +273,15 @@ async fn silent_and_abandoned_calls_are_not_in_the_way() {
         settle().await;
     }
     let mut silent = Vec::new();
-    for _ in 0..40 {
+    // More than the listener keeps waiting.
+    for _ in 0..100 {
         silent.push(TcpStream::connect(&address).await.unwrap());
     }
     let caller = call(&address).await;
     settle().await;
     let taken = listening.open().await.unwrap();
-    assert_eq!(taken.peer_addr().unwrap(), caller.local_addr().unwrap());
+    let (theirs, ours) = (taken.tcp().peer_addr(), caller.local_addr());
+    assert_eq!(theirs.unwrap(), ours.unwrap());
     // Nothing else is waiting.
     let more = timeout(Duration::from_millis(200), listening.open()).await;
     assert!(more.is_err());

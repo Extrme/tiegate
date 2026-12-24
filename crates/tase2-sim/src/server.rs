@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tase2_client::point::{Number, PointData, PointKind};
+use tase2_client::tls::{Stream, Tls};
 use tase2_mms::identify::Identity;
 use tase2_mms::initiate::Limits;
 use tase2_mms::link::{self, Link};
@@ -73,9 +74,30 @@ impl Shared {
 pub struct Simulator {
     shared: Arc<Shared>,
     tasks: Arc<Mutex<JoinSet<()>>>,
+    /// On the TCP connections it opens and accepts itself.
+    tls: Option<Tls>,
+}
+
+/// A connection with TLS on it, if the simulator uses any. The TCP client is
+/// the TLS client: `to` is where we connected to, `None` if we were called.
+async fn secured(stream: TcpStream, tls: Option<Tls>, to: Option<&str>) -> io::Result<Stream> {
+    // Small reports must not wait for one another.
+    let _ = stream.set_nodelay(true);
+    match (tls, to) {
+        (Some(tls), Some(address)) => tls.connect(stream, address).await,
+        (Some(tls), None) => tls.accept(stream).await,
+        (None, _) => Ok(Stream::Plain(stream)),
+    }
 }
 
 impl Simulator {
+    /// Uses TLS on every connection made with [`listen`](Self::listen) or
+    /// [`call`](Self::call) from now on.
+    pub fn with_tls(mut self, tls: Tls) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
     /// `association` names this side as `local` and the client as `remote`.
     pub fn new(description: Description, association: AssociationConfig) -> Self {
         Self {
@@ -89,6 +111,7 @@ impl Simulator {
                 connections: AtomicUsize::new(0),
             }),
             tasks: Arc::default(),
+            tls: None,
         }
     }
 
@@ -102,15 +125,21 @@ impl Simulator {
         let listener = TcpListener::bind(address).await?;
         let local = listener.local_addr()?;
         let shared = Arc::clone(&self.shared);
+        let tls = self.tls.clone();
         self.spawn(async move {
             let mut connections = JoinSet::new();
             loop {
                 match listener.accept().await {
                     Ok((stream, from)) => {
                         info!(%from, "a client has connected");
-                        // Small reports must not wait for one another.
-                        let _ = stream.set_nodelay(true);
-                        connections.spawn(accepted(Arc::clone(&shared), stream));
+                        let shared = Arc::clone(&shared);
+                        let securing = secured(stream, tls.clone(), None);
+                        connections.spawn(async move {
+                            match securing.await {
+                                Ok(stream) => accepted(shared, stream).await,
+                                Err(error) => warn!(%from, %error, "a client was refused"),
+                            }
+                        });
                     }
                     Err(error) => {
                         warn!(%error, "a connection was not accepted");
@@ -127,13 +156,14 @@ impl Simulator {
     /// Connects to a client that listens at `address`, again and again.
     pub fn call(&self, address: String) {
         let shared = Arc::clone(&self.shared);
+        let tls = self.tls.clone();
         self.spawn(async move {
             loop {
                 match TcpStream::connect(address.as_str()).await {
-                    Ok(stream) => {
-                        let _ = stream.set_nodelay(true);
-                        calling(Arc::clone(&shared), stream).await;
-                    }
+                    Ok(stream) => match secured(stream, tls.clone(), Some(&address)).await {
+                        Ok(stream) => calling(Arc::clone(&shared), stream).await,
+                        Err(error) => warn!(%error, %address, "the client was not taken"),
+                    },
                     Err(error) => debug!(%error, %address, "the client does not answer"),
                 }
                 sleep(CALL_AGAIN).await;

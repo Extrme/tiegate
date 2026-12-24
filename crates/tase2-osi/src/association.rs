@@ -6,6 +6,7 @@
 //! association, `accept` waits for the peer to start it.
 
 use std::collections::VecDeque;
+use std::io;
 use std::time::Duration;
 
 use tase2_ber::Oid;
@@ -846,6 +847,12 @@ fn acse_refusal(config: &AssociationConfig, result: Aare) -> OsiError {
 fn cut_off(error: OsiError, layer: Layer, advice: Advice, config: &AssociationConfig) -> OsiError {
     let (layer, what) = match error {
         OsiError::Closed => (layer, "the peer closed the connection".to_owned()),
+        // What the stream below could not read, such as an alert of TLS, says
+        // itself what is wrong: nothing we proposed is to blame.
+        OsiError::Tpkt(TpktError::Io(error)) if error.kind() == io::ErrorKind::InvalidData => {
+            let detail = format!("connection setup: {error}");
+            return OsiError::Aborted { layer, detail };
+        }
         OsiError::Tpkt(error @ (TpktError::Io(_) | TpktError::Truncated)) => {
             (layer, error.to_string())
         }

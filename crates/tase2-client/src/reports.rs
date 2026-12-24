@@ -70,7 +70,8 @@ pub struct Taken {
     /// Names in a report that are neither points of the mapping nor report
     /// variables.
     pub unknown: usize,
-    /// Every point the message had a value for, changed or not.
+    /// Every point the message had a value for, changed or not, also one that
+    /// cannot be read.
     pub points: Vec<ObjectName>,
 }
 
@@ -178,6 +179,8 @@ impl Points {
             let Ok(data) = decode(kind, value, self.layout) else {
                 taken.unreadable += 1;
                 self.last.remove(name);
+                // There is a value, newer than what a read asked for before.
+                taken.points.push(name.clone());
                 continue;
             };
             taken.points.push(name.clone());

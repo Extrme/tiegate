@@ -61,6 +61,18 @@ pub struct Holds {
     pub next_is: Option<Data>,
     /// Sent ahead of the answer to the next read of a data set.
     pub before_answer: Vec<InformationReport>,
+    /// Sent right after the answer to the next write.
+    pub after_write: Vec<InformationReport>,
+    /// Sent right after the answer to the next read of a data set.
+    pub after_answer: Vec<InformationReport>,
+    /// Holds these once it has answered the next read of a data set.
+    pub after_read: Vec<(ObjectName, Data)>,
+    /// Sent ahead of the answer to the next write that stops a transfer set.
+    pub before_stop: Vec<InformationReport>,
+    /// Leaves the read of a data set unanswered.
+    pub ignores_list_reads: bool,
+    /// Answers the read of a data set with an error.
+    pub refuses_list_reads: bool,
     /// Whether it answers requests at all.
     pub silent: bool,
     /// Ends the association after this many requests.
@@ -112,6 +124,12 @@ impl Default for Holds {
             fails_stop_of: Vec::new(),
             next_is: None,
             before_answer: Vec::new(),
+            after_answer: Vec::new(),
+            after_write: Vec::new(),
+            after_read: Vec::new(),
+            before_stop: Vec::new(),
+            ignores_list_reads: false,
+            refuses_list_reads: false,
             silent: false,
             drop_after: None,
             mute: false,
@@ -196,6 +214,9 @@ impl Peer {
         let holds = self.holds.lock().unwrap();
         let names = match parse_read_request(service).unwrap() {
             Variables::Each(names) => names,
+            Variables::List(_) if holds.refuses_list_reads => {
+                return Err(ServiceError { class: 7, code: 3 });
+            }
             Variables::List(ObjectName::Domain { domain, item }) => {
                 holds.data_sets[&(domain, item)].clone()
             }
@@ -334,6 +355,7 @@ impl Peer {
         mut reports: mpsc::UnboundedReceiver<InformationReport>,
     ) {
         let mut requests = 0;
+        let mut following = Vec::new();
         loop {
             let received = tokio::select! {
                 biased;
@@ -376,15 +398,29 @@ impl Peer {
                     if silent {
                         continue;
                     }
-                    let ahead = match service.number {
-                        4 if matches!(parse_read_request(&service), Ok(Variables::List(_))) => {
-                            std::mem::take(&mut self.holds.lock().unwrap().before_answer)
+                    let reads_set = service.number == 4
+                        && matches!(parse_read_request(&service), Ok(Variables::List(_)));
+                    let mut ahead = Vec::new();
+                    if reads_set {
+                        let mut holds = self.holds.lock().unwrap();
+                        ahead = std::mem::take(&mut holds.before_answer);
+                        // With the answer on its way, before anything else.
+                        following = std::mem::take(&mut holds.after_answer);
+                    }
+                    if service.number == 5 {
+                        let (_, values) = parse_write_request(&service).unwrap();
+                        let mut holds = self.holds.lock().unwrap();
+                        if values.last().is_some_and(|written| !enabled(written)) {
+                            ahead = std::mem::take(&mut holds.before_stop);
                         }
-                        _ => Vec::new(),
-                    };
+                        following = std::mem::take(&mut holds.after_write);
+                    }
                     for report in ahead {
                         let report = Pdu::Unconfirmed(report_service(&report));
                         let _ = link.association.send(&report.encode()).await;
+                    }
+                    if reads_set && self.holds.lock().unwrap().ignores_list_reads {
+                        continue;
                     }
                     let answer = match service.number {
                         1 => self.names(&service),
@@ -403,6 +439,11 @@ impl Peer {
                         },
                         other => panic!("service {other}"),
                     };
+                    if reads_set {
+                        let mut holds = self.holds.lock().unwrap();
+                        let then = std::mem::take(&mut holds.after_read);
+                        holds.variables.extend(then);
+                    }
                     match answer {
                         Ok(service) => Pdu::ConfirmedResponse { invoke_id, service },
                         Err(error) => Pdu::ConfirmedError { invoke_id, error },
@@ -412,6 +453,10 @@ impl Peer {
             };
             if link.association.send(&answer.encode()).await.is_err() {
                 return;
+            }
+            for report in std::mem::take(&mut following) {
+                let report = Pdu::Unconfirmed(report_service(&report));
+                let _ = link.association.send(&report.encode()).await;
             }
         }
     }

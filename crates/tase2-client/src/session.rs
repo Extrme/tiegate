@@ -827,7 +827,12 @@ impl<T: Transport> Driver<T> {
         let reason = match ended {
             Ok(Ok(())) => "the partner ended the association".to_owned(),
             Ok(Err(error)) => error.to_string(),
-            Err(error) => error.to_string(),
+            // The task of the connection has failed itself, which is a fault
+            // of ours and no lost line.
+            Err(error) => {
+                error!(%partner, %error, "the connection task failed");
+                error.to_string()
+            }
         };
         info!(%partner, %reason, "the connection ended");
         self.tell(Event::Failed(reason)).await?;

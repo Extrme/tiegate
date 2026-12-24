@@ -5,11 +5,13 @@
 //!
 //! A state change is never left out where the report tells that this point
 //! changed: one that names only what changed, or one with a single point. There
-//! a value is told even if it shows what was last seen, unless it has a time or
-//! a change counter and both are as before: then the report was sent twice. A
-//! report of a whole data set does not tell which of its members changed, so a
-//! state point that shows the same value, quality, time and counter as before
-//! is taken not to have.
+//! a value is told even if it shows what was last seen, with one exception: the
+//! report was sent twice, which only a value that pins its change down can show,
+//! with a change counter or with a time finer than a second that the partner
+//! vouches for. A time of whole seconds may be that of a change and back, so
+//! such a partner's repeats are told again. A report of a whole data set does
+//! not tell which of its members changed, so a state point that shows the same
+//! value, quality, time and counter as before is taken not to have.
 //!
 //! **Open:** how a partner sends unchanged values when it reports by exception
 //! is not settled (it needs the standard or an independent TASE.2 peer, T-53).
@@ -23,6 +25,7 @@
 //! a transfer set is asked for.
 
 use std::collections::{HashMap, HashSet};
+use std::time::UNIX_EPOCH;
 
 use tase2_mms::data::Data;
 use tase2_mms::report::InformationReport;
@@ -98,6 +101,18 @@ fn same(one: &PointData, other: &PointData) -> bool {
     value && one.flags == other.flags && one.time == other.time && one.counter == other.counter
 }
 
+/// Whether a value that shows all that was last seen can only be the same
+/// report again: it has a change counter, or a time finer than a second that
+/// the partner vouches for.
+fn pinned(data: &PointData) -> bool {
+    let fine = data.time.is_some_and(|time| {
+        let since = time.duration_since(UNIX_EPOCH);
+        since.is_ok_and(|since| since.subsec_nanos() != 0)
+    });
+    let vouched = data.flags.is_none_or(|flags| !flags.time_invalid);
+    data.counter.is_some() || (fine && vouched)
+}
+
 /// Why a report was sent. Without word from the partner, a change.
 fn cause(conditions: Option<&Data>) -> Cause {
     let Some(Data::BitString(bits)) = conditions else {
@@ -167,6 +182,9 @@ impl Points {
         let points = points.filter(|(name, _)| self.kinds.contains_key(name));
         let alone = points.count() == 1;
         let mut taken = Taken::default();
+        // State points this message has had a value of: a second one is told,
+        // as a report is not sent twice within itself.
+        let mut had = HashSet::new();
         for (name, result) in values {
             let Some(&kind) = self.kinds.get(name) else {
                 if !REPORT_VARIABLES.contains(&item(name)) {
@@ -198,11 +216,13 @@ impl Points {
                 continue;
             };
             taken.points.push(name.clone());
-            // Sent because it changed, whatever it now shows. One that shows the
-            // time or the change counter it had before is the same report again.
-            let stamped = data.time.is_some() || data.counter.is_some();
-            let changed =
-                cause == Cause::Change && kind == PointKind::State && (named || alone) && !stamped;
+            // Sent because it changed, whatever it now shows, unless it is the
+            // same report again.
+            let second = kind == PointKind::State && !had.insert(name);
+            let changed = cause == Cause::Change
+                && kind == PointKind::State
+                && (named || alone)
+                && (second || !pinned(&data));
             if !changed && self.last.get(name).is_some_and(|last| same(last, &data)) {
                 continue;
             }

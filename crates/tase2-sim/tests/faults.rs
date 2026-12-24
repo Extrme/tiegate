@@ -3,8 +3,10 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use common::{LIMIT, Setup, active, dial, next, point, points, setup};
 use gw_core::feed::Feed;
@@ -14,7 +16,7 @@ use gw_core::status::PartnerStatus;
 use tase2_client::point::Number;
 use tase2_client::session::{Event, Session, Settings, State};
 use tase2_sim::{Faults, Simulator};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, timeout};
 
 /// The values the list has: all are told again after every connection.
 const POINTS: usize = 5;
@@ -24,6 +26,14 @@ fn invented(test: &str) -> Setup {
     list.extend(points("switch", 2, "state"));
     let more = "connect = \"127.0.0.1:102\"\n[partner.reports]\nbuffer_time_s = 0\n";
     setup(test, more, &list)
+}
+
+/// As [`hasty`], but with a keepalive that does not fire within the test, so
+/// that only the request timeout can find a missing answer.
+fn patient(setup: &Setup) -> Settings {
+    let mut settings = hasty(setup);
+    settings.options.keepalive = Duration::from_secs(30);
+    settings
 }
 
 /// Waits that are short, so that the faults are quick to show.
@@ -43,30 +53,48 @@ async fn started(setup: &Setup) -> (Simulator, Session) {
     (simulator, dial(address, hasty(setup)))
 }
 
+/// The reason of a failure, which is never a panic in the client.
+fn sane(reason: String) -> String {
+    assert!(!reason.contains("panic"), "{reason}");
+    reason
+}
+
 async fn failed(session: &mut Session) -> String {
     next(session, |event| match event {
-        Event::Failed(reason) => Some(reason),
+        Event::Failed(reason) => Some(sane(reason)),
         _ => None,
     })
     .await
 }
 
-/// After a fault is taken away: active again, with every value read anew.
+/// After a fault is taken away: active again, with every value read anew, also
+/// one that has changed in the meantime.
 async fn recovered(simulator: &Simulator, session: &mut Session) {
+    static CHANGES: AtomicU32 = AtomicU32::new(1);
+    let changed = Number::Real(CHANGES.fetch_add(1, Ordering::Relaxed) as f32);
+    assert!(simulator.set(&point("real2"), changed));
     simulator.set_faults(Faults::default());
-    let mut told = std::collections::HashSet::new();
-    next(session, |event| match event {
-        Event::Updates(updates) => {
-            told.extend(updates.into_iter().map(|update| update.point));
-            None
+    let mut told = HashSet::new();
+    let (mut active, mut arrived) = (false, false);
+    next(session, |event| {
+        match event {
+            Event::Updates(updates) => {
+                for update in updates {
+                    arrived |= update.data.value == changed;
+                    told.insert(update.point);
+                }
+            }
+            // Attempts that had begun before the fault was gone may still fail.
+            Event::State(State::Disconnected) => {
+                told.clear();
+                (active, arrived) = (false, false);
+            }
+            Event::State(State::Active) => active = true,
+            Event::Failed(reason) => drop(sane(reason)),
+            _ => {}
         }
-        // Attempts that had begun before the fault was gone may still fail.
-        Event::State(State::Disconnected) => {
-            told.clear();
-            None
-        }
-        Event::State(State::Active) => Some(()),
-        _ => None,
+        // The change may still be on its way as a report.
+        (active && arrived).then_some(())
     })
     .await;
     assert_eq!(told.len(), POINTS);
@@ -74,12 +102,12 @@ async fn recovered(simulator: &Simulator, session: &mut Session) {
 
 /// Cuts the connection and injects `fault(n)` for n = 0, 1, … until the
 /// client gets through despite it, so that every step of the way has failed
-/// once. Gives the states in which it failed.
+/// once. Gives the states in which it failed, with the reasons.
 async fn at_every_request(
     simulator: &Simulator,
     session: &mut Session,
     fault: impl Fn(usize) -> Faults,
-) -> Vec<State> {
+) -> Vec<(State, String)> {
     let mut failed_in = Vec::new();
     for requests in 0.. {
         assert!(requests < 100, "the client never gets through");
@@ -89,28 +117,34 @@ async fn at_every_request(
         let mut reached = State::Connecting;
         let through = next(session, |event| match event {
             Event::State(State::Disconnected) => None,
-            Event::State(State::Active) => Some(true),
+            Event::State(State::Active) => Some(None),
             Event::State(state) => {
                 reached = state;
                 None
             }
-            Event::Failed(_) => Some(false),
+            Event::Failed(reason) => Some(Some(sane(reason))),
             _ => None,
         })
         .await;
-        if through {
+        let Some(reason) = through else {
             break;
-        }
-        failed_in.push(reached);
+        };
+        failed_in.push((reached, reason));
         recovered(simulator, session).await;
     }
     failed_in
 }
 
-fn assert_every_step(failed_in: &[State]) {
+fn assert_every_step(failed_in: &[(State, String)]) {
     for state in [State::CheckingTable, State::TransferSets, State::Sync] {
-        assert!(failed_in.contains(&state), "{state:?}: {failed_in:?}");
+        let failed = failed_in.iter().any(|(reached, _)| *reached == state);
+        assert!(failed, "{state:?}: {failed_in:?}");
     }
+}
+
+/// What the client says when the request timeout has ended the wait.
+fn assert_timed_out(reason: &str) {
+    assert!(reason.contains("no answer in time"), "{reason}");
 }
 
 #[tokio::test]
@@ -150,7 +184,9 @@ async fn recovered_after_cut(simulator: &Simulator, session: &mut Session) {
 #[tokio::test]
 async fn a_missing_answer_runs_into_a_timeout() {
     let setup = invented("silent");
-    let (simulator, mut session) = started(&setup).await;
+    let simulator = setup.simulator();
+    let address = simulator.listen("127.0.0.1:0").await.unwrap();
+    let mut session = dial(address, patient(&setup));
     active(&mut session).await;
 
     let failed_in = at_every_request(&simulator, &mut session, |requests| Faults {
@@ -159,9 +195,18 @@ async fn a_missing_answer_runs_into_a_timeout() {
     })
     .await;
     assert_every_step(&failed_in);
+    for (_, reason) in &failed_in {
+        assert_timed_out(reason);
+    }
+}
 
-    // While active, the keepalive finds it out.
-    recovered_after_cut(&simulator, &mut session).await;
+/// While active nothing is asked for, so the keepalive has to find it out.
+#[tokio::test]
+async fn a_partner_that_falls_silent_is_found_by_the_keepalive() {
+    let setup = invented("silent-active");
+    let (simulator, mut session) = started(&setup).await;
+    active(&mut session).await;
+
     simulator.set_faults(Faults {
         silent_after: Some(0),
         ..Faults::default()
@@ -175,7 +220,9 @@ async fn a_missing_answer_runs_into_a_timeout() {
 #[tokio::test]
 async fn a_slow_answer_runs_into_a_timeout() {
     let setup = invented("slow");
-    let (simulator, mut session) = started(&setup).await;
+    let simulator = setup.simulator();
+    let address = simulator.listen("127.0.0.1:0").await.unwrap();
+    let mut session = dial(address, patient(&setup));
     active(&mut session).await;
 
     simulator.set_faults(Faults {
@@ -186,7 +233,7 @@ async fn a_slow_answer_runs_into_a_timeout() {
     failed(&mut session).await;
     // The next attempt is answered too late.
     let asked = Instant::now();
-    failed(&mut session).await;
+    assert_timed_out(&failed(&mut session).await);
     assert!(asked.elapsed() < Duration::from_secs(2));
     recovered(&simulator, &mut session).await;
 }
@@ -212,7 +259,8 @@ async fn a_wrong_table_id_locks_the_connection_with_one_alarm() {
     let connections = simulator.connections();
     // Many times the backoff: nothing is tried again.
     while let Ok(event) = timeout(Duration::from_millis(500), session.events.recv()).await {
-        alarms += usize::from(matches!(event, Some(Event::Alarm(_))));
+        let event = event.expect("the session runs");
+        alarms += usize::from(matches!(event, Event::Alarm(_)));
     }
     assert_eq!(alarms, 1);
     assert_eq!(simulator.connections(), connections);
@@ -241,7 +289,7 @@ async fn damaged_bytes_end_the_connection_cleanly() {
         simulator.damage(from);
         assert!(simulator.set(&point("real1"), Number::Real(from as f32)));
         let broke = next(&mut session, |event| match event {
-            Event::Failed(_) => Some(true),
+            Event::Failed(reason) => Some(!sane(reason).is_empty()),
             Event::Updates(_) | Event::BadMessage(_) | Event::Lost(_) => Some(false),
             _ => None,
         })
@@ -297,6 +345,14 @@ impl Gateway {
         }
     }
 
+    /// Takes in events until an output has been given `value` for `name`.
+    async fn until_given(&mut self, name: &str, value: Value) {
+        while self.given(name).last() != Some(&value) {
+            let event = next(&mut self.session, Some).await;
+            self.take(event);
+        }
+    }
+
     /// Takes in everything until nothing has come for a while.
     async fn settle(&mut self) {
         let quiet = Duration::from_millis(300);
@@ -346,9 +402,17 @@ async fn repeated_reports_do_not_repeat_state_changes_in_the_outputs() {
         ..Faults::default()
     });
     for state in [2, 1] {
-        assert!(simulator.set(&point("switch0"), Number::State(state)));
+        // With a time finer than a second, which tells a repeat.
+        let mut data = simulator.data(&point("switch0")).unwrap();
+        data.value = Number::State(state);
+        data.time = Some(UNIX_EPOCH + Duration::from_millis(1_000_500 + u64::from(state)));
+        assert!(simulator.set_data(&point("switch0"), data));
         assert!(simulator.set(&point("real0"), Number::Real(state.into())));
-        sleep(Duration::from_millis(20)).await;
+        // Else the partner may put the next value in the place of this one.
+        gateway.until_given("switch0", switch(state)).await;
+        gateway
+            .until_given("real0", Value::Real(state.into()))
+            .await;
     }
     gateway.settle().await;
     assert_eq!(gateway.given("switch0"), [1, 2, 1].map(switch));

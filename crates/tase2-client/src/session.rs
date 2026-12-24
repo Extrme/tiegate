@@ -129,6 +129,11 @@ enum Attempt {
     Open(#[from] io::Error),
     #[error("the setup did not end in time")]
     Slow,
+    #[error(
+        "the setup did not end in time, with {0} transfer sets started; \
+         setup_timeout_s may be too short for this partner"
+    )]
+    SlowSetup(usize),
     #[error(transparent)]
     Check(#[from] CheckError),
     #[error(transparent)]
@@ -143,12 +148,15 @@ impl From<MmsError> for Attempt {
     }
 }
 
-/// Everything between the open association and the first data.
+/// Everything between the open association and the first data. Every transfer
+/// set that may be sending is in `started`, also when this fails or is given
+/// up half way.
 async fn prepare(
     handle: &Handle,
     settings: &Settings,
     events: &mpsc::Sender<Event>,
-) -> Result<(Checked, Vec<DataSet>, Vec<TransferSet>), Attempt> {
+    started: &mut Vec<TransferSet>,
+) -> Result<(Checked, Vec<DataSet>), Attempt> {
     let names: Vec<ObjectName> = settings.points.iter().map(|p| p.name.clone()).collect();
     let checked = check(handle, &settings.expected, &names).await?;
     let _ = events.try_send(Event::State(State::TransferSets));
@@ -165,12 +173,27 @@ async fn prepare(
     let (values, states) = (listed(false), listed(true));
     let domain = &settings.expected.domain;
     let data_sets = set_up(handle, domain, &settings.prefix, &values, &states).await?;
-    let mut started = Vec::with_capacity(data_sets.len());
     for data_set in &data_sets {
-        let set = transfer_sets::start(handle, domain, data_set, &settings.reports).await?;
-        started.push(set);
+        let set = transfer_sets::take(handle, domain, data_set).await?;
+        let point = settings.points.iter().any(|point| point.name == set.name);
+        let list = data_sets.iter().any(|data_set| data_set.name == set.name);
+        // One handed out twice would lose the data set it sends now.
+        let taken = started.iter().any(|other| other.name == set.name);
+        if point || list || taken {
+            let name = match &set.name {
+                ObjectName::Vmd(item) | ObjectName::Association(item) => item,
+                ObjectName::Domain { item, .. } => item,
+            };
+            return Err(TransferSetError::NotOne(name.clone()).into());
+        }
+        started.push(set.clone());
+        let written = transfer_sets::start(handle, &set, &settings.reports).await;
+        if let Err(TransferSetError::Refused { .. }) = written {
+            started.pop();
+        }
+        written?;
     }
-    Ok((checked, data_sets, started))
+    Ok((checked, data_sets))
 }
 
 /// Ends the reports before the association goes. A partner that does not
@@ -182,12 +205,27 @@ async fn stop(handle: &Handle, sets: &[TransferSet], reports: &ReportSettings) {
             Err(TransferSetError::Refused { name, code }) => {
                 warn!(%name, code, "a transfer set was not stopped");
             }
+            // It answered; the others may still be stopped.
+            Err(TransferSetError::Mms(error @ (MmsError::Service(_) | MmsError::Rejected(_)))) => {
+                warn!(%error, "a transfer set was not stopped")
+            }
             Err(error) => {
                 warn!(%error, "the transfer sets were not stopped");
                 return;
             }
         }
     }
+}
+
+/// Stops what may be sending and closes the association.
+async fn end(connection: Connection, sending: &[TransferSet], settings: &Settings) {
+    if connection.task.is_finished() {
+        return;
+    }
+    let stopping = stop(&connection.handle, sending, &settings.reports);
+    // A partner that drags this out is cut off with the association.
+    let _ = timeout(settings.setup_timeout, stopping).await;
+    close(connection, settings.setup_timeout).await;
 }
 
 /// Says goodbye and sees to it that the association is gone before anything
@@ -247,36 +285,51 @@ impl<T: Transport> Driver<T> {
         // A reader that is slow is not the partner's fault; this does not wait
         // for it.
         let _ = events.try_send(Event::State(State::CheckingTable));
-        let preparing = prepare(&connection.handle, settings, events);
+        let mut started = Vec::new();
+        let preparing = prepare(&connection.handle, settings, events, &mut started);
         let preparing = timeout_at(deadline, preparing);
-        let prepared = match Self::unless_stopped(events, preparing).await? {
-            Ok(prepared) => prepared,
-            Err(_) => Err(Attempt::Slow),
-        };
-        match prepared {
-            Ok((checked, data_sets, transfer_sets)) => Ok(Ok(Open {
-                connection,
-                checked,
-                data_sets,
-                transfer_sets,
-            })),
-            Err(error) => {
-                // The verdict stands; how the goodbye goes does not change it.
-                let closing = close(connection, settings.setup_timeout);
-                Self::unless_stopped(events, closing).await?;
-                Ok(Err(error))
+        let prepared = Self::unless_stopped(events, preparing).await;
+        let error = match prepared {
+            Ok(Ok(Ok((checked, data_sets)))) => {
+                return Ok(Ok(Open {
+                    connection,
+                    checked,
+                    data_sets,
+                    transfer_sets: started,
+                }));
             }
-        }
+            Ok(Ok(Err(error))) => Some(error),
+            Ok(Err(_)) => Some(Attempt::SlowSetup(started.len())),
+            Err(Stopped) => None,
+        };
+        // The verdict stands; how the goodbye goes does not change it.
+        end(connection, &started, settings).await;
+        error.map(Err).ok_or(Stopped)
     }
 
     /// Holds an open connection until it ends.
     async fn hold(&mut self, open: Open) -> Result<(), Stopped> {
         let Open {
-            connection,
+            mut connection,
             checked,
             data_sets,
             transfer_sets,
         } = open;
+        let held = self.listen(&mut connection, checked, data_sets).await;
+        if held.is_err() {
+            // Nobody reads any more: the partner is told to stop sending.
+            end(connection, &transfer_sets, &self.settings).await;
+        }
+        held
+    }
+
+    /// Tells what the connection brings until it ends.
+    async fn listen(
+        &mut self,
+        connection: &mut Connection,
+        checked: Checked,
+        data_sets: Vec<DataSet>,
+    ) -> Result<(), Stopped> {
         let partner = self.settings.partner.clone();
         if !checked.missing.is_empty() {
             let count = checked.missing.len();
@@ -289,21 +342,12 @@ impl<T: Transport> Driver<T> {
         self.tell(Event::Checked(checked)).await?;
         self.tell(Event::DataSets(data_sets)).await?;
         self.tell(Event::State(State::Active)).await?;
-        let Connection {
-            handle,
-            mut reports,
-            mut task,
-        } = connection;
         let ended = loop {
             tokio::select! {
-                () = self.events.closed() => {
-                    stop(&handle, &transfer_sets, &self.settings.reports).await;
-                    let _ = handle.conclude().await;
-                    return Err(Stopped);
-                }
+                () = self.events.closed() => return Err(Stopped),
                 // Reports are read once there are transfer sets.
-                Some(_) = reports.recv() => {}
-                ended = &mut task => break ended,
+                Some(_) = connection.reports.recv() => {}
+                ended = &mut connection.task => break ended,
             }
         };
         let reason = match ended {

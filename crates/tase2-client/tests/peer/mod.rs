@@ -50,6 +50,13 @@ pub struct Holds {
     /// Its DS transfer sets, and what was last written to each.
     pub transfer_sets: Vec<(String, Option<Data>)>,
     pub refuses_writes: bool,
+    /// Transfer sets it refuses to be written, ones it does not answer for, and
+    /// ones it gives a service error for when they are to stop.
+    pub refuses_write_to: Vec<String>,
+    pub ignores_write_to: Vec<String>,
+    pub fails_stop_of: Vec<String>,
+    /// What `Next_DSTransfer_Set` reads as, instead of a free one.
+    pub next_is: Option<Data>,
     /// Whether it answers requests at all.
     pub silent: bool,
     /// Ends the association after this many requests.
@@ -96,6 +103,10 @@ impl Default for Holds {
             kept: Vec::new(),
             transfer_sets: (1..=8).map(|n| (format!("Transfers_{n}"), None)).collect(),
             refuses_writes: false,
+            refuses_write_to: Vec::new(),
+            ignores_write_to: Vec::new(),
+            fails_stop_of: Vec::new(),
+            next_is: None,
             silent: false,
             drop_after: None,
             mute: false,
@@ -188,7 +199,8 @@ impl Peer {
             .map(|name| {
                 let value = match name {
                     ObjectName::Domain { domain, item } if item == "Next_DSTransfer_Set" => {
-                        Some(holds.next_transfer_set(domain))
+                        let chosen = holds.next_is.clone();
+                        Some(chosen.unwrap_or_else(|| holds.next_transfer_set(domain)))
                     }
                     _ => holds.variables.get(name).cloned(),
                 };
@@ -199,29 +211,33 @@ impl Peer {
         Ok(read_response(&results))
     }
 
-    fn write(&self, service: &Service) -> Service {
-        let (Variables::Each(names), values) = parse_write_request(service).unwrap() else {
+    /// `None` for a request that stays without an answer.
+    fn write(&self, service: &Service) -> Option<Result<Service, ServiceError>> {
+        let (Variables::Each(names), mut values) = parse_write_request(service).unwrap() else {
             panic!("a list was written");
         };
         let mut holds = self.holds.lock().unwrap();
-        let results: Vec<Result<(), DataAccessError>> = names
-            .iter()
-            .zip(values)
-            .map(|(name, value)| {
-                let ObjectName::Domain { item, .. } = name else {
-                    panic!("{name:?} was written");
-                };
-                if holds.refuses_writes {
-                    return Err(DataAccessError(3));
-                }
-                let mut sets = holds.transfer_sets.iter_mut();
-                let (_, written) = sets.find(|(set, _)| set == item).expect("a transfer set");
-                *written = Some(value);
-                self.seen.lock().unwrap().writes += 1;
-                Ok(())
-            })
-            .collect();
-        write_response(&results)
+        let (Some(name), Some(value)) = (names.first(), values.pop()) else {
+            panic!("nothing was written");
+        };
+        assert_eq!(names.len(), 1);
+        let ObjectName::Domain { item, .. } = name else {
+            panic!("{name:?} was written");
+        };
+        if holds.ignores_write_to.contains(item) {
+            return None;
+        }
+        if holds.fails_stop_of.contains(item) && !enabled(&value) {
+            return Some(Err(ServiceError { class: 3, code: 0 }));
+        }
+        if holds.refuses_writes || holds.refuses_write_to.contains(item) {
+            return Some(Ok(write_response(&[Err(DataAccessError(3))])));
+        }
+        let mut sets = holds.transfer_sets.iter_mut();
+        let (_, written) = sets.find(|(set, _)| set == item).expect("a transfer set");
+        *written = Some(value);
+        self.seen.lock().unwrap().writes += 1;
+        Some(Ok(write_response(&[Ok(())])))
     }
 
     fn names(&self, service: &Service) -> Result<Service, ServiceError> {
@@ -334,7 +350,10 @@ impl Peer {
                         }
                         .response()),
                         4 => self.read(&service),
-                        5 => Ok(self.write(&service)),
+                        5 => match self.write(&service) {
+                            Some(answer) => answer,
+                            None => continue,
+                        },
                         other => panic!("service {other}"),
                     };
                     match answer {

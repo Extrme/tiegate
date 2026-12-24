@@ -132,6 +132,20 @@ impl Config {
                     partner.name
                 ));
             }
+            let reports = &partner.reports;
+            if reports.buffer_time > reports.time_limit {
+                warnings.push(format!(
+                    "partner {}: buffer_time_s is longer than time_limit_s, so reports may \
+                     be given up before they are sent",
+                    partner.name
+                ));
+            }
+            if !reports.interval.is_zero() && reports.interval < reports.buffer_time {
+                warnings.push(format!(
+                    "partner {}: interval_s is shorter than buffer_time_s",
+                    partner.name
+                ));
+            }
             if !self.points.iter().any(|p| p.id.partner() == partner.name) {
                 warnings.push(format!("partner {}: no points", partner.name));
             }

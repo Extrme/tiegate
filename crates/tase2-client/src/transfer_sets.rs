@@ -2,6 +2,13 @@
 //! as reports. A free one is asked for and configured with one write of all
 //! its fields.
 //!
+//! What the partner names as free is written to only if it is in the partner's
+//! domain or for the whole server and is nothing the client otherwise knows.
+//! Whether it is a transfer set cannot be told beyond that.
+//!
+//! **Unverified:** the client relies on the partner to end a transfer set when
+//! the association it was started on ends.
+//!
 //! **Unverified:** the order and types of the fields follow the MIT-licensed
 //! `rusty-iccp` (version 0.9.2). Neither they nor the answer of
 //! `Next_DSTransfer_Set` have been checked against IEC 60870-6-503 or an
@@ -15,9 +22,18 @@ use tase2_mms::connection::Handle;
 use tase2_mms::data::Data;
 use tase2_mms::variable::ObjectName;
 
-use crate::data_sets::DataSet;
+use crate::data_sets::{DataSet, REPORT_VARIABLES};
 
 const NEXT: &str = "Next_DSTransfer_Set";
+/// Variables the client reads, which are no transfer sets.
+const OTHERS: [&str; 4] = [
+    NEXT,
+    "Bilateral_Table_ID",
+    "TASE2_Version",
+    "Supported_Features",
+];
+/// Longer names are cut where they are reported.
+const SHOWN: usize = 64;
 
 /// How a name says that it belongs to a domain.
 const DOMAIN_SPECIFIC: i64 = 1;
@@ -69,6 +85,8 @@ pub enum TransferSetError {
     NoneFree,
     #[error("Next_DSTransfer_Set cannot be read: {0}")]
     Unreadable(String),
+    #[error("the partner names {0:?} as a free transfer set, which cannot be one")]
+    NotOne(String),
     #[error("the partner refused the transfer set {name}: access error {code}")]
     Refused { name: String, code: i64 },
     #[error(transparent)]
@@ -132,19 +150,30 @@ async fn next(handle: &Handle, domain: &str) -> Result<ObjectName, TransferSetEr
     };
     let name = match &data {
         Data::Structure(parts) => match parts.as_slice() {
-            [_, Data::VisibleString(domain), Data::VisibleString(item)] => Some((domain, item)),
+            [scope, Data::VisibleString(of), Data::VisibleString(item)] => Some((scope, of, item)),
             _ => None,
         },
         _ => None,
     };
-    match name {
-        Some((_, item)) if item.is_empty() => Err(TransferSetError::NoneFree),
-        Some((domain, item)) if domain.is_empty() => Ok(ObjectName::Vmd(item.clone())),
-        Some((domain, item)) => Ok(ObjectName::domain(domain, item)),
-        None => Err(unreadable(
+    let Some((scope, of, item)) = name else {
+        return Err(unreadable(
             "it is not the name of a transfer set".to_owned(),
-        )),
+        ));
+    };
+    if item.is_empty() {
+        return Err(TransferSetError::NoneFree);
     }
+    let in_domain = *scope == Data::Integer(DOMAIN_SPECIFIC) && of == domain;
+    let server_wide = *scope == Data::Integer(0) && of.is_empty();
+    if !(in_domain || server_wide) || OTHERS.iter().chain(&REPORT_VARIABLES).any(|o| o == item) {
+        let shown = format!("{of}/{item}").chars().take(SHOWN).collect();
+        return Err(TransferSetError::NotOne(shown));
+    }
+    Ok(if in_domain {
+        ObjectName::domain(of, item)
+    } else {
+        ObjectName::Vmd(item.clone())
+    })
 }
 
 async fn write(
@@ -166,20 +195,28 @@ async fn write(
     })
 }
 
-/// Takes a free transfer set of `domain` and starts it for `data_set`.
-pub async fn start(
+/// The free transfer set of `domain` that is to send `data_set`. Nothing is
+/// written to it yet.
+pub async fn take(
     handle: &Handle,
     domain: &str,
     data_set: &DataSet,
-    settings: &ReportSettings,
 ) -> Result<TransferSet, TransferSetError> {
-    let set = TransferSet {
+    Ok(TransferSet {
         name: next(handle, domain).await?,
         data_set: data_set.name.clone(),
         all_changes: data_set.states,
-    };
-    write(handle, &set, settings, true).await?;
-    Ok(set)
+    })
+}
+
+/// Starts the reports of `set`. Any error but [`TransferSetError::Refused`]
+/// leaves open whether it sends now.
+pub async fn start(
+    handle: &Handle,
+    set: &TransferSet,
+    settings: &ReportSettings,
+) -> Result<(), TransferSetError> {
+    write(handle, set, settings, true).await
 }
 
 /// Ends the reports of `set`.

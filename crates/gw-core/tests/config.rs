@@ -72,7 +72,9 @@ max_outstanding = 3
 
 [partner.reports]
 interval_s = 30
+time_limit_s = 90
 buffer_time_s = 0
+integrity_s = 600
 
 [[partner]]
 name = "south"
@@ -124,7 +126,8 @@ insecure_without_tls = true
     assert_eq!(north.limits.max_outstanding, 3);
     assert_eq!(north.reports.interval, Duration::from_secs(30));
     assert_eq!(north.reports.buffer_time, Duration::ZERO);
-    assert_eq!(north.reports.integrity, Duration::from_secs(300));
+    assert_eq!(north.reports.time_limit, Duration::from_secs(90));
+    assert_eq!(north.reports.integrity, Duration::from_secs(600));
 
     let south = &config.partners[1];
     assert_eq!(
@@ -298,6 +301,24 @@ fn addresses_that_cannot_work_are_refused() {
 
     let toml = PLAIN_PARTNER.replace("\"T\"", "\"T \"");
     assert_eq!(problems("spaced-id", &toml, points).len(), 1);
+}
+
+#[test]
+fn report_times_that_contradict_each_other_are_warned_about() {
+    let points = "partner,domain,name,type\nnorth,D,a,real\n";
+    let warnings = |reports: &str| {
+        let toml = format!("{PLAIN_PARTNER}[partner.reports]\n{reports}");
+        let folder = folder("times", &[("gateway.toml", &toml), ("points.csv", points)]);
+        config::load(&folder.join("gateway.toml"))
+            .unwrap()
+            .warnings()
+    };
+    // The one about plain text is always there.
+    assert_eq!(warnings("interval_s = 10\n").len(), 1);
+    let late = warnings("buffer_time_s = 3600\ntime_limit_s = 1\n");
+    assert!(late[1].contains("time_limit_s"), "{late:#?}");
+    let often = warnings("interval_s = 1\nbuffer_time_s = 5\n");
+    assert!(often[1].contains("interval_s"), "{often:#?}");
 }
 
 #[test]

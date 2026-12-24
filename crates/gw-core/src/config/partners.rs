@@ -274,6 +274,19 @@ fn partner(
                 None
             }
         });
+    let domain = document
+        .required(&mut table, "domain")
+        .and_then(|(value, domain)| {
+            let visible = domain.len() <= 255 && domain.bytes().all(|b| (0x21..0x7f).contains(&b));
+            if visible {
+                Some(domain.to_owned())
+            } else {
+                let message = "domain is up to 255 printable ASCII characters \
+                               without spaces";
+                document.wrong(&table, value, message);
+                None
+            }
+        });
     let endpoint = endpoint(document, &mut table);
     let local = address(document, &mut table, "local");
     let remote = address(document, &mut table, "remote");
@@ -285,6 +298,7 @@ fn partner(
         name,
         version: version?,
         bilateral_table_id: bilateral_table_id?,
+        domain: domain?,
         endpoint: endpoint?,
         local,
         remote,

@@ -9,11 +9,15 @@ publish.workspace = true
 
 [dependencies]
 tase2-ber.workspace = true
-tase2-mms = { path = "../tase2-mms" }
+tase2-mms.workspace = true
+tase2-osi.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -2473,7 +2473,10 @@ dependencies = [
  "proptest",
  "tase2-ber",
  "tase2-mms",
+ "tase2-osi",
  "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

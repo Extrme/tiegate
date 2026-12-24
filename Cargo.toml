@@ -19,6 +19,7 @@ toml = { version = "1", default-features = false, features = ["parse", "std"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 proptest = "1"
 tase2-ber = { path = "crates/tase2-ber" }
+tase2-mms = { path = "crates/tase2-mms" }
 tase2-osi = { path = "crates/tase2-osi" }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

@@ -30,6 +30,7 @@ const GOOD: &str = r#"points = "points.csv"
 name = "north"
 tase2_version = "2000-08"
 bilateral_table_id = "TABLE_1"
+domain = "PARTNER_1"
 connect = "192.0.2.10:102"
 insecure_without_tls = true
 "#;

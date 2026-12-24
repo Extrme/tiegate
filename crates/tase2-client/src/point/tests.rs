@@ -150,10 +150,90 @@ fn a_time_that_is_none_is_one_not_vouched_for() {
     ] {
         let mut bytes = vec![0xa2, 0x0d, 0xa2, 0x07];
         bytes.extend_from_slice(&extended);
-        bytes.extend_from_slice(&[0x84, 0x02, 0x00, 0x40]);
+        // State 1, NOTVALID, ESTIMATED: the quality stays as sent.
+        bytes.extend_from_slice(&[0x84, 0x02, 0x00, 0x7c]);
         let got = state(&bytes).unwrap();
         assert_eq!((got.value, got.time), (Number::State(1), None));
-        assert!(got.flags.unwrap().time_invalid);
+        let expected = Flags {
+            validity: Validity::NotValid,
+            source: Source::Estimated,
+            normal_value: false,
+            time_invalid: true,
+        };
+        assert_eq!(got.flags, Some(expected));
+    }
+}
+
+#[test]
+fn a_time_that_is_none_invents_no_quality() {
+    let data = Data::Structure(vec![
+        Data::Float(Float::Single(1.5)),
+        Data::Structure(vec![Data::Integer(1), Data::Integer(1_000)]),
+    ]);
+    let got = decode(PointKind::Real, &data, Layout::default()).unwrap();
+    assert_eq!((got.time, got.flags), (None, None));
+}
+
+#[test]
+fn seconds_have_thirty_two_bits() {
+    let stamped = |seconds| {
+        let data = Data::Structure(vec![
+            Data::Float(Float::Single(1.5)),
+            Data::Integer(seconds),
+            Data::BitString(BitString::from_byte(0)),
+        ]);
+        decode(PointKind::Real, &data, Layout::default()).unwrap()
+    };
+    let last = i64::from(u32::MAX);
+    assert_eq!(stamped(last).time, Some(at(u64::from(u32::MAX), 0)));
+    let past = stamped(last + 1);
+    assert_eq!(past.time, None);
+    assert!(past.flags.unwrap().time_invalid);
+}
+
+#[test]
+fn a_time_tagged_state_point_is_written_time_first() {
+    let point = PointData {
+        value: Number::State(1),
+        flags: Some(Flags::default()),
+        time: Some(at(SECONDS, 0)),
+        counter: Some(7),
+    };
+    let expected = Data::Structure(vec![
+        Data::Integer(1_700_000_000),
+        Data::BitString(BitString::from_byte(0x40)),
+        Data::Unsigned(7),
+    ]);
+    assert_eq!(
+        encode(&point, TimeForm::Seconds, Layout::default()),
+        expected
+    );
+}
+
+#[test]
+fn a_member_that_does_not_fit_is_refused() {
+    let float = || Data::Float(Float::Single(1.0));
+    let bits = || Data::BitString(BitString::from_byte(0));
+    let integer = || Data::Integer(1);
+    let stamp = || Data::Structure(vec![Data::Integer(1), Data::Integer(0)]);
+    let decoded = |kind, parts| decode(kind, &Data::Structure(parts), Layout::default());
+    let refused = [
+        (PointKind::State, vec![bits(), float()]),
+        (PointKind::Discrete, vec![integer(), float(), bits()]),
+        (PointKind::Real, vec![float(), integer(), stamp()]),
+        (PointKind::Discrete, vec![integer(), integer(), stamp()]),
+        (PointKind::Discrete, vec![Data::Integer(1 << 31), bits()]),
+        (PointKind::Real, vec![float(), Data::Unsigned(1 << 32)]),
+        (PointKind::Real, vec![float(), integer(), integer()]),
+        (PointKind::State, vec![bits(), integer(), integer()]),
+        (
+            PointKind::Real,
+            vec![float(), Data::BitString(BitString::zeros(9))],
+        ),
+    ];
+    for (kind, parts) in refused {
+        let shown = format!("{kind:?} {parts:?}");
+        assert_eq!(decoded(kind, parts), Err(PointError::Member), "{shown}");
     }
 }
 

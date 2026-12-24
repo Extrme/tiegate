@@ -30,6 +30,7 @@ fuzz_target!(|data: &[u8]| {
                     (Number::Real(a), Number::Real(b)) => assert_eq!(a.to_bits(), b.to_bits()),
                     (a, b) => assert_eq!(a, b),
                 }
+                assert_eq!(again.flags, point.flags);
                 assert_eq!(again.time, point.time);
                 assert_eq!(again.counter, point.counter);
             }

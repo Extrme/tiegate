@@ -2,9 +2,14 @@
 //! them: a value alone, or a structure that adds quality, a time stamp and a
 //! change counter.
 //!
-//! The members of a structure are told apart by their MMS types. Only in a
-//! discrete point with a time stamp do two members have the same type; which
-//! comes first is a setting of the partner ([`Layout`]).
+//! The members of a structure are told apart by their MMS types. In a discrete
+//! point with a time stamp two members have the same type; which comes first is
+//! a setting of the partner ([`Layout`]).
+//!
+//! The types do not say what kind a point is either: a discrete point with
+//! quality and a state point with a time stamp are both an integer beside a bit
+//! string. A point listed as the wrong kind can so be read as a plausible but
+//! wrong value.
 //!
 //! **Unverified:** the types have not yet been checked against an independent
 //! TASE.2 peer (T-53).
@@ -154,13 +159,14 @@ pub enum PointError {
 
 const MILLIS: u32 = 1_000;
 
-/// Seconds since 1970 and milliseconds, if they are a time.
+/// Seconds since 1970, which have 32 bits, and milliseconds, if they are a
+/// time.
 fn time(seconds: i64, millis: i64) -> Option<SystemTime> {
-    let seconds = u64::try_from(seconds).ok()?;
+    let seconds = u32::try_from(seconds).ok()?;
     let millis = u32::try_from(millis)
         .ok()
         .filter(|millis| *millis < MILLIS)?;
-    let since = Duration::from_secs(seconds) + Duration::from_millis(millis.into());
+    let since = Duration::from_secs(seconds.into()) + Duration::from_millis(millis.into());
     UNIX_EPOCH.checked_add(since)
 }
 
@@ -262,10 +268,12 @@ impl Members {
             (None, None) => None,
         };
         // A time stamp that is no time is one the partner cannot vouch for.
+        // Without quality there is nothing to say it in, and none is made up:
+        // the point then has no time.
         let flags = match stamp {
-            Some(None) => Some(Flags {
+            Some(None) => flags.map(|flags| Flags {
                 time_invalid: true,
-                ..flags.unwrap_or_default()
+                ..flags
             }),
             _ => flags,
         };
@@ -338,10 +346,15 @@ pub fn encode(point: &PointData, time_form: TimeForm, layout: Layout) -> Data {
     if stamp.is_none() && quality.is_none() && counter.is_none() {
         return value;
     }
-    let discrete = matches!(point.value, Number::Discrete(_));
     let mut parts = vec![value];
     if let Some(stamp) = stamp {
-        let first = discrete && layout.discrete_time_first && time_form == TimeForm::Seconds;
+        let first = match point.value {
+            // The value of a state point is its quality byte, which follows
+            // the time.
+            Number::State(_) => true,
+            Number::Discrete(_) => layout.discrete_time_first && time_form == TimeForm::Seconds,
+            Number::Real(_) => false,
+        };
         parts.insert(usize::from(!first), stamp);
     }
     parts.extend(quality);

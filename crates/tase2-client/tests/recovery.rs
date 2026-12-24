@@ -247,11 +247,7 @@ async fn a_partner_that_calls_is_given_large_data_sets() {
 #[tokio::test]
 async fn dialled_and_called_over_tcp() {
     let (mut listening, address) = listening().await;
-    let mut dialling = Dial {
-        address,
-        timeout: Duration::from_secs(5),
-        tls: None,
-    };
+    let mut dialling = Dial::new(address, Duration::from_secs(5), None);
     let mut dialled = dialling.open().await.unwrap();
     dialled.write_all(b"?").await.unwrap();
     let mut called = listening.open().await.unwrap();

@@ -64,6 +64,10 @@ insecure_without_tls = true
 # certificate = "certs/gateway.pem"    # ours, with any intermediate after it
 # key = "certs/gateway.key"
 # ca = "certs/partner-ca.pem"          # what signs the partner's certificate
+# crl = "certs/partner.crl"            # revocation lists, one per authority
+# partner_name = "partner.example"     # required with listen
+# expiry_warning_days = 30             # the default
+# reload_s = 30                        # how often the files are looked at
 # Where the gateway connects, the partner's certificate has to name the host
 # written in `connect`. A certificate that lists what it may be used for has to
 # list both server and client authentication.

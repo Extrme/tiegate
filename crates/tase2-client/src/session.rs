@@ -25,6 +25,7 @@ use crate::check::{CheckError, Checked, Expected, Refusal, check};
 use crate::data_sets::{DataSet, DataSetError, Prefix, set_up};
 use crate::point::{Layout, PointKind};
 use crate::reports::{Points, ReportError, Taken, Update};
+use crate::tls::Replaced;
 use crate::transfer_sets::{self, ReportSettings, TransferSet, TransferSetError};
 
 /// Events that may wait to be read before the session waits for its reader.
@@ -50,6 +51,12 @@ pub trait Transport: Send + 'static {
     /// association, and we wait for both.
     fn called_by_partner(&self) -> bool {
         false
+    }
+
+    /// Tells when the stream last opened should give way to a new one, because
+    /// the certificates it was made with were replaced.
+    fn replaced(&self) -> Replaced {
+        Replaced::never()
     }
 }
 
@@ -214,8 +221,10 @@ struct Open {
 /// Why an open connection is given up by us.
 enum GivenUp {
     Stopped,
-    /// The data sets could not be read.
+    /// The data sets could not be read, or we were asked to stop.
     Sync(String),
+    /// To connect anew with the certificates now in use.
+    Replaced,
 }
 
 impl From<Stopped> for GivenUp {
@@ -752,12 +761,17 @@ impl<T: Transport> Driver<T> {
                 self.end(connection, &transfer_sets, true).await;
                 Err(Stopped)
             }
-            Err(GivenUp::Sync(reason)) => {
+            Err(why @ (GivenUp::Sync(_) | GivenUp::Replaced)) => {
+                // Ending of our own accord is no failure of the partner's.
                 let asked = *self.ending.borrow();
-                if asked {
-                    info!(partner = %self.settings.partner, "ending the connection");
-                } else {
-                    warn!(partner = %self.settings.partner, %reason, "connecting failed");
+                let failure = match why {
+                    GivenUp::Sync(reason) if !asked => Some(reason),
+                    _ => None,
+                };
+                let partner = &self.settings.partner;
+                match &failure {
+                    Some(reason) => warn!(%partner, %reason, "connecting failed"),
+                    None => info!(%partner, "ending the connection"),
                 }
                 let Connection {
                     handle,
@@ -775,10 +789,9 @@ impl<T: Transport> Driver<T> {
                     while let Ok(report) = reports.try_recv() {
                         self.take(&mut points, &report).await?;
                     }
-                    // Ending on request is no failure of the partner's.
-                    self.tell(match asked {
-                        true => Event::State(State::Disconnected),
-                        false => Event::Failed(reason),
+                    self.tell(match failure {
+                        None => Event::State(State::Disconnected),
+                        Some(reason) => Event::Failed(reason),
                     })
                     .await
                 };
@@ -825,12 +838,17 @@ impl<T: Transport> Driver<T> {
         // A loss puts nothing into the queue that would wake us.
         let mut look = interval(LOOK_FOR_LOSSES);
         look.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut replaced = self.transport.replaced();
         let ended = loop {
             tokio::select! {
                 biased;
                 () = self.events.closed() => return Err(GivenUp::Stopped),
                 () = asked(&mut self.ending) => {
                     return Err(GivenUp::Sync("asked to stop".to_owned()));
+                }
+                () = replaced.wait() => {
+                    info!(%partner, "the certificates were replaced, connecting anew");
+                    return Err(GivenUp::Replaced);
                 }
                 _ = look.tick() => {
                     self.count_lost(&connection.handle, points, lost).await?;

@@ -2,15 +2,18 @@
 //! outputs, until asked to end. A part that ends before that ends the whole
 //! process with an error, so that whatever watches over it starts it anew.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gw_core::config::{Config, Endpoint, Mqtt, OpcUa, Partner};
+use gw_core::config::{Config, Endpoint, Mqtt, OpcUa, Partner, Security};
 use gw_core::feed::{self, Feed};
 use gw_core::image::ProcessImage;
 use gw_core::status::PartnerStatus;
 use gw_mqtt::{Buffer, Encoding, Json, Options, Publisher, Rumqtt};
 use tase2_client::session::{self, Event, Session, State};
+use tase2_client::tls::Tls;
 use tase2_client::transport::{Dial, Listen};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -22,6 +25,8 @@ use tracing::{error, info, warn};
 const MARGIN: Duration = Duration::from_secs(5);
 /// How often the outputs are asked whether they still work.
 const LOOK: Duration = Duration::from_secs(1);
+/// How long a warning about certificates is not repeated.
+const SAY_AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How the stream to a partner is opened.
 enum Way {
@@ -29,23 +34,74 @@ enum Way {
     Listen(Listen),
 }
 
+/// The certificates of a partner and how their files are watched.
+struct Watched {
+    tls: Tls,
+    every: Duration,
+    warn_before: Duration,
+}
+
+/// Takes certificate files that were replaced, and warns ahead of what ends.
+/// The connection made with the replaced ones is rebuilt by its session.
+async fn watch_certificates(partner: String, watched: Watched) {
+    let mut look = interval(watched.every);
+    look.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // What was said lately, so that it is not said at every look.
+    let mut said: HashMap<String, Instant> = HashMap::new();
+    loop {
+        look.tick().await;
+        let complaint = match watched.tls.reload() {
+            Ok(true) => {
+                info!(%partner, "new certificate files were taken");
+                None
+            }
+            Ok(false) => None,
+            Err(error) => Some(format!("the new certificate files are not used: {error}")),
+        };
+        said.retain(|_, at| at.elapsed() < SAY_AGAIN);
+        let warnings = watched.tls.warnings(watched.warn_before);
+        for warning in complaint.into_iter().chain(warnings) {
+            if let Entry::Vacant(new) = said.entry(warning) {
+                warn!(%partner, "{}", new.key());
+                new.insert(Instant::now());
+            }
+        }
+    }
+}
+
 /// Finds what is wrong with a partner before anything is started.
-async fn way(partner: &Partner) -> Result<Way, String> {
+async fn way(partner: &Partner) -> Result<(Way, Option<Watched>), String> {
     let name = &partner.name;
     let tls = feed::tls(partner).map_err(|error| format!("partner {name}: {error}"))?;
-    Ok(match &partner.endpoint {
-        Endpoint::Connect(address) => Way::Dial(Dial {
-            address: address.clone(),
-            timeout: partner.limits.connect_timeout,
-            tls,
+    let watched = match (&tls, &partner.security) {
+        (
+            Some(tls),
+            Security::Tls {
+                warn_before,
+                reload_every,
+                ..
+            },
+        ) => Some(Watched {
+            tls: tls.clone(),
+            every: *reload_every,
+            warn_before: *warn_before,
         }),
+        _ => None,
+    };
+    let way = match &partner.endpoint {
+        Endpoint::Connect(address) => Way::Dial(Dial::new(
+            address.clone(),
+            partner.limits.connect_timeout,
+            tls,
+        )),
         Endpoint::Listen(address) => {
             let listener = TcpListener::bind(address)
                 .await
                 .map_err(|error| format!("partner {name}: cannot listen at {address}: {error}"))?;
             Way::Listen(Listen::new(listener, tls))
         }
-    })
+    };
+    Ok((way, watched))
 }
 
 /// Feeds the image from the session until it ends; told to end, it asks the
@@ -204,8 +260,14 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
         warn!("neither [opcua] nor [mqtt] is configured: values are only received");
     }
     let mut ways = Vec::new();
+    // Ends with this function.
+    let mut watching = JoinSet::new();
     for partner in &config.partners {
-        ways.push(way(partner).await?);
+        let (way, watched) = way(partner).await?;
+        ways.push(way);
+        if let Some(watched) = watched {
+            watching.spawn(watch_certificates(partner.name.clone(), watched));
+        }
     }
     let ids = config.points.iter().map(|point| point.id.clone());
     let image = ProcessImage::new(ids);

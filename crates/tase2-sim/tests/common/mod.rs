@@ -11,12 +11,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use certificates::Authority;
+use certificates::{Authority, Issued};
 use gw_core::config::{self, Config};
 use gw_core::feed;
 use tase2_client::reports::Update;
 use tase2_client::session::{self, Event, Session, Settings, State};
-use tase2_client::tls::Tls;
+use tase2_client::tls::{Material, Tls};
 use tase2_client::transport::{Dial, Listen};
 use tase2_mms::variable::ObjectName;
 use tase2_sim::{Description, Simulator};
@@ -32,8 +32,10 @@ pub fn over_tls() -> bool {
 
 /// A configuration in a folder of its own, which goes with it.
 pub struct Setup {
-    folder: PathBuf,
+    pub folder: PathBuf,
     pub config: Config,
+    /// Over TLS: the authority of both sides and what it issued to the partner.
+    pub certificates: Option<(Authority, Issued)>,
 }
 
 impl Drop for Setup {
@@ -53,14 +55,20 @@ pub fn setup(test: &str, more: &str, points: &[String]) -> Setup {
         list.push_str(&format!("centre,{point}\n"));
     }
     std::fs::write(folder.join("points.csv"), list).unwrap();
-    let security = if over_tls() {
+    let certificates = over_tls().then(|| {
         let authority = Authority::new();
         authority.write_ca(&folder, "ca.pem");
         authority.issue("127.0.0.1").write(&folder, "gateway");
-        authority.issue("127.0.0.1").write(&folder, "partner");
-        "tls = { certificate = \"gateway.pem\", key = \"gateway.key\", ca = \"ca.pem\" }"
-    } else {
-        "insecure_without_tls = true"
+        let partner = authority.issue("127.0.0.1");
+        partner.write(&folder, "partner");
+        (authority, partner)
+    });
+    let security = match certificates {
+        Some(_) => {
+            "tls = { certificate = \"gateway.pem\", key = \"gateway.key\", ca = \"ca.pem\", \
+             partner_name = \"127.0.0.1\" }"
+        }
+        None => "insecure_without_tls = true",
     };
     let text = format!(
         "points = \"points.csv\"\n\
@@ -75,7 +83,11 @@ pub fn setup(test: &str, more: &str, points: &[String]) -> Setup {
     let path = folder.join("gateway.toml");
     std::fs::write(&path, text).unwrap();
     let config = config::load(&path).unwrap_or_else(|problems| panic!("{problems:?}"));
-    Setup { folder, config }
+    Setup {
+        folder,
+        config,
+        certificates,
+    }
 }
 
 /// Lines of the point list: `count` points of a type.
@@ -100,11 +112,19 @@ impl Setup {
     }
 
     fn partner_tls(&self) -> Option<Tls> {
-        over_tls().then(|| {
-            let file = |name: &str| self.folder.join(name);
-            let (certificate, key) = (file("partner.pem"), file("partner.key"));
-            Tls::load(&certificate, &key, &file("ca.pem"), LIMIT).unwrap()
-        })
+        over_tls().then(|| Tls::load(self.material("partner"), LIMIT).unwrap())
+    }
+
+    /// The files of one side: `gateway` or `partner`.
+    pub fn material(&self, side: &str) -> Material {
+        let file = |name: String| self.folder.join(name);
+        Material {
+            certificate: file(format!("{side}.pem")),
+            key: file(format!("{side}.key")),
+            ca: file("ca.pem".to_owned()),
+            crl: None,
+            partner_name: None,
+        }
     }
 
     pub fn simulator(&self) -> Simulator {
@@ -122,11 +142,7 @@ impl Setup {
 
     /// How the gateway connects to `address`.
     pub fn transport(&self, address: SocketAddr) -> Dial {
-        Dial {
-            address: address.to_string(),
-            timeout: LIMIT,
-            tls: self.gateway_tls(),
-        }
+        Dial::new(address.to_string(), LIMIT, self.gateway_tls())
     }
 
     pub fn dial(&self, address: SocketAddr, settings: Settings) -> Session {

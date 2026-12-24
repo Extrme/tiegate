@@ -61,6 +61,11 @@ pub(crate) fn target(arguments: &Arguments, out: &mut dyn Write) -> Result<Targe
         )?;
     }
     let tls = feed::tls(partner).map_err(|error| Failure::Profile(error.to_string()))?;
+    if let (Some(tls), Security::Tls { warn_before, .. }) = (&tls, &partner.security) {
+        for warning in tls.warnings(*warn_before) {
+            writeln!(out, "warning: {warning}")?;
+        }
+    }
     let mut settings = feed::settings(partner, &config.points);
     if let Some(prefix) = Prefix::new(PREFIX) {
         settings.prefix = prefix;
@@ -101,11 +106,11 @@ impl Transport for Reach {
 impl Target {
     pub async fn reach(&self, out: &mut dyn Write) -> Result<Reach, Failure> {
         Ok(match &self.endpoint {
-            Endpoint::Connect(address) => Reach::Dial(Dial {
-                address: address.clone(),
-                timeout: self.connect_timeout,
-                tls: self.tls.clone(),
-            }),
+            Endpoint::Connect(address) => Reach::Dial(Dial::new(
+                address.clone(),
+                self.connect_timeout,
+                self.tls.clone(),
+            )),
             Endpoint::Listen(address) => {
                 let listener = TcpListener::bind(address).await;
                 let listener = listener.map_err(Failure::Network)?;

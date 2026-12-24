@@ -126,12 +126,13 @@ of 0 and a queue (at most 10).
   `Aes256_Sha256_RsaPss`; no anonymous login.
 - **Clients:** a certificate nobody has trusted is refused and kept in
   `pki/rejected`, named after its common name and thumbprint. To approve it,
-  check the thumbprint with whoever runs the client and move the file to
-  `pki/trusted`. No restart is needed.
+  check the thumbprint with whoever runs the client and move the file into the
+  folder `pki/trusted/`. No restart is needed.
 - **Users** log in with a certificate, one of those configured, and only while
   it is valid. `gw-opcua` checks this itself: the built-in authenticator of the
   library accepts an expired certificate and asks for a login signature with
-  SHA-1. A new user needs a restart.
+  SHA-1. A user's key is RSA of 2048 to 4096 bits, or the server does not
+  start. Refused logins and logins are logged. A new user needs a restart.
 
 Not covered:
 
@@ -141,6 +142,8 @@ Not covered:
 - **Withdrawing trust** (moving a certificate out of `pki/trusted`) does not
   end a session that is already open: the certificate of a client is checked
   when it creates one. A restart does.
+- The same holds for a certificate that **expires** during a session, of a
+  client or of a user: the session stays.
 
 ## To keep in mind
 

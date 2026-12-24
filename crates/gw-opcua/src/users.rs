@@ -7,7 +7,7 @@ use opcua::crypto::{Thumbprint, X509};
 use opcua::server::ServerEndpoint;
 use opcua::server::authenticator::{AuthManager, UserToken};
 use opcua::types::{DateTime, Error, StatusCode, UAString, UserTokenPolicy, UserTokenType};
-use tracing::warn;
+use tracing::{info, warn};
 
 /// The name the library gives the policy of logins by certificate.
 const POLICY_ID: &str = "x509";
@@ -30,13 +30,21 @@ impl AuthManager for Users {
         thumbprint: &Thumbprint,
     ) -> Result<UserToken, Error> {
         let refused = |why| Error::new(StatusCode::BadIdentityTokenRejected, why);
-        let (number, user) = self
-            .find(thumbprint)
-            .ok_or_else(|| refused("unknown user certificate"))?;
+        let Some((number, user)) = self.find(thumbprint) else {
+            warn!(
+                thumbprint = thumbprint.as_hex_string(),
+                "login refused: this user certificate is not configured"
+            );
+            return Err(refused("unknown user certificate"));
+        };
         if user.is_time_valid(&DateTime::now().as_chrono()).is_err() {
-            warn!(user = number, "a user certificate outside of its time");
+            warn!(
+                user = number,
+                "login refused: the certificate is out of its time"
+            );
             return Err(refused("expired user certificate"));
         }
+        info!(user = number, "user logged in");
         Ok(UserToken(format!("user{number}")))
     }
 

@@ -102,7 +102,7 @@ pub fn trust_rejected(pki: &Path) -> usize {
     let mut moved = 0;
     for entry in std::fs::read_dir(pki.join("rejected")).unwrap() {
         let entry = entry.unwrap();
-        std::fs::create_dir_all(pki.join("trusted")).unwrap();
+        // The server has made the folder: a person moves the file into it.
         std::fs::rename(entry.path(), pki.join("trusted").join(entry.file_name())).unwrap();
         moved += 1;
     }

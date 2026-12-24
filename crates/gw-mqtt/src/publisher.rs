@@ -121,7 +121,8 @@ impl Publisher {
 }
 
 /// Takes what the broker has confirmed out of the buffer, and counts what it
-/// refuses. A record that is refused stays, for the next connection.
+/// refuses. A record that is refused stays, for the next connection, but is
+/// set aside to be discarded before any other.
 async fn answers(
     mut receipts: mpsc::Receiver<Sent>,
     buffer: Arc<Buffer>,
@@ -129,13 +130,16 @@ async fn answers(
     refused: Arc<AtomicU64>,
 ) {
     let mut waiting: VecDeque<Sent> = VecDeque::new();
+    // The numbers of the records the broker has answered for.
     let mut confirmed = Vec::new();
+    let mut set_aside = Vec::new();
     let mut due = Instant::now();
     let mut refusals = Seldom::default();
     let mut failures = Seldom::default();
     let mut open = true;
-    while open || !waiting.is_empty() || !confirmed.is_empty() {
+    while open || !waiting.is_empty() || !confirmed.is_empty() || !set_aside.is_empty() {
         let room = waiting.len() < UNANSWERED;
+        let gathered = !confirmed.is_empty() || !set_aside.is_empty();
         let answer = async {
             match waiting.front_mut() {
                 Some((receipt, _)) => receipt.await,
@@ -149,16 +153,13 @@ async fn answers(
             },
             delivery = answer => {
                 let record = waiting.pop_front().and_then(|(_, record)| record);
+                if !gathered {
+                    due = Instant::now() + GATHER;
+                }
                 match delivery {
-                    Delivery::Confirmed => {
-                        if let Some(number) = record {
-                            if confirmed.is_empty() {
-                                due = Instant::now() + GATHER;
-                            }
-                            confirmed.push(number);
-                        }
-                    }
+                    Delivery::Confirmed => confirmed.extend(record),
                     Delivery::Refused(why) => {
+                        set_aside.extend(record);
                         let count = refused.fetch_add(1, Ordering::Relaxed) + 1;
                         if refusals.now() {
                             error!(
@@ -172,12 +173,21 @@ async fn answers(
                     Delivery::Unknown => {}
                 }
             },
-            _ = sleep_until(due), if !confirmed.is_empty() => {
-                let numbers = std::mem::take(&mut confirmed);
+            _ = sleep_until(due), if gathered => {
+                let gone = std::mem::take(&mut confirmed);
+                let kept = std::mem::take(&mut set_aside);
                 let name = Arc::clone(&partner);
-                let removed = access(&buffer, move |buffer| buffer.remove(&name, &numbers));
+                let changed = access(&buffer, move |buffer| {
+                    if !gone.is_empty() {
+                        buffer.remove(&name, &gone)?;
+                    }
+                    if !kept.is_empty() {
+                        buffer.refuse(&name, &kept)?;
+                    }
+                    Ok(())
+                });
                 // What stays is sent again, with the same number.
-                if let Err(problem) = removed.await
+                if let Err(problem) = changed.await
                     && failures.now()
                 {
                     error!(partner = &*partner, problem, "the buffer cannot be emptied");
@@ -308,6 +318,8 @@ impl Worker {
                             );
                         }
                         sleep(RETRY).await;
+                        // The status needs no buffer and keeps going out.
+                        after_status = false;
                     }
                 }
                 continue;

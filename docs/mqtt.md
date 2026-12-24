@@ -33,7 +33,7 @@ Within a name, `%`, `/`, `+`, `#` and NUL are written as `%25`, `%2F`, `%2B`,
   and is not retained, so it never stands in place of what is newer.
 - A message the broker refuses, by its rights or because it is too large for
   it, is counted and logged as an error. It stays in the buffer and is sent
-  again on the next connection.
+  again on the next connection, until the room is needed for others.
 - The gateway subscribes to nothing.
 
 The last will has limits that come with MQTT. A broker that itself is killed or
@@ -52,8 +52,12 @@ gateway's user alone.
 
 - Each partner has a limit of its own, in bytes of records. The file is larger
   than the limits add up to, and keeps the size it has reached.
-- At the limit the oldest measured values are discarded first, then the oldest
-  state changes. Both are counted, and logged as a warning.
+- At the limit, what the broker has refused is discarded first, then the oldest
+  measured values, then the oldest state changes. All are counted, and logged
+  as a warning.
+- While the file cannot be written, such as on a full disk, that is logged,
+  nothing is published from it, and up to 10,000 state changes per partner wait
+  in memory. The buffer is opened again with every new attempt.
 - Changes are gathered for 50 ms before they are written. A gateway that is
   killed loses what was not yet written; one that is stopped writes it first.
 - A record that was sent but not confirmed, or confirmed just before the

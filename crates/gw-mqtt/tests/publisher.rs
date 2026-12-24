@@ -24,6 +24,8 @@ use common::*;
 struct Broker {
     /// What it answers to the topics of points.
     refuses_points: bool,
+    /// The end of the topics it refuses.
+    refuses: Option<&'static str>,
     /// Whether the connection ends before it confirms a point.
     loses_points: bool,
     /// Whether it ever confirms that the gateway is going.
@@ -53,11 +55,15 @@ impl Link for Fake {
         sleep(self.broker.takes).await;
         let point = !message.topic.ends_with("/$status");
         let goodbye = String::from_utf8_lossy(&message.payload).contains("OFFLINE");
+        let refused = self
+            .broker
+            .refuses
+            .is_some_and(|end| message.topic.ends_with(end));
         self.sent.send(message).map_err(|_| Closed)?;
         if goodbye && self.broker.silent_at_the_end {
             return Ok(Box::pin(std::future::pending()));
         }
-        let answer = if point && self.broker.refuses_points {
+        let answer = if refused || point && self.broker.refuses_points {
             Delivery::Refused("NotAuthorized".to_owned())
         } else if point && self.broker.loses_points {
             Delivery::Unknown
@@ -421,6 +427,53 @@ async fn what_the_broker_refuses_is_counted_and_stays() {
     setup.nothing().await;
     assert_eq!(setup.publisher.refused(), 3);
     assert_eq!(setup.waiting(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_broker_refuses_does_not_crowd_out_what_it_takes() {
+    let broker = Broker {
+        refuses: Some("/b"),
+        ..Broker::default()
+    };
+    // Room for about a dozen records.
+    let mut setup = setup_with(&file("crowded"), 3_000, broker).await;
+    setup.connection.send_replace(Some(1));
+    setup.take(3).await;
+    for bits in (0..40_u8).map(|n| n % 4) {
+        setup.image.apply([switch("b", bits)]);
+        settle().await;
+    }
+    setup.rest().await;
+    let discarded = setup.publisher.discarded().unwrap();
+    assert!(discarded.states > 0, "{discarded:?}");
+
+    for value in 0..10_u8 {
+        setup.image.apply([update("a", value.into())]);
+        settle().await;
+    }
+    let seen = setup.rest().await;
+    let values: Vec<_> = seen.iter().map(Seen::brief).collect();
+    let expected: Vec<_> = (0..10)
+        .map(|value| ("centre/D/a", Some(f64::from(value)), true))
+        .collect();
+    assert_eq!(values, expected);
+    assert_eq!(setup.publisher.discarded().unwrap().measured, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backlog_longer_than_one_read_arrives_whole() {
+    let mut setup = setup("long-backlog").await;
+    let changes: Vec<u8> = (0..700_u32).map(|n| (n % 3) as u8 + 1).collect();
+    for &bits in &changes {
+        setup.image.apply([switch("a", bits)]);
+    }
+    settle().await;
+    setup.connection.send_replace(Some(1));
+    setup.next().await;
+    let seen = setup.rest().await;
+    let expected: Vec<_> = changes.iter().map(|&bits| i64::from(bits)).collect();
+    assert_eq!(late_values_of_a(&seen), expected);
+    assert_eq!(setup.waiting(), 0);
 }
 
 #[tokio::test(start_paused = true)]

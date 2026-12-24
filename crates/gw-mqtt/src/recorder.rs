@@ -64,6 +64,42 @@ impl Seldom {
     }
 }
 
+/// What has been discarded and not yet been told of. The first discarded state
+/// change is told at once; then each kind at most every [`LOG_INTERVAL`].
+#[derive(Default)]
+struct Losses {
+    untold: Discarded,
+    measured: Seldom,
+    states: Seldom,
+}
+
+impl Losses {
+    fn add(&mut self, discarded: Option<Discarded>) {
+        let discarded = discarded.unwrap_or_default();
+        self.untold.measured += discarded.measured;
+        self.untold.states += discarded.states;
+    }
+
+    fn waiting(&self) -> bool {
+        self.untold != Discarded::default()
+    }
+
+    /// Logs what is due, or `all` of it.
+    fn tell(&mut self, partner: &str, all: bool) {
+        let due_states = self.untold.states > 0 && self.states.now();
+        let due_measured = self.untold.measured > 0 && self.measured.now();
+        if self.waiting() && (all || due_states || due_measured) {
+            warn!(
+                partner,
+                measured = self.untold.measured,
+                states = self.untold.states,
+                "the buffer is full: the oldest records are being discarded"
+            );
+            self.untold = Discarded::default();
+        }
+    }
+}
+
 /// Runs `work` on the buffer where it may wait for the disk.
 pub(crate) async fn access<T: Send + 'static>(
     buffer: &Arc<Buffer>,
@@ -91,24 +127,14 @@ pub(crate) struct Recorder {
 impl Recorder {
     /// Runs until stopped, and then stores what still waits.
     pub(crate) async fn run(mut self) {
-        let mut discards = Seldom::default();
-        let mut given_up = Discarded::default();
+        let mut losses = Losses::default();
         // What a subscription holds at first is every point.
         let mut states = self.waiting();
         loop {
-            if let Some(discarded) = self.record(states).await {
-                given_up.measured += discarded.measured;
-                given_up.states += discarded.states;
+            if !states.is_empty() {
+                losses.add(self.record(states).await);
             }
-            if given_up != Discarded::default() && discards.now() {
-                warn!(
-                    partner = &*self.partner,
-                    measured = given_up.measured,
-                    states = given_up.states,
-                    "the buffer is full: the oldest records are being discarded"
-                );
-                given_up = Discarded::default();
-            }
+            losses.tell(&self.partner, false);
             states = tokio::select! {
                 biased;
                 _ = self.stopped.wait_for(|stop| *stop) => break,
@@ -119,10 +145,13 @@ impl Recorder {
                     Some(states) => states,
                     None => break,
                 },
+                // What is left to tell must not wait for the next change.
+                () = sleep(LOG_INTERVAL), if losses.waiting() => Vec::new(),
             };
         }
         let waiting = self.waiting();
-        self.record(waiting).await;
+        losses.add(self.record(waiting).await);
+        losses.tell(&self.partner, true);
     }
 
     fn waiting(&mut self) -> Vec<PointState> {
@@ -158,7 +187,8 @@ impl Recorder {
                 Ok(stored) => break stored,
                 Err(problem) => problem,
             };
-            let last_attempt = *self.stopped.borrow();
+            // Stopped, also by a publisher that is simply gone.
+            let last_attempt = *self.stopped.borrow() || self.stopped.has_changed().is_err();
             if failures.now() || last_attempt {
                 error!(
                     partner = &*self.partner,
@@ -191,5 +221,85 @@ impl Recorder {
         drop(picture);
         self.stored.send_replace(Some(next));
         Some(stored.discarded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use gw_core::image::ProcessImage;
+    use gw_core::point::{Cause, Origin, PointUpdate, Quality, State, Validity};
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::buffer::faulty::Disk;
+
+    fn switch(bits: u8) -> PointUpdate {
+        PointUpdate {
+            point: PointId::new("centre", "D", "a"),
+            value: Value::State(State::new(bits).unwrap()),
+            quality: Quality {
+                validity: Validity::Valid,
+                origin: Origin::Telemetered,
+                normal_value: false,
+                time_valid: true,
+            },
+            source_time: Some(SystemTime::UNIX_EPOCH),
+            received_at: SystemTime::UNIX_EPOCH,
+            cause: Cause::Change,
+        }
+    }
+
+    /// A recorder of one point on a disk of the test's own.
+    fn recorder(
+        disk: &Disk,
+    ) -> (
+        Arc<ProcessImage>,
+        Arc<Buffer>,
+        watch::Sender<bool>,
+        Recorder,
+    ) {
+        let image = ProcessImage::new([switch(0).point]);
+        let buffer = Arc::new(disk.buffer(100_000));
+        let (stop, stopped) = watch::channel(false);
+        let recorder = Recorder {
+            partner: "centre".into(),
+            buffer: Arc::clone(&buffer),
+            subscription: image.subscribe_partner("test", "centre", 100),
+            latest: Arc::default(),
+            stored: watch::channel(None).0,
+            stopped,
+        };
+        (image, buffer, stop, recorder)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changes_are_stored_once_the_disk_is_well_again() {
+        let disk = Disk::default();
+        let (image, buffer, stop, recorder) = recorder(&disk);
+        let running = tokio::spawn(recorder.run());
+        sleep(Duration::from_secs(1)).await;
+        disk.fail(true);
+        image.apply([switch(1)]);
+        sleep(Duration::from_secs(5)).await;
+        disk.fail(false);
+        image.apply([switch(2)]);
+        sleep(Duration::from_secs(5)).await;
+        stop.send(true).unwrap();
+        running.await.unwrap();
+        assert_eq!(buffer.read("centre", 0, 10).unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recorder_nobody_holds_any_more_ends_though_the_disk_fails() {
+        let disk = Disk::default();
+        let (image, _buffer, stop, recorder) = recorder(&disk);
+        disk.fail(true);
+        image.apply([switch(1)]);
+        drop(stop);
+        timeout(Duration::from_secs(60), recorder.run())
+            .await
+            .expect("the recorder ends");
     }
 }

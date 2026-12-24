@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tase2_client::check::{Expected, Version};
 use tase2_client::data_sets::Prefix;
-use tase2_client::point::PointKind;
+use tase2_client::point::{Layout, PointKind};
 use tase2_client::session::{Mapped, Settings, Transport};
 use tase2_client::transfer_sets::ReportSettings;
 use tase2_mms::ServiceError;
@@ -24,6 +24,7 @@ use tase2_mms::name_list::{
     NameClass, NameListPart, Scope, name_list_response, parse_name_list_request,
 };
 use tase2_mms::pdu::{Pdu, Service};
+use tase2_mms::report::{InformationReport, report_service};
 use tase2_mms::variable::{
     AccessResult, DataAccessError, ObjectName, Variables, parse_read_request, parse_write_request,
     read_response, write_response,
@@ -33,6 +34,7 @@ use tase2_mms::variable_list::{
 };
 use tase2_osi::association::{Association, AssociationConfig, Received};
 use tokio::io::DuplexStream;
+use tokio::sync::mpsc;
 
 pub const DOMAIN: &str = "TestDomain";
 pub const TABLE: &str = "table-1";
@@ -57,6 +59,8 @@ pub struct Holds {
     pub fails_stop_of: Vec<String>,
     /// What `Next_DSTransfer_Set` reads as, instead of a free one.
     pub next_is: Option<Data>,
+    /// Sent ahead of the answer to the next read of a data set.
+    pub before_answer: Vec<InformationReport>,
     /// Whether it answers requests at all.
     pub silent: bool,
     /// Ends the association after this many requests.
@@ -107,6 +111,7 @@ impl Default for Holds {
             ignores_write_to: Vec::new(),
             fails_stop_of: Vec::new(),
             next_is: None,
+            before_answer: Vec::new(),
             silent: false,
             drop_after: None,
             mute: false,
@@ -174,6 +179,8 @@ pub struct Peer {
     pub seen: Arc<Mutex<Seen>>,
     /// The far ends of connections nobody answers.
     unanswered: Arc<Mutex<Vec<DuplexStream>>>,
+    /// Where reports for the current connection go.
+    outbox: Arc<Mutex<Option<mpsc::UnboundedSender<InformationReport>>>>,
 }
 
 impl Peer {
@@ -186,10 +193,14 @@ impl Peer {
     }
 
     fn read(&self, service: &Service) -> Result<Service, ServiceError> {
-        let Variables::Each(names) = parse_read_request(service).unwrap() else {
-            panic!("a list was read");
-        };
         let holds = self.holds.lock().unwrap();
+        let names = match parse_read_request(service).unwrap() {
+            Variables::Each(names) => names,
+            Variables::List(ObjectName::Domain { domain, item }) => {
+                holds.data_sets[&(domain, item)].clone()
+            }
+            list => panic!("{list:?} was read"),
+        };
         let features = ObjectName::Vmd("Supported_Features".into());
         if holds.refuses_features && names.contains(&features) {
             return Err(ServiceError { class: 2, code: 0 });
@@ -306,10 +317,29 @@ impl Peer {
         delete_response(count)
     }
 
-    async fn serve(self, mut link: Link<DuplexStream>) {
+    /// Sends a report on the current connection.
+    pub fn report(&self, report: InformationReport) {
+        let outbox = self.outbox.lock().unwrap();
+        outbox.as_ref().unwrap().send(report).unwrap();
+    }
+
+    async fn serve(
+        self,
+        mut link: Link<DuplexStream>,
+        mut reports: mpsc::UnboundedReceiver<InformationReport>,
+    ) {
         let mut requests = 0;
         loop {
-            let message = match link.association.recv().await {
+            let received = tokio::select! {
+                biased;
+                Some(report) = reports.recv() => {
+                    let report = Pdu::Unconfirmed(report_service(&report));
+                    let _ = link.association.send(&report.encode()).await;
+                    continue;
+                }
+                received = link.association.recv() => received,
+            };
+            let message = match received {
                 Ok(Received::Data(message)) => message,
                 Ok(Received::ReleaseRequest) => {
                     let _ = link.association.release_response().await;
@@ -338,6 +368,16 @@ impl Peer {
                     }
                     if silent {
                         continue;
+                    }
+                    let ahead = match service.number {
+                        4 if matches!(parse_read_request(&service), Ok(Variables::List(_))) => {
+                            std::mem::take(&mut self.holds.lock().unwrap().before_answer)
+                        }
+                        _ => Vec::new(),
+                    };
+                    for report in ahead {
+                        let report = Pdu::Unconfirmed(report_service(&report));
+                        let _ = link.association.send(&report.encode()).await;
                     }
                     let answer = match service.number {
                         1 => self.names(&service),
@@ -378,6 +418,8 @@ impl Peer {
             return ours;
         }
         let peer = self.clone();
+        let (outbox, reports) = mpsc::unbounded_channel();
+        *self.outbox.lock().unwrap() = Some(outbox);
         tokio::spawn(async move {
             let config = AssociationConfig::default();
             let Ok(incoming) = Association::accept(theirs, &config).await else {
@@ -386,7 +428,7 @@ impl Peer {
             let Ok(link) = link::accept(incoming, &Limits::default()).await else {
                 return;
             };
-            peer.serve(link).await;
+            peer.serve(link, reports).await;
         });
         ours
     }
@@ -424,6 +466,7 @@ pub fn settings() -> Settings {
         points: mapped(),
         prefix: Prefix::default(),
         reports: ReportSettings::default(),
+        layout: Layout::default(),
         association: AssociationConfig::default(),
         limits: Limits::default(),
         options: Options::default(),

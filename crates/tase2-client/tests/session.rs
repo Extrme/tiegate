@@ -50,6 +50,7 @@ async fn checked(session: &mut Session) -> Checked {
             Event::Alarm(refusal) => panic!("{refusal}"),
             Event::Failed(reason) => panic!("{reason}"),
             Event::State(_) | Event::DataSets(_) => {}
+            event => panic!("{event:?}"),
         }
     }
 }

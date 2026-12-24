@@ -82,6 +82,7 @@ tase2_version = "2000-08"
 bilateral_table_id = "TABLE_2"
 domain = "PARTNER_2"
 data_set_prefix = "Second_"
+discrete_time_first = true
 connect = "south.invalid:102"
 insecure_without_tls = true
 "#;
@@ -137,6 +138,7 @@ insecure_without_tls = true
     assert_eq!(south.security, Security::Plain);
     assert_eq!(south.domain, "PARTNER_2");
     assert_eq!(south.data_set_prefix.as_str(), "Second_");
+    assert!(south.layout.discrete_time_first && !north.layout.discrete_time_first);
     assert_eq!(north.data_set_prefix.as_str(), "TieGate_");
 
     let ids: Vec<_> = config.points.iter().map(|p| (&p.id, p.kind)).collect();

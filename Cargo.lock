@@ -1127,6 +1127,7 @@ dependencies = [
  "csv",
  "tase2-ber",
  "tase2-client",
+ "tase2-mms",
  "tase2-osi",
  "tokio",
  "toml",

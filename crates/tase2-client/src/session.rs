@@ -4,16 +4,17 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::time::Duration;
 
 use tase2_mms::MmsError;
 use tase2_mms::connection::{self, Connection, Handle, Options};
-use tase2_mms::initiate::Limits;
+use tase2_mms::initiate::{LARGEST_MESSAGE, Limits};
 use tase2_mms::link;
 use tase2_mms::report::InformationReport;
 use tase2_mms::variable::ObjectName;
-use tase2_osi::association::AssociationConfig;
+use tase2_osi::association::{Association, AssociationConfig};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -44,6 +45,38 @@ pub trait Transport: Send + 'static {
     /// Connects, or waits for the partner to connect. Whatever limits the time
     /// of it belongs in here.
     fn open(&mut self) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+
+    /// Whether the partner opens the stream and then also asks for the
+    /// association, and we wait for both.
+    fn called_by_partner(&self) -> bool {
+        false
+    }
+}
+
+/// How long to wait before connecting again: the first time, then twice as long
+/// after each further failure, up to the longest. Once a connection has been
+/// active it starts over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backoff {
+    pub first: Duration,
+    pub longest: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self {
+            first: Duration::from_secs(1),
+            longest: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Between three quarters of `step` and all of it, by chance, so that
+/// connections that were lost together do not all come back at once.
+fn jittered(step: Duration) -> Duration {
+    // Every `RandomState` hashes differently.
+    let chance = RandomState::new().hash_one(0_u8) % 1001;
+    step - step / 4 * u32::try_from(chance).unwrap_or_default() / 1000
 }
 
 /// A point of the mapping.
@@ -71,8 +104,9 @@ pub struct Settings {
     pub options: Options,
     /// For everything from the open stream until the data is set up.
     pub setup_timeout: Duration,
-    /// The wait after a failed attempt or a lost connection.
-    pub retry: Duration,
+    /// The waits after failed attempts and lost connections. A partner that
+    /// calls us is waited for again after the first wait.
+    pub backoff: Backoff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +130,8 @@ pub enum Event {
     Checked(Checked),
     /// The data sets now on the partner's server.
     DataSets(Vec<DataSet>),
+    /// A report has arrived, whether or not it says anything new.
+    Reported,
     /// New values, in the order they came.
     Updates(Vec<Update>),
     /// Something the partner sent could not be taken.
@@ -162,6 +198,8 @@ struct Driver<T> {
     logged: Option<Instant>,
     /// How long telling the reader has taken since the connection was open.
     waited: Duration,
+    /// Whether the latest connection got as far as [`State::Active`].
+    was_active: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -258,6 +296,23 @@ async fn stop(handle: &Handle, sets: &[TransferSet], reports: &ReportSettings) {
     }
 }
 
+/// Takes the association a partner asks for.
+async fn accept<S>(
+    stream: S,
+    config: &AssociationConfig,
+    limits: &Limits,
+) -> Result<link::Link<S>, MmsError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let config = AssociationConfig {
+        max_message: limits.max_message.min(LARGEST_MESSAGE),
+        ..config.clone()
+    };
+    let incoming = Association::accept(stream, &config).await?;
+    link::accept(incoming, limits).await
+}
+
 /// Stops what may be sending and closes the association. Gives back what is
 /// left of it, with the reports that nobody has read.
 async fn end(
@@ -316,12 +371,17 @@ impl<T: Transport> Driver<T> {
             Ok(stream) => stream,
             Err(error) => return Ok(Err(error.into())),
         };
+        let called = self.transport.called_by_partner();
         let Self {
             settings, events, ..
         } = self;
         let deadline = Instant::now() + settings.setup_timeout;
         let associate = async {
-            let link = link::connect(stream, &settings.association, &settings.limits).await?;
+            let link = if called {
+                accept(stream, &settings.association, &settings.limits).await?
+            } else {
+                link::connect(stream, &settings.association, &settings.limits).await?
+            };
             Ok::<_, Attempt>(connection::spawn(link, settings.options.clone()))
         };
         let associated = timeout_at(deadline, associate);
@@ -377,6 +437,7 @@ impl<T: Transport> Driver<T> {
         points: &mut Points,
         report: &InformationReport,
     ) -> Result<(), Stopped> {
+        self.tell(Event::Reported).await?;
         match points.report(report) {
             Ok(taken) => self.deliver(taken).await,
             Err(error) => self.complain(error.to_string()).await,
@@ -454,6 +515,17 @@ impl<T: Transport> Driver<T> {
         Ok(named)
     }
 
+    /// Keeps what a report that arrived during the reading says.
+    async fn heard(
+        &mut self,
+        points: &mut Points,
+        report: &InformationReport,
+        held: &mut Vec<Update>,
+    ) -> Result<Vec<ObjectName>, Stopped> {
+        self.tell(Event::Reported).await?;
+        self.keep(points.report(report), held).await
+    }
+
     /// Reads every data set until that has gone without a report being lost:
     /// a lost one may have been newer than what was read. Updates are told at
     /// the end, also when this fails.
@@ -498,7 +570,7 @@ impl<T: Transport> Driver<T> {
             // What waits already was sent before this read is asked for.
             for _ in 0..connection.reports.len() {
                 if let Ok(report) = connection.reports.try_recv() {
-                    self.keep(points.report(&report), held).await?;
+                    self.heard(points, &report, held).await?;
                 }
             }
             let handle = connection.handle.clone();
@@ -512,14 +584,14 @@ impl<T: Transport> Driver<T> {
                     results = &mut reading => break Some(results),
                     () = sleep_until(deadline + self.waited) => break None,
                     Some(report) = connection.reports.recv() => {
-                        newer.extend(self.keep(points.report(&report), held).await?);
+                        newer.extend(self.heard(points, &report, held).await?);
                     }
                 }
             };
             // Reports that came ahead of the answer wait here.
             for _ in 0..connection.reports.len() {
                 if let Ok(report) = connection.reports.try_recv() {
-                    newer.extend(self.keep(points.report(&report), held).await?);
+                    newer.extend(self.heard(points, &report, held).await?);
                 }
             }
             let name = &data_set.name;
@@ -610,6 +682,7 @@ impl<T: Transport> Driver<T> {
         self.tell(Event::State(State::Sync)).await?;
         self.synchronise(connection, points, &data_sets, lost, deadline)
             .await?;
+        self.was_active = true;
         self.tell(Event::State(State::Active)).await?;
         // A loss puts nothing into the queue that would wake us.
         let mut look = interval(LOOK_FOR_LOSSES);
@@ -667,7 +740,10 @@ impl<T: Transport> Driver<T> {
     }
 
     async fn run(mut self) -> Result<(), Stopped> {
+        let backoff = self.settings.backoff;
+        let mut step = backoff.first;
         loop {
+            self.was_active = false;
             match self.attempt().await? {
                 Ok(open) => self.hold(open).await?,
                 Err(Attempt::Check(CheckError::Refused(refusal))) => {
@@ -680,7 +756,11 @@ impl<T: Transport> Driver<T> {
                 }
             }
             self.tell(Event::State(State::Disconnected)).await?;
-            Self::unless_stopped(&self.events, sleep(self.settings.retry)).await?;
+            if self.was_active || self.transport.called_by_partner() {
+                step = backoff.first;
+            }
+            Self::unless_stopped(&self.events, sleep(jittered(step))).await?;
+            step = step.saturating_mul(2).min(backoff.longest);
         }
     }
 }
@@ -696,6 +776,7 @@ pub fn start<T: Transport>(transport: T, settings: Settings) -> Session {
         release: released,
         logged: None,
         waited: Duration::ZERO,
+        was_active: false,
     };
     let task = tokio::spawn(async move {
         let _ = driver.run().await;

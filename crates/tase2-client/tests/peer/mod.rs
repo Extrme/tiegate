@@ -12,7 +12,7 @@ use std::time::Duration;
 use tase2_client::check::{Expected, Version};
 use tase2_client::data_sets::Prefix;
 use tase2_client::point::{Layout, PointKind};
-use tase2_client::session::{Mapped, Settings, Transport};
+use tase2_client::session::{Backoff, Mapped, Settings, Transport};
 use tase2_client::transfer_sets::ReportSettings;
 use tase2_mms::ServiceError;
 use tase2_mms::connection::Options;
@@ -85,6 +85,8 @@ pub struct Holds {
     pub refuses_names: Option<ServiceError>,
     /// Refuses the request for the supported features as a whole.
     pub refuses_features: bool,
+    /// Ends its transfer sets with the association.
+    pub forgets_sets: bool,
 }
 
 pub fn version(major: i64, minor: i64) -> Data {
@@ -136,6 +138,7 @@ impl Default for Holds {
             ignores_conclude: false,
             refuses_names: None,
             refuses_features: false,
+            forgets_sets: false,
         }
     }
 }
@@ -480,9 +483,57 @@ impl Peer {
             let Ok(link) = link::accept(incoming, &Limits::default()).await else {
                 return;
             };
-            peer.serve(link, reports).await;
+            peer.run(link, reports).await;
         });
         ours
+    }
+
+    /// Serves one association until it ends.
+    async fn run(
+        self,
+        link: Link<DuplexStream>,
+        reports: mpsc::UnboundedReceiver<InformationReport>,
+    ) {
+        self.clone().serve(link, reports).await;
+        let mut holds = self.holds.lock().unwrap();
+        if holds.forgets_sets {
+            for (_, written) in &mut holds.transfer_sets {
+                *written = None;
+            }
+        }
+    }
+
+    /// A new pipe on which the partner is the one that asks for the
+    /// association.
+    pub fn call(&self) -> DuplexStream {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        self.seen.lock().unwrap().connections += 1;
+        let peer = self.clone();
+        let (outbox, reports) = mpsc::unbounded_channel();
+        *self.outbox.lock().unwrap() = Some(outbox);
+        tokio::spawn(async move {
+            let config = AssociationConfig::default();
+            let Ok(link) = link::connect(theirs, &config, &Limits::default()).await else {
+                return;
+            };
+            peer.run(link, reports).await;
+        });
+        ours
+    }
+}
+
+/// A partner that opens the connection and asks for the association.
+pub struct Calling(pub Peer);
+
+impl Transport for Calling {
+    type Stream = DuplexStream;
+
+    async fn open(&mut self) -> io::Result<DuplexStream> {
+        Ok(self.0.call())
+    }
+
+    fn called_by_partner(&self) -> bool {
+        true
     }
 }
 
@@ -523,6 +574,9 @@ pub fn settings() -> Settings {
         limits: Limits::default(),
         options: Options::default(),
         setup_timeout: Duration::from_secs(10),
-        retry: Duration::from_secs(5),
+        backoff: Backoff {
+            first: Duration::from_secs(5),
+            longest: Duration::from_secs(5),
+        },
     }
 }

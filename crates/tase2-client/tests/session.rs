@@ -8,9 +8,10 @@ use std::time::Duration;
 use peer::{DOMAIN, Peer, TABLE, settings, version};
 use tase2_client::check::{Checked, Refusal};
 use tase2_client::session::{Event, Session, State, start};
+use tase2_mms::ServiceError;
 use tase2_mms::data::Data;
 use tase2_mms::variable::ObjectName;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -93,6 +94,54 @@ async fn a_wrong_table_id_leads_to_one_attempt_and_one_alarm() {
     assert_eq!((seen.connections, seen.concluded), (1, 1));
     // Nothing more was asked of the wrong partner.
     assert_eq!(seen.reads.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wrong_partner_that_does_not_say_goodbye_is_locked_too() {
+    let peer = Peer::default();
+    peer.change(|holds| {
+        let at = ObjectName::domain(DOMAIN, "Bilateral_Table_ID");
+        holds
+            .variables
+            .insert(at, Data::VisibleString("table-2".into()));
+        holds.ignores_conclude = true;
+    });
+    let mut session = start(peer.clone(), settings());
+    let events = an_hour_of(&mut session).await;
+    let alarms = events.iter().filter(|e| matches!(e, Event::Alarm(_)));
+    assert_eq!(alarms.count(), 1, "{events:?}");
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(peer.connections(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_before_the_lock_is_told_does_not_open_it() {
+    let peer = Peer::default();
+    peer.change(|holds| {
+        holds
+            .variables
+            .remove(&ObjectName::domain(DOMAIN, "Bilateral_Table_ID"));
+    });
+    let mut session = start(peer.clone(), settings());
+    // Nobody reads, until there is hardly any room for events left.
+    sleep(Duration::from_secs(600)).await;
+    let attempts = peer.connections();
+    peer.change(|holds| {
+        let at = ObjectName::domain(DOMAIN, "Bilateral_Table_ID");
+        holds
+            .variables
+            .insert(at, Data::VisibleString("table-2".into()));
+    });
+    // Read just enough for the next attempt to run into the lock.
+    while peer.connections() == attempts {
+        next(&mut session).await;
+        sleep(Duration::from_secs(10)).await;
+    }
+    session.release();
+    let events = an_hour_of(&mut session).await;
+    let alarms = events.iter().filter(|e| matches!(e, Event::Alarm(_)));
+    assert_eq!(alarms.count(), 1, "{events:?}");
+    assert_eq!(peer.connections(), attempts + 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -190,6 +239,39 @@ async fn a_partner_that_does_not_answer_is_given_up_and_tried_again() {
     peer.change(|holds| holds.silent = false);
     checked(&mut session).await;
     assert_eq!(peer.connections(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partner_that_never_says_a_word_is_given_up_after_the_setup_time() {
+    let peer = Peer::default();
+    peer.change(|holds| holds.mute = true);
+    let started = Instant::now();
+    let mut session = start(peer, settings());
+    until(&mut session, &Event::State(State::Disconnected)).await;
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_secs(10), "{waited:?}");
+    assert!(waited < Duration::from_secs(11), "{waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn names_that_cannot_be_listed_just_now_are_asked_for_again() {
+    let peer = Peer::default();
+    peer.change(|holds| holds.refuses_names = Some(ServiceError { class: 3, code: 0 }));
+    let mut session = start(peer.clone(), settings());
+    let events = until(&mut session, &Event::State(State::Disconnected)).await;
+    let checked = events.iter().any(|e| matches!(e, Event::Checked(_)));
+    assert!(!checked, "{events:?}");
+    peer.change(|holds| holds.refuses_names = None);
+    assert!(self::checked(&mut session).await.missing.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partner_that_refuses_to_tell_its_features_is_connected() {
+    let peer = Peer::default();
+    peer.change(|holds| holds.refuses_features = true);
+    let mut session = start(peer.clone(), settings());
+    assert_eq!(checked(&mut session).await.features, None);
+    assert_eq!(peer.connections(), 1);
 }
 
 #[tokio::test(start_paused = true)]

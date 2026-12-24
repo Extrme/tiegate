@@ -15,7 +15,7 @@ use tase2_osi::association::AssociationConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tracing::{info, warn};
 
 use crate::check::{CheckError, Checked, Expected, Refusal, check};
@@ -112,6 +112,23 @@ impl From<MmsError> for Attempt {
     }
 }
 
+/// Says goodbye and sees to it that the association is gone before anything
+/// else is tried. A partner that does not answer is cut off after `wait`.
+async fn close(connection: Connection, wait: Duration) {
+    let Connection {
+        handle, mut task, ..
+    } = connection;
+    let goodbye = async {
+        // How it goes does not matter, only that it ends.
+        let _ = handle.conclude().await;
+        let _ = (&mut task).await;
+    };
+    if timeout(wait, goodbye).await.is_err() {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
 impl<T: Transport> Driver<T> {
     async fn tell(&mut self, event: Event) -> Result<(), Stopped> {
         self.events.send(event).await.map_err(|_| Stopped)
@@ -138,25 +155,35 @@ impl<T: Transport> Driver<T> {
         let Self {
             settings, events, ..
         } = self;
-        let setup = async {
+        let deadline = Instant::now() + settings.setup_timeout;
+        let associate = async {
             let link = link::connect(stream, &settings.association, &settings.limits).await?;
-            let connection = connection::spawn(link, settings.options.clone());
-            // A reader that is slow is not the partner's fault; this does not
-            // wait for it.
-            let _ = events.try_send(Event::State(State::CheckingTable));
-            let checked = check(&connection.handle, &settings.expected, &settings.points).await;
-            match checked {
-                Ok(checked) => Ok((connection, checked)),
-                Err(error) => {
-                    // The reason counts, not how the goodbye went.
-                    let _ = connection.handle.conclude().await;
-                    Err(Attempt::from(error))
-                }
-            }
+            Ok::<_, Attempt>(connection::spawn(link, settings.options.clone()))
         };
-        let setup = timeout(settings.setup_timeout, setup);
-        let result = Self::unless_stopped(events, setup).await?;
-        Ok(result.unwrap_or(Err(Attempt::Slow)))
+        let associated = timeout_at(deadline, associate);
+        let connection = match Self::unless_stopped(events, associated).await? {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) => return Ok(Err(error)),
+            Err(_) => return Ok(Err(Attempt::Slow)),
+        };
+        // A reader that is slow is not the partner's fault; this does not wait
+        // for it.
+        let _ = events.try_send(Event::State(State::CheckingTable));
+        let checking = check(&connection.handle, &settings.expected, &settings.points);
+        let checked = timeout_at(deadline, checking);
+        let checked = match Self::unless_stopped(events, checked).await? {
+            Ok(checked) => checked.map_err(Attempt::from),
+            Err(_) => Err(Attempt::Slow),
+        };
+        match checked {
+            Ok(checked) => Ok(Ok((connection, checked))),
+            Err(error) => {
+                // The verdict stands; how the goodbye goes does not change it.
+                let closing = close(connection, settings.setup_timeout);
+                Self::unless_stopped(events, closing).await?;
+                Ok(Err(error))
+            }
+        }
     }
 
     /// Holds an open connection until it ends.
@@ -200,10 +227,14 @@ impl<T: Transport> Driver<T> {
     /// Waits for a person.
     async fn locked(&mut self, refusal: Refusal) -> Result<(), Stopped> {
         warn!(partner = %self.settings.partner, %refusal, "the connection is locked");
-        // A release from before the lock does not open it.
+        // Room for both first: whoever releases without having been able to see
+        // the lock must not open it, however slow the reader is.
+        let room = self.events.reserve_many(2).await.map_err(|_| Stopped)?;
         while self.release.try_recv().is_ok() {}
-        self.tell(Event::State(State::Locked)).await?;
-        self.tell(Event::Alarm(refusal)).await?;
+        let events = [Event::State(State::Locked), Event::Alarm(refusal)];
+        for (place, event) in room.zip(events) {
+            place.send(event);
+        }
         let released = async {
             match self.release.recv().await {
                 Some(()) => {}

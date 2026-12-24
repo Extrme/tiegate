@@ -9,11 +9,11 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use tase2_mms::MmsError;
 use tase2_mms::connection::Handle;
 use tase2_mms::data::Data;
 use tase2_mms::name_list::{NameClass, Scope};
 use tase2_mms::variable::ObjectName;
+use tase2_mms::{MmsError, ServiceError};
 
 const VERSION: &str = "TASE2_Version";
 const FEATURES: &str = "Supported_Features";
@@ -175,7 +175,10 @@ async fn features(handle: &Handle) -> Result<Option<Features>, CheckError> {
             }
             Ok(Some(Features(blocks)))
         }
-        Ok(_) | Err(CheckError::Unreadable { .. }) => Ok(None),
+        // A partner may refuse the whole request instead of the one value.
+        Ok(_)
+        | Err(CheckError::Unreadable { .. })
+        | Err(CheckError::Mms(MmsError::Service(_) | MmsError::Rejected(_))) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -187,6 +190,12 @@ fn place(point: &ObjectName) -> (Option<&str>, &str) {
         ObjectName::Vmd(item) | ObjectName::Association(item) => (None, item),
         ObjectName::Domain { domain, item } => (Some(domain), item),
     }
+}
+
+/// An error of access, or "object undefined" among those of definitions: there
+/// is nothing to list for us there.
+fn says_nothing_there(error: ServiceError) -> bool {
+    error.class == 7 || (error.class, error.code) == (2, 1)
 }
 
 /// The points the partner does not list, in the order of the mapping.
@@ -201,8 +210,9 @@ async fn missing(handle: &Handle, points: &[ObjectName]) -> Result<Vec<ObjectNam
                 let scope = domain.map_or(Scope::Vmd, |domain| Scope::Domain(domain.to_owned()));
                 let names = match handle.name_list(NameClass::Variables, scope).await {
                     Ok(names) => names.into_iter().collect(),
-                    // Such as a domain the partner does not have.
-                    Err(MmsError::Service(_)) => HashSet::new(),
+                    // Such as a domain the partner does not have. Anything
+                    // else may pass, and says nothing about the points.
+                    Err(MmsError::Service(error)) if says_nothing_there(error) => HashSet::new(),
                     Err(error) => return Err(error.into()),
                 };
                 unlisted.insert(names)

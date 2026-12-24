@@ -35,6 +35,14 @@ pub struct Holds {
     pub silent: bool,
     /// Ends the association after this many requests.
     pub drop_after: Option<usize>,
+    /// Takes the connection and never says a word.
+    pub mute: bool,
+    /// Leaves the request to end the association unanswered.
+    pub ignores_conclude: bool,
+    /// Answers every request for names with this.
+    pub refuses_names: Option<ServiceError>,
+    /// Refuses the request for the supported features as a whole.
+    pub refuses_features: bool,
 }
 
 pub fn version(major: i64, minor: i64) -> Data {
@@ -67,6 +75,10 @@ impl Default for Holds {
             lists,
             silent: false,
             drop_after: None,
+            mute: false,
+            ignores_conclude: false,
+            refuses_names: None,
+            refuses_features: false,
         }
     }
 }
@@ -84,6 +96,8 @@ pub struct Seen {
 pub struct Peer {
     pub holds: Arc<Mutex<Holds>>,
     pub seen: Arc<Mutex<Seen>>,
+    /// The far ends of connections nobody answers.
+    unanswered: Arc<Mutex<Vec<DuplexStream>>>,
 }
 
 impl Peer {
@@ -95,11 +109,15 @@ impl Peer {
         change(&mut self.holds.lock().unwrap());
     }
 
-    fn read(&self, service: &Service) -> Service {
+    fn read(&self, service: &Service) -> Result<Service, ServiceError> {
         let Variables::Each(names) = parse_read_request(service).unwrap() else {
             panic!("a list was read");
         };
         let holds = self.holds.lock().unwrap();
+        let features = ObjectName::Vmd("Supported_Features".into());
+        if holds.refuses_features && names.contains(&features) {
+            return Err(ServiceError { class: 2, code: 0 });
+        }
         let results: Vec<AccessResult> = names
             .iter()
             .map(|name| {
@@ -108,7 +126,7 @@ impl Peer {
             })
             .collect();
         self.seen.lock().unwrap().reads.extend(names);
-        read_response(&results)
+        Ok(read_response(&results))
     }
 
     fn names(&self, service: &Service) -> Result<Service, ServiceError> {
@@ -117,7 +135,11 @@ impl Peer {
             Scope::Domain(domain) => Some(domain),
             _ => None,
         };
-        match self.holds.lock().unwrap().lists.get(&domain) {
+        let holds = self.holds.lock().unwrap();
+        if let Some(error) = holds.refuses_names {
+            return Err(error);
+        }
+        match holds.lists.get(&domain) {
             Some(names) => Ok(name_list_response(&NameListPart {
                 names: names.clone(),
                 more_follows: false,
@@ -140,6 +162,9 @@ impl Peer {
             let answer = match Pdu::decode(&message).unwrap() {
                 Pdu::ConcludeRequest => {
                     self.seen.lock().unwrap().concluded += 1;
+                    if self.holds.lock().unwrap().ignores_conclude {
+                        continue;
+                    }
                     Pdu::ConcludeResponse
                 }
                 Pdu::ConfirmedRequest {
@@ -164,7 +189,7 @@ impl Peer {
                             revision: "1".into(),
                         }
                         .response()),
-                        4 => Ok(self.read(&service)),
+                        4 => self.read(&service),
                         other => panic!("service {other}"),
                     };
                     match answer {
@@ -184,6 +209,10 @@ impl Peer {
     pub fn accept(&self) -> DuplexStream {
         let (ours, theirs) = tokio::io::duplex(1 << 20);
         self.seen.lock().unwrap().connections += 1;
+        if self.holds.lock().unwrap().mute {
+            self.unanswered.lock().unwrap().push(theirs);
+            return ours;
+        }
         let peer = self.clone();
         tokio::spawn(async move {
             let config = AssociationConfig::default();

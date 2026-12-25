@@ -6,7 +6,6 @@
 //! field is as if the column were not there.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 use csv::{ErrorKind, ReaderBuilder, StringRecord, Trim};
 
@@ -167,7 +166,7 @@ fn describe(error: &csv::Error) -> String {
 /// Reads the points. `partners` is `None` if they are not all known; `named`
 /// holds those that are. What is allowed but odd goes to `remarks`.
 pub(super) fn read(
-    path: &Path,
+    content: &[u8],
     partners: Option<&[String]>,
     named: &[String],
     problems: &mut Problems,
@@ -175,17 +174,8 @@ pub(super) fn read(
 ) -> Vec<Point> {
     // Each with its line.
     let mut points: Vec<(u64, Point)> = Vec::new();
-    let content = match std::fs::read(path) {
-        Ok(content) => content,
-        Err(error) => {
-            problems.add(None, format!("cannot be read: {error}"));
-            return Vec::new();
-        }
-    };
-    let lines = Lines { content: &content };
-    let mut reader = ReaderBuilder::new()
-        .trim(Trim::All)
-        .from_reader(content.as_slice());
+    let lines = Lines { content };
+    let mut reader = ReaderBuilder::new().trim(Trim::All).from_reader(content);
     let header_line = lines.at(&csv::Position::new());
     let columns = match reader.headers() {
         Ok(header) => columns(header, header_line, problems),

@@ -64,6 +64,13 @@ running() {
 systemctl start tiegate
 running
 systemctl is-enabled tiegate
+
+# The running gateway takes requests, also from within its sandbox.
+[ "$(stat -c '%U:%G %a' /var/lib/tiegate-exchange)" = 'root:tiegate-config 2770' ]
+gatewayd reload | grep 'nothing differs'
+printf 'north,PARTNER_1,current,real\n' >> points.csv
+gatewayd reload | grep '1 point is added'
+running
 [ "$(ps -o user= -p "$(systemctl show -p MainPID --value tiegate)" | tr -d ' ')" = tiegate ]
 
 # What it writes is where the service may write.

@@ -6,7 +6,9 @@ use std::collections::HashSet;
 use gw_core::config::{Point, PointKind};
 use gw_core::image::PointState;
 use gw_core::point::PointId;
-use opcua::nodes::{AccessLevel, NodeType, ReferenceDirection, Variable, VariableBuilder};
+use opcua::nodes::{
+    AccessLevel, NodeBase, NodeType, ReferenceDirection, Variable, VariableBuilder,
+};
 use opcua::server::SubscriptionCache;
 use opcua::server::address_space::AddressSpace;
 use opcua::types::{
@@ -14,7 +16,7 @@ use opcua::types::{
     StatusCode, VariableTypeId, Variant,
 };
 
-use crate::values;
+use crate::{diagnostics, values};
 
 /// The namespace of the nodes. Clients ask the server for its index.
 pub const NAMESPACE: &str = "urn:tiegate:points";
@@ -68,28 +70,38 @@ fn named_variable(node: &NodeId, name: &str, shown: &str, data_type: DataTypeId)
     variable
 }
 
+/// The folder of the partner and, for a point in a domain, that of the domain.
+fn folders(point: &PointId) -> (String, Option<String>) {
+    let partner = escape(point.partner());
+    let domain = point.domain();
+    let domain = (!domain.is_empty()).then(|| format!("{partner}/{}", escape(domain)));
+    (partner, domain)
+}
+
 /// Puts the folders and variables of `points` into `space`, all in the
-/// namespace with index `index`.
-pub(crate) fn add(space: &mut AddressSpace, index: u16, points: &[Point]) {
+/// namespace with index `index`. Folders that are there already are used.
+pub(crate) fn add<'a>(
+    space: &mut AddressSpace,
+    index: u16,
+    points: impl IntoIterator<Item = &'a Point>,
+) {
     // A folder has as many `/` as it lies deep, so no two nodes can collide.
-    let mut folders = HashSet::new();
-    let mut folder = |space: &mut AddressSpace, path: String, name: &str, parent: &NodeId| {
-        let node = NodeId::new(index, path.as_str());
-        if folders.insert(path) {
+    let folder = |space: &mut AddressSpace, path: &str, name: &str, parent: &NodeId| {
+        let node = NodeId::new(index, path);
+        if !space.node_exists(&node) {
             space.add_folder(&node, QualifiedName::new(index, name), name, parent);
         }
         node
     };
 
-    for point in points.iter().filter(|point| point.mapping.opcua) {
+    for point in points.into_iter().filter(|point| point.mapping.opcua) {
         let id = &point.id;
-        let partner = escape(id.partner());
+        let (partner, domain) = folders(id);
         let objects = NodeId::objects_folder_id();
-        let mut parent = folder(space, partner.clone(), id.partner(), &objects);
+        let mut parent = folder(space, &partner, id.partner(), &objects);
         // What a partner holds outside of any domain lies below it directly.
-        if !id.domain().is_empty() {
-            let path = format!("{partner}/{}", escape(id.domain()));
-            parent = folder(space, path, id.domain(), &parent);
+        if let Some(path) = domain {
+            parent = folder(space, &path, id.domain(), &parent);
         }
 
         let node = NodeId::new(index, identifier(id));
@@ -118,6 +130,67 @@ pub(crate) fn add(space: &mut AddressSpace, index: u16, points: &[Point]) {
                 ),
             ]),
         );
+    }
+}
+
+/// Takes the nodes of `points` out of `space` and tells who follows them that
+/// they are gone.
+pub(crate) fn remove(
+    space: &mut AddressSpace,
+    subscriptions: &SubscriptionCache,
+    index: u16,
+    points: &[PointId],
+) {
+    let now = DateTime::now();
+    let nodes: Vec<NodeId> = points
+        .iter()
+        .flat_map(|point| {
+            let identifier = identifier(point);
+            let quality = quality_node(index, &identifier);
+            [NodeId::new(index, identifier), quality]
+        })
+        .collect();
+    let gone = values::data_value(Variant::Empty, StatusCode::BadNodeIdUnknown, None, now);
+    let changes = nodes.iter();
+    subscriptions.notify_data_change(changes.map(|node| (gone.clone(), node, AttributeId::Value)));
+    for node in &nodes {
+        space.delete(node, true);
+    }
+}
+
+/// Removes the folders that held points `before` and hold none of `after`. The
+/// folder of a partner whose status is shown stays.
+pub(crate) fn prune<'a>(
+    space: &mut AddressSpace,
+    index: u16,
+    before: impl IntoIterator<Item = &'a PointId>,
+    after: impl IntoIterator<Item = &'a PointId>,
+) {
+    let mut held = HashSet::new();
+    for point in after {
+        let (partner, domain) = folders(point);
+        held.insert(partner);
+        held.extend(domain);
+    }
+    for point in before {
+        let (partner, domain) = folders(point);
+        if let Some(domain) = domain
+            && !held.contains(&domain)
+        {
+            space.delete(&NodeId::new(index, domain.as_str()), true);
+        }
+        let status = NodeId::new(index, format!("{partner}/{}", diagnostics::FOLDER));
+        if !held.contains(&partner) && !space.node_exists(&status) {
+            space.delete(&NodeId::new(index, partner.as_str()), true);
+        }
+    }
+}
+
+/// Shows the point under another name.
+pub(crate) fn rename(space: &mut AddressSpace, index: u16, point: &Point) {
+    let node = NodeId::new(index, identifier(&point.id));
+    if let Some(NodeType::Variable(variable)) = space.find_mut(&node) {
+        variable.set_display_name(point.display_name().into());
     }
 }
 

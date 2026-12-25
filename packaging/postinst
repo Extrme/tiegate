@@ -2,6 +2,7 @@
 set -e
 if [ "$1" = configure ]; then
     systemd-sysusers tiegate.conf
+    systemd-tmpfiles --create tiegate.conf
     # The configuration and the files it names, keys among them: written by
     # root, read by the service.
     if [ ! -d /etc/tiegate ]; then

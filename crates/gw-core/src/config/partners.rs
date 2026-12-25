@@ -22,6 +22,9 @@ use super::{
     Security, Tase2Version, outputs,
 };
 
+/// Longer than any certificate chain, key or revocation list is taken to be.
+const LONGEST_FILE: u64 = 16 * 1024 * 1024;
+
 /// What the file says, as far as it could be read.
 #[derive(Default)]
 pub(super) struct File {
@@ -556,7 +559,7 @@ pub(super) fn pem(
     } else {
         path.display().to_string()
     };
-    let problem = match std::fs::read(&path) {
+    let problem = match read_file(&path) {
         Ok(content) => {
             let content = String::from_utf8_lossy(&content);
             let begins = content
@@ -574,6 +577,17 @@ pub(super) fn pem(
     };
     document.wrong(table, value, &format!("{key}: {named} {problem}"));
     None
+}
+
+/// The content of a file that is named as a certificate or key. Only of a
+/// file, and of one that is not too long to be such a thing: a pipe would be
+/// waited for, also by the running gateway that is asked about these texts.
+fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let found = std::fs::metadata(path)?;
+    if !found.is_file() || found.len() > LONGEST_FILE {
+        return Err(std::io::Error::other("it is not a file, or too long"));
+    }
+    std::fs::read(path)
 }
 
 fn limits(document: &mut Document<'_, '_>, partner: &mut Table<'_, '_>) -> PartnerLimits {

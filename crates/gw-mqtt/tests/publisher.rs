@@ -692,12 +692,12 @@ async fn restarted_without(test: &str, off: &[&str]) -> (Vec<String>, u64) {
     drop(first.buffer);
     drop(first.sent);
 
-    let points: Vec<_> = off
+    let points: Vec<_> = ["a", "b"]
         .iter()
         .map(|name| {
-            let mut off = Point::new(point(name), PointKind::Real);
-            off.mapping.mqtt = false;
-            off
+            let mut listed = Point::new(point(name), PointKind::Real);
+            listed.mapping.mqtt = !off.contains(name);
+            listed
         })
         .collect();
     let options = Options {
@@ -734,4 +734,110 @@ async fn with_every_point_switched_off_the_status_still_goes_out_and_the_buffer_
     let (topics, held) = restarted_without("dropped-all", &["a", "b"]).await;
     assert_eq!(topics, ["tase2/v1/centre/$status"]);
     assert_eq!(held, 0);
+}
+
+/// Every message there is to be had, as it goes over the link.
+async fn raw(sent: &mut mpsc::UnboundedReceiver<Message>) -> Vec<Message> {
+    let mut messages = Vec::new();
+    while let Ok(Some(message)) = timeout(Duration::from_secs(1), sent.recv()).await {
+        messages.push(message);
+    }
+    messages
+}
+
+/// The topics that were cleared of what a broker retains.
+fn cleared(messages: &[Message]) -> BTreeSet<&str> {
+    let empty = messages
+        .iter()
+        .filter(|message| message.payload.is_empty() && message.retain);
+    empty.map(|message| message.topic.as_str()).collect()
+}
+
+fn listed(name: &str) -> Point {
+    Point::new(point(name), PointKind::Real)
+}
+
+/// As [`setup`], with a point list that says which points there are.
+async fn with_list(test: &str) -> Setup {
+    let options = Options {
+        routes: Arc::new(Routes::new(&[listed("a"), listed("b")])),
+        ..Options::default()
+    };
+    setup_replaying(&file(test), 1_000_000, Broker::default(), options).await
+}
+
+#[tokio::test]
+async fn another_point_list_moves_points_and_clears_the_topics_left() {
+    let mut setup = with_list("reroute").await;
+    setup.connection.send_replace(Some(1));
+    setup.image.apply([update("a", 1.0), update("b", 2.0)]);
+    let before: Vec<_> = raw(&mut setup.sent).await;
+    let topic_of = |name: &str| {
+        let end = format!("/{name}");
+        let message = before.iter().find(|message| message.topic.ends_with(&end));
+        message.expect(name).topic.clone()
+    };
+    let (a, b) = (topic_of("a"), topic_of("b"));
+
+    let mut moved = listed("a");
+    moved.mapping.mqtt_topic = Some("plant/a".to_owned());
+    let mut off = listed("b");
+    off.mapping.mqtt = false;
+    setup
+        .publisher
+        .reroute(Arc::new(Routes::new(&[moved, off])));
+    let messages = raw(&mut setup.sent).await;
+    assert_eq!(cleared(&messages), BTreeSet::from([a.as_str(), b.as_str()]));
+    let told = messages
+        .iter()
+        .any(|message| message.topic == "plant/a" && message.retain && !message.payload.is_empty());
+    assert!(told, "{messages:?}");
+
+    // What is switched off is not published any more.
+    setup.image.apply([update("a", 3.0), update("b", 4.0)]);
+    let topics: BTreeSet<_> = raw(&mut setup.sent)
+        .await
+        .into_iter()
+        .map(|message| message.topic)
+        .collect();
+    assert_eq!(topics, BTreeSet::from(["plant/a".to_owned()]));
+    setup.publisher.stop().await;
+}
+
+#[tokio::test]
+async fn what_is_retained_of_a_partner_that_is_gone_is_cleared() {
+    let mut setup = with_list("retire").await;
+    setup.connection.send_replace(Some(1));
+    setup.image.apply([update("a", 1.0), update("b", 2.0)]);
+    let published: BTreeSet<_> = raw(&mut setup.sent)
+        .await
+        .into_iter()
+        .map(|message| message.topic)
+        .collect();
+    assert_eq!(published.len(), 3, "{published:?}");
+    setup.publisher.stop().await;
+
+    let (connection, receiver) = watch::channel(Some(1));
+    let (sender, mut sent) = mpsc::unbounded_channel();
+    let link = Fake {
+        broker: Broker::default(),
+        connection: receiver,
+        sent: sender,
+        closed: Arc::new(AtomicBool::new(false)),
+    };
+    let (_stop, stopped) = watch::channel(false);
+    let (_routes, routes) = watch::channel(Arc::new(Routes::new(&[])));
+    let buffer = Arc::clone(&setup.buffer);
+    let clearing = gw_mqtt::retire("centre".to_owned(), link, buffer, routes, stopped);
+    timeout(Duration::from_secs(5), clearing)
+        .await
+        .expect("it ends once all is cleared");
+    drop(connection);
+    let messages = raw(&mut sent).await;
+    let expected: BTreeSet<_> = published.iter().map(String::as_str).collect();
+    assert_eq!(cleared(&messages), expected);
+    assert_eq!(
+        setup.buffer.partners_with_topics().unwrap(),
+        Vec::<String>::new()
+    );
 }

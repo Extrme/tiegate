@@ -1142,7 +1142,10 @@ name = "gw-core"
 version = "0.1.0"
 dependencies = [
  "csv",
+ "libc",
  "proptest",
+ "serde",
+ "serde_json",
  "tase2-ber",
  "tase2-client",
  "tase2-mms",
@@ -1168,6 +1171,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 

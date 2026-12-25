@@ -29,6 +29,7 @@ a partner), the service `tiegate` and the user `tiegate` it runs as.
 | `/etc/tiegate/gateway.toml` | The configuration | You |
 | `/etc/tiegate/` | The point list, certificates and keys it names | You |
 | `/var/lib/tiegate/` | MQTT buffer, captures, OPC UA certificates | The gateway |
+| `/var/lib/tiegate-exchange/` | Requests to take over the configuration, and the answers | The gateway and `gatewayd reload` |
 | `/usr/share/tiegate/` | Example configuration and point list, SBOMs | The package |
 
 Start from the examples. Every key is explained in the example configuration.
@@ -319,8 +320,41 @@ mv gateway.pem.new gateway.pem && mv gateway.key.new gateway.key
 ```sh
 systemctl status tiegate            # running?
 journalctl -u tiegate --since today # what happened
+sudo gatewayd reload                # take over changed files
 sudo systemctl restart tiegate
 ```
+
+### Change the configuration while the gateway runs
+
+Edit the files and run `sudo gatewayd reload`. The files are checked as
+`gatewayd check` does it; with any problem nothing is changed, and the problems
+are printed. Else only what differs from what runs is set up anew, and the
+command says what that was. It ends with status 0 when the gateway runs the
+files as they are.
+
+| Changed | What happens |
+|---|---|
+| Points of a partner added or removed, or the type of one | That partner is disconnected and connects again: its values read as not connected until it has synchronised, and what changes there meanwhile is seen only as the latest value |
+| A partner added or removed | Only this session starts or ends. What waited for the broker of a removed partner is dropped, and the log says how much |
+| Settings of a partner | Only this partner connects again |
+| `opcua`, `mqtt`, `opcua_name`, `mqtt_topic` of points | Nodes and topics follow; nothing connects again. What the broker retains on a topic no longer used is cleared |
+| `[mqtt]`, but for `buffer` and `buffer_limit_mb` | Only the connection to the broker is made anew; the buffer stays |
+| `buffer` | What waits in the old file is not sent |
+| `[opcua]` | The OPC UA server restarts; its clients have to connect again |
+| `[capture]` | Every partner connects again |
+| `[metrics]`, `[clock]`, `state_changes`, `buffer_limit_mb` | Taken over; nothing connects again |
+
+Other partners keep their connections, and subscriptions to OPC UA nodes that
+stay keep working. A reload does not release a locked partner (section 6).
+
+The reload looks at the two files only. Where a file they name has changed under
+the same name, restart instead: the certificates and key of `[mqtt]`, and the
+certificates in `users`. TASE.2 certificates are taken without either (section
+7).
+
+The command replaces nothing by itself. Who is in the group `tiegate-config` may
+run it without `sudo`, if they can also edit the files. Write a file under
+another name and rename it where somebody may reload while you write.
 
 A configuration that `gatewayd check` rejects ends the service with status 78,
 and it is not started again until you start it. After any other failure it is
@@ -345,6 +379,7 @@ With `[metrics]`, `http://127.0.0.1:9464/metrics` has among others:
 | `tiegate_certificate_validity_seconds`, `tiegate_output_certificate_validity_seconds` | Less than 30 days |
 | `tiegate_partner_time_implausible`, `tiegate_clock_off` | 1 |
 | `tiegate_clock_unanswered_total`, `tiegate_clock_answer_age_seconds` | Growing |
+| `tiegate_reload_failed` | 1: a configuration that passed the check could not be applied. `tiegate_reloads_total` counts all requests by `outcome` |
 
 **Captures.** With `[capture]`, the latest messages of a partner are written as
 PCAP files into `/var/lib/tiegate/captures` when something goes wrong, and on
@@ -414,6 +449,19 @@ they are about to end: watch the metric.
 | `the connection task failed` | A fault in one connection | It is made anew. Report it with the log |
 | `the session did not stop in time`, `the session did not end in time`, `asked again: ending at once` | Ending took too long or was forced | Nothing |
 
+### Reload
+
+| Log message | Cause | What to do |
+|---|---|---|
+| `the configuration was not taken; nothing was changed` | The files have problems, named in the lines before it | Put them right and reload |
+| `the files were changed in between; nothing was taken over` | Somebody else wrote the files while they were being applied | Look at the files and apply again |
+| `the configuration could not be applied; the old one runs on` | It passed the check, but for example a port is taken. Partners whose settings changed may have connected again. Where the reason says `it could not be started again`, the OPC UA server or the metrics are off until a reload succeeds: a file the old configuration names is gone, say | Put the reason right and reload. `tiegate_reload_failed` is 1 until a reload succeeds or finds nothing to change |
+| `the partner is gone: what waited for the broker is dropped` | A partner was taken out while the broker had not taken all of it; `records` says how much | Nothing, if it was meant |
+| `the broker refuses to have a topic cleared` | Its access rules no longer cover a topic of a partner that is gone | Allow it until the log is quiet, or remove the retained message at the broker |
+| `the configuration could not be applied` | Neither the new nor the old configuration could be set up | The service ends and starts again with the files as they are. Check them |
+| `the exchange folder cannot be written`, `requests cannot be read from`, `a request was not answered`, `what runs is not noted in the exchange folder` | Rights or disk | `ls -ld /var/lib/tiegate-exchange`: `root tiegate-config`, mode 2770 |
+| `what is retained for old partners is not cleared`, `clearing what the broker retains has failed` | The buffer cannot be read | Outputs, below. Old retained messages may stay at the broker |
+
 ### Captures and start
 
 | Log message | Cause | What to do |
@@ -442,7 +490,9 @@ This is on purpose: the table ID says which agreement applies.
 1. Read the log: it names what was found. State `LOCKED` is in the status.
 2. Find out with the partner which is right.
 3. If ours is wrong, correct `gateway.toml`, check it and restart:
-   `sudo -u tiegate gatewayd check --config /etc/tiegate/gateway.toml && sudo systemctl restart tiegate`
+   `sudo -u tiegate gatewayd check --config /etc/tiegate/gateway.toml && sudo systemctl restart tiegate`.
+   A reload is not enough: it keeps the partner locked, also under another name at
+   the same address, and when it was taken out and is put back.
 4. If theirs was wrong and is corrected now, release without a restart:
    `sudo systemctl kill -s HUP tiegate`
 
@@ -562,5 +612,6 @@ Partners are connected again by themselves. To go back, install the older packag
 with `sudo apt install --allow-downgrades ./tiegate_<old>_<arch>.deb`.
 
 **Remove:** `sudo apt remove tiegate`, or `apt purge`, keeps `/etc/tiegate`,
-`/var/lib/tiegate` and the user. Captures there hold partner data and are no
-longer removed by age. To take a host out of use, remove the two folders by hand.
+`/var/lib/tiegate`, `/var/lib/tiegate-exchange` and the user. Captures there hold
+partner data and are no longer removed by age. To take a host out of use, remove
+the three folders by hand.

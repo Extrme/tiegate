@@ -10,7 +10,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=exec
-ExecStart=/usr/bin/gatewayd run --config /etc/tiegate/gateway.toml
+ExecStart=/usr/bin/gatewayd run --config /etc/tiegate/gateway.toml --exchange /var/lib/tiegate-exchange
 User=tiegate
 Group=tiegate
 Restart=on-failure
@@ -23,12 +23,13 @@ RestartPreventExitStatus=78
 TimeoutStopSec=120
 
 # The buffer, the captures and the certificate store of OPC UA are kept in
-# /var/lib/tiegate: relative paths for them are below it. Everything else is
-# read-only.
+# /var/lib/tiegate: relative paths for them are below it. Beside it only the
+# folder for requests can be written; everything else is read-only.
 StateDirectory=tiegate
 StateDirectoryMode=0700
 UMask=0077
 ProtectSystem=strict
+ReadWritePaths=-/var/lib/tiegate-exchange
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

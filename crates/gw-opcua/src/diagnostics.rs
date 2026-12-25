@@ -14,7 +14,7 @@ use crate::nodes::{escape, variable};
 use crate::values::{data_value, date_time};
 
 /// The folder of a partner's status, below its own folder.
-const FOLDER: &str = "%status";
+pub(crate) const FOLDER: &str = "%status";
 
 /// Each node of a partner's status: its name, type and what it holds. Empty for
 /// what is not known yet.
@@ -91,6 +91,16 @@ pub(crate) fn add(space: &mut AddressSpace, index: u16, partner: &str) {
         let id = node(index, partner, name);
         space.add_variables(vec![variable(&id, name, data_type)], &folder);
     }
+}
+
+/// Takes the nodes of `partner`'s status out of `space`, and its folder if it
+/// holds nothing else.
+pub(crate) fn remove(space: &mut AddressSpace, index: u16, partner: &str) {
+    for (name, _, _) in fields(&Status::default()) {
+        space.delete(&node(index, partner, name), true);
+    }
+    let folder = NodeId::new(index, format!("{}/{FOLDER}", escape(partner)));
+    space.delete(&folder, true);
 }
 
 /// Writes what differs between `before` and `after`, or everything without a

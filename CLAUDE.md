@@ -71,7 +71,7 @@ Partner control centre / tase2-sim (tests only)
 | `tase2-sim` | Simulated partner with fault injection, tests only |
 | `gw-core` | The only crate that connects TASE.2, OPC UA and MQTT, which don't know each other |
 | `gw-opcua`, `gw-mqtt` | Outputs. Third-party crates (`async-opcua`, `rumqttc-next`) stay behind our own layer or trait so they can be replaced |
-| `gatewayd` | The binary. `gatewayd check` validates the configuration without connecting |
+| `gatewayd` | The binary. `gatewayd check` validates the configuration without connecting; `gatewayd reload` has the running one take over its files |
 
 Configuration is TOML (connections, partner profiles) plus CSV (point list).
 

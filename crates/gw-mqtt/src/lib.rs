@@ -15,5 +15,5 @@ pub use gw_core::topic;
 pub use buffer::{Buffer, BufferError, Discarded, Kind, Record, Stored};
 pub use encoding::{Encoding, Json, Message};
 pub use link::{Closed, Delivery, Error, Link, Receipt, Rumqtt, Settings};
-pub use publisher::{Options, Publisher};
+pub use publisher::{Options, Publisher, retire};
 pub use routes::Routes;

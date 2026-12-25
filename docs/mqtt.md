@@ -23,7 +23,8 @@ topic holds no `+` or `#`, has no empty level and does not begin with `$`.
 
 - MQTT 5 over TLS; the gateway shows a client certificate and takes the
   broker's only if the configured authority signed it and it is for the host
-  name given. Certificates are read when the gateway starts.
+  name given. Certificates are read when the gateway starts, and when a reload
+  changes the settings of `[mqtt]`.
 - Every message has QoS 1. The status and the current values are retained, so
   a new subscriber gets the latest value of every point at once.
 - One connection for each partner, with the client identifier
@@ -125,9 +126,16 @@ topic write tase2/v1/#
 
 `src`, `tq`, `nv` and `rx` are `null` while no value has arrived. Such a
 message takes the place of what a broker still holds from an earlier run of the
-gateway. The gateway does not clear the topics of a point that has been taken
-out of the point list, switched off for MQTT or given another topic: the last
-message stays at the broker until someone removes it there.
+gateway.
+
+Where a point has been taken out of the point list, switched off for MQTT or
+given another topic, or a partner has been taken out of the configuration, the
+gateway clears the topic it no longer uses: it publishes an empty retained
+message there, with which a broker forgets what it holds. A subscriber that is
+connected gets that empty message too. The buffer notes which topics hold a
+message, so this is also done after a restart; with a new buffer file, or after
+a move to another broker, what an older one holds stays until someone removes it
+there.
 
 ## Connection
 

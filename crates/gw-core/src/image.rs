@@ -2,6 +2,7 @@
 //! follow it. Both outputs read from here.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -77,7 +78,7 @@ struct Queue {
     skip: Mutex<HashSet<PointId>>,
     waiting: Mutex<Waiting>,
     ready: Notify,
-    limit: usize,
+    limit: AtomicUsize,
 }
 
 /// The waiting changes in the order they happened; a value that replaces one
@@ -306,8 +307,9 @@ impl Inner {
                 return false;
             };
             let mut waiting = lock(&queue.waiting);
+            let limit = queue.limit.load(Ordering::Relaxed);
             for state in states.iter().filter(|state| queue.follows(&state.point)) {
-                waiting.push(state, queue.limit);
+                waiting.push(state, limit);
             }
             let lost = waiting.alarm();
             drop(waiting);
@@ -323,8 +325,8 @@ impl Inner {
 }
 
 impl ProcessImage {
-    /// An image of the points given. Others are not taken in later, so its
-    /// size is settled here.
+    /// An image of the points given. Others are taken in only by
+    /// [`add`](Self::add), when the configuration is read anew.
     pub fn new(points: impl IntoIterator<Item = PointId>) -> Arc<Self> {
         let since = Timestamp::now();
         let points = points
@@ -346,6 +348,74 @@ impl ProcessImage {
                 subscribers: Vec::new(),
             }),
         })
+    }
+
+    /// Takes in points that a reload has added. Those of a partner whose
+    /// connection is lost read as such, the others as waiting.
+    pub fn add(&self, points: impl IntoIterator<Item = PointId>) {
+        let points: Vec<_> = points.into_iter().collect();
+        let since = Timestamp::now();
+        let mut inner = lock(&self.inner);
+        let Inner {
+            points: held, down, ..
+        } = &mut *inner;
+        let mut added = Vec::new();
+        for point in points {
+            if held.contains_key(&point) {
+                continue;
+            }
+            let availability = match down.contains(point.partner()) {
+                true => Availability::Disconnected,
+                false => Availability::Waiting,
+            };
+            let state = PointState {
+                point: point.clone(),
+                availability,
+                since,
+                last: None,
+            };
+            held.insert(point, state.clone());
+            added.push(state);
+        }
+        let alarms = inner.publish(&added);
+        drop(inner);
+        alarms.into_iter().for_each(Alarm::log);
+    }
+
+    /// Lets go of points that a reload has removed. What of them waits for a
+    /// subscriber still reaches it.
+    pub fn remove(&self, points: &[PointId]) {
+        let mut inner = lock(&self.inner);
+        for point in points {
+            inner.points.remove(point);
+        }
+    }
+
+    /// Tells the output `name` once more how `points` stand, in order with
+    /// what happens: for points it has newly taken on.
+    pub fn refresh(&self, name: &str, points: &[PointId]) {
+        let inner = lock(&self.inner);
+        for queue in inner.subscribers.iter().filter_map(Weak::upgrade) {
+            if queue.name != name {
+                continue;
+            }
+            let limit = queue.limit.load(Ordering::Relaxed);
+            let mut waiting = lock(&queue.waiting);
+            let states = points.iter().filter_map(|point| inner.points.get(point));
+            for state in states.filter(|state| queue.follows(&state.point)) {
+                waiting.push(state, limit);
+            }
+            drop(waiting);
+            queue.ready.notify_one();
+        }
+    }
+
+    /// Sets the limit of every subscription there is.
+    pub fn set_limit(&self, limit: usize) {
+        let inner = lock(&self.inner);
+        for queue in inner.subscribers.iter().filter_map(Weak::upgrade) {
+            queue.limit.store(limit, Ordering::Relaxed);
+        }
     }
 
     /// Takes in values in one step: who reads the image, or follows it, finds
@@ -521,7 +591,7 @@ impl ProcessImage {
             skip: Mutex::new(skip),
             waiting: Mutex::default(),
             ready: Notify::new(),
-            limit,
+            limit: AtomicUsize::new(limit),
         });
         let mut waiting = lock(&queue.waiting);
         let states = inner.points.values();
@@ -559,7 +629,28 @@ pub struct Subscription {
     queue: Arc<Queue>,
 }
 
+/// Changes which points a [`Subscription`] does not follow, while somebody
+/// else reads it.
+#[derive(Debug, Clone)]
+pub struct Filter {
+    queue: Arc<Queue>,
+}
+
+impl Filter {
+    /// The points not to follow from now on. What of them waits already is
+    /// still delivered.
+    pub fn skip(&self, points: HashSet<PointId>) {
+        *lock(&self.queue.skip) = points;
+    }
+}
+
 impl Subscription {
+    pub fn filter(&self) -> Filter {
+        Filter {
+            queue: Arc::clone(&self.queue),
+        }
+    }
+
     /// Whether a state of `point` waits to be read.
     pub fn waits_for(&self, point: &PointId) -> bool {
         lock(&self.queue.waiting).points.contains_key(point)

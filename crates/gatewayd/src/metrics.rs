@@ -7,7 +7,7 @@ use std::convert::Infallible;
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use gw_core::clock::Own;
@@ -68,6 +68,39 @@ pub(crate) struct Sources {
     pub(crate) certificates: Vec<Certificate>,
     /// What is known of our own clock, where it is checked.
     pub(crate) clock: Option<watch::Receiver<Own>>,
+    pub(crate) reloads: Arc<Reloads>,
+}
+
+/// What has come of the requests to take another configuration.
+#[derive(Default)]
+pub(crate) struct Reloads {
+    applied: AtomicU64,
+    refused: AtomicU64,
+    failed: AtomicU64,
+    /// The last one that could have been applied was not.
+    failing: AtomicBool,
+}
+
+impl Reloads {
+    pub(crate) fn applied(&self) {
+        self.applied.fetch_add(1, Ordering::Relaxed);
+        self.failing.store(false, Ordering::Relaxed);
+    }
+
+    /// Nothing differs from what runs: whatever failed is not asked for any
+    /// more.
+    pub(crate) fn settled(&self) {
+        self.failing.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn refused(&self) {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn failed(&self) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+        self.failing.store(true, Ordering::Relaxed);
+    }
 }
 
 /// What has to be read from disk, which may take as long as a disk takes.
@@ -396,8 +429,32 @@ fn page(sources: &Sources, disk: Option<&Disk>) -> String {
         .chain(merged(sources))
         .chain(buffer(sources, disk))
         .chain(clocks(sources))
-        .chain([certificates(sources), outputs(sources, disk)]);
+        .chain([certificates(sources), outputs(sources, disk)])
+        .chain(reloads(&sources.reloads));
     families.map(|family| family.text).collect()
+}
+
+/// What has come of taking other configurations.
+fn reloads(counted: &Reloads) -> [Family; 2] {
+    let mut total = Family::new(
+        "tiegate_reloads_total",
+        "counter",
+        "Requests to take over another configuration, by what came of them",
+    );
+    for (outcome, count) in [
+        ("applied", &counted.applied),
+        ("refused", &counted.refused),
+        ("failed", &counted.failed),
+    ] {
+        total.add(&[("outcome", outcome)], count.load(Ordering::Relaxed));
+    }
+    let mut failing = Family::new(
+        "tiegate_reload_failed",
+        "gauge",
+        "1 after a configuration that passed the check could not be applied: an alarm",
+    );
+    failing.add(&[], u8::from(counted.failing.load(Ordering::Relaxed)));
+    [total, failing]
 }
 
 /// What is on disk, unless the disk takes too long. There is one reader at a
@@ -445,8 +502,7 @@ async fn answer(
 
 /// Answers whoever asks, until dropped. More than [`CALLERS`] at once are
 /// hung up on.
-pub(crate) async fn serve(listener: TcpListener, sources: Sources) {
-    let sources = Arc::new(sources);
+pub(crate) async fn serve(listener: TcpListener, told: watch::Receiver<Arc<Sources>>) {
     let room = Arc::new(Semaphore::new(CALLERS));
     let turn = Arc::new(Semaphore::new(1));
     loop {
@@ -458,7 +514,7 @@ pub(crate) async fn serve(listener: TcpListener, sources: Sources) {
         let Ok(place) = Arc::clone(&room).try_acquire_owned() else {
             continue;
         };
-        let (sources, turn) = (Arc::clone(&sources), Arc::clone(&turn));
+        let (sources, turn) = (Arc::clone(&told.borrow()), Arc::clone(&turn));
         tokio::spawn(async move {
             let service =
                 service_fn(move |request| answer(Arc::clone(&sources), Arc::clone(&turn), request));
@@ -493,6 +549,7 @@ mod tests {
             outputs: Vec::new(),
             certificates: Vec::new(),
             clock: None,
+            reloads: Arc::default(),
         });
         let turn = Arc::new(Semaphore::new(1));
         let hanging = Arc::clone(&turn).acquire_owned().await.unwrap();

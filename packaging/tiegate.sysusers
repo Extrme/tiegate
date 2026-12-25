@@ -1,1 +1,4 @@
 u tiegate - "TieGate gateway" /var/lib/tiegate
+# Who is in this group may have the running gateway take another configuration.
+g tiegate-config -
+m tiegate tiegate-config

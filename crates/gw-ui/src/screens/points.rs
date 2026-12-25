@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::form;
-use crate::list::{Bulk, Comparison, Filter, Key, List, TYPES};
-use crate::pages::{Viewer, escape};
+use crate::list::{Bulk, Comparison, Filter, Key, List, TYPES, WHOLE_SERVER};
+use crate::pages::{self, Viewer, escape};
+use crate::screens::digest;
 
 /// The most points one page shows, and the most that can be ticked on it.
 pub const PAGE: usize = 1000;
@@ -84,9 +85,11 @@ fn filter_fields(filter: &Filter) -> [(&'static str, &str); 6] {
 
 /// The list screen as it is filtered, at `page`.
 pub fn address(filter: &Filter, page: usize) -> String {
-    let page = page.to_string();
-    let fields = filter_fields(filter).into_iter().chain([("page", &*page)]);
-    let query = form::encode(fields.filter(|(_, value)| !value.is_empty() && *value != "0"));
+    let number = page.to_string();
+    let fields = filter_fields(filter).into_iter();
+    let fields = fields.filter(|(_, value)| !value.is_empty());
+    let number = (page > 0).then_some(("page", &*number));
+    let query = form::encode(fields.chain(number));
     match query.is_empty() {
         true => "/points".to_owned(),
         false => format!("/points?{query}"),
@@ -100,7 +103,8 @@ fn filters(out: &mut String, shown: &Shown) {
     let mut partners = vec![("", "any")];
     partners.extend(shown.partners.iter().map(|name| (&**name, &**name)));
     select(out, "Partner", "partner", &filter.partner, &partners);
-    input(out, "Domain", "domain", &filter.domain);
+    let domain = format!("Domain ({WHOLE_SERVER} for the whole server)");
+    input(out, &domain, "domain", &filter.domain);
     let mut kinds = vec![("", "any")];
     kinds.extend(TYPES.map(|kind| (kind, kind)));
     select(out, "Type", "kind", &filter.kind, &kinds);
@@ -250,6 +254,8 @@ pub fn list(shown: &Shown, viewer: &Viewer) -> String {
         hidden(&mut out, name, value);
     }
     hidden(&mut out, "page", &shown.page.to_string());
+    // What "all that match" means, so that it cannot come to mean other points.
+    hidden(&mut out, "matched", &digest(shown.rows));
     out.push_str("<div class=\"bulk\">");
     let actions: Vec<_> = Bulk::ALL
         .iter()
@@ -305,8 +311,8 @@ pub fn confirm(
     viewer: &Viewer,
 ) -> String {
     let mut out = format!(
-        "<p class=\"warning\">{} topic(s) will no longer be published: whoever subscribes to \
-         them gets nothing more there.</p>\n<ul>\n",
+        "<p class=\"warning\">{} topic(s) will stop, or carry another point: whoever \
+         subscribes to them no longer gets what they got.</p>\n<ul>\n",
         lost.len()
     );
     for topic in lost.iter().take(NAMED) {
@@ -355,6 +361,7 @@ pub fn compared(
     imported: &List,
     found: &Comparison,
     csv: &str,
+    refused: &[String],
     version: &str,
     viewer: &Viewer,
 ) -> String {
@@ -364,6 +371,26 @@ pub fn compared(
         found.same,
         found.differing.len()
     );
+    if !found.repeated.is_empty() {
+        let _ = writeln!(
+            out,
+            "<p class=\"warning\">{} row(s) repeat a point that comes earlier in the file and \
+             are ignored:</p>",
+            found.repeated.len()
+        );
+        let repeated = found.repeated.iter().take(NAMED).map(|&row| {
+            let (partner, domain, name) = imported.key(row);
+            format!("{partner} {domain} {name}")
+        });
+        out.push_str(&pages::list("warning", &repeated.collect::<Vec<_>>()));
+    }
+    if !refused.is_empty() {
+        out.push_str(
+            "<p class=\"error\">The gateway would refuse these. With one of them among what is \
+             taken, nothing is added:</p>\n",
+        );
+        out.push_str(&pages::list("error", refused));
+    }
     form_to(&mut out, "/points/import/apply", version, viewer);
     hidden(&mut out, "csv", csv);
     if !found.differing.is_empty() {
@@ -415,6 +442,7 @@ pub fn compared(
 pub fn names(
     partner: &str,
     offered: &[(String, String)],
+    left_out: usize,
     search: &str,
     version: &str,
     viewer: &Viewer,
@@ -428,9 +456,17 @@ pub fn names(
     input(&mut out, "Search", "search", search);
     out.push_str("<button>Filter</button>\n</form>\n");
     let _ = writeln!(out, "<p>{} name(s)</p>", offered.len());
+    if left_out > 0 {
+        let _ = writeln!(
+            out,
+            "<p class=\"warning\">{left_out} more cannot be points and are left out: a name is \
+             up to 255 printable ASCII characters without spaces.</p>"
+        );
+    }
     form_to(&mut out, "/points/names", version, viewer);
     hidden(&mut out, "partner", partner);
     hidden(&mut out, "search", search);
+    hidden(&mut out, "offered", &digest(offered));
     out.push_str("<div class=\"bulk\">");
     let kinds = TYPES.map(|kind| (kind, kind));
     select(&mut out, "Add as type", "kind", "real", &kinds);
@@ -455,4 +491,19 @@ pub fn names(
         let _ = writeln!(out, "<p>Only the first {OFFERED} are shown: search.</p>");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_for_a_nought_stays_in_the_address() {
+        let filter = Filter {
+            search: "0".to_owned(),
+            ..Filter::default()
+        };
+        assert_eq!(address(&filter, 0), "/points?search=0");
+        assert_eq!(address(&filter, 1), "/points?search=0&page=1");
+    }
 }

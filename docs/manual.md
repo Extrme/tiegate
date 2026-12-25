@@ -734,15 +734,18 @@ filter by partner, domain, type and output. A page shows 1000 points. A change
 under "Change" applies to the ticked points or to all that match the filter, and
 the name of a point leads to its own form.
 
-A change that means a topic is no longer published (another name or topic, MQTT
-off, a point removed) is shown with the topics and asked about first:
-subscribers get nothing more there.
+A change after which a topic stops, or carries another point (another name or
+topic, MQTT off, a point removed), is shown with the topics and asked about
+first. A change that would give the gateway a point list it refuses (an unknown
+partner or type, a topic used twice and the like) is not taken, and the points
+are named.
 
 Points are added one at a time, or:
 
 - **From a CSV file** with the columns of the point list. You are shown which
   points are new and which differ from those in the list, and choose what to take
-  from the file. Nothing is removed.
+  from the file. Nothing is removed. The file is UTF-8; of a point that is in it
+  twice the first row counts.
 - **From the names of a partner**, which the gateway reads each time it connects.
   The UI opens no connection of its own. For a new partner, set it up, write,
   have the gateway take the files over, and add the points once it is connected.

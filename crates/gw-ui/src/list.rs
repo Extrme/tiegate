@@ -157,18 +157,30 @@ impl List {
         )))
     }
 
-    /// The topics subscribers would no longer get anything on, if this list
-    /// gave way to `new`, sorted.
+    /// The point of `row` with the topic it is published under.
+    fn published(&self, row: usize) -> Option<(Key, String)> {
+        Some((self.key(row), self.topic(row)?))
+    }
+
+    /// The topics on which subscribers would no longer get the point they get
+    /// now, if this list gave way to `new`, sorted: nothing more, or another
+    /// point.
     pub fn lost_topics(&self, new: &List) -> Vec<String> {
-        let kept: HashSet<String> = (0..new.len()).filter_map(|row| new.topic(row)).collect();
+        let kept: HashSet<(Key, String)> = (0..new.len())
+            .filter_map(|row| new.published(row))
+            .collect();
         let mut lost: Vec<String> = (0..self.len())
-            .filter_map(|row| self.topic(row))
-            .filter(|topic| !kept.contains(topic))
+            .filter_map(|row| self.published(row))
+            .filter(|published| !kept.contains(published))
+            .map(|(_, topic)| topic)
             .collect();
         lost.sort();
         lost
     }
 }
+
+/// What the domain filter takes for the points without one.
+pub const WHOLE_SERVER: &str = "-";
 
 /// Which points a screen shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -211,15 +223,23 @@ impl Filter {
                     "no-mqtt" => list.get(row, "mqtt") == "no",
                     _ => true,
                 };
+                let domain = match self.domain.as_str() {
+                    WHOLE_SERVER => list.get(row, "domain").is_empty(),
+                    wanted => fits(wanted, list.get(row, "domain")),
+                };
+                let holds = |text: &str| text.to_lowercase().contains(&search);
                 output
+                    && domain
                     && fits(&self.partner, list.get(row, "partner"))
-                    && fits(&self.domain, list.get(row, "domain"))
                     && fits(&self.kind, list.get(row, "type"))
                     && (!self.lacking || lacking.contains(&list.key(row)))
                     && (search.is_empty()
-                        || ["name", "domain", "opcua_name", "mqtt_topic"]
+                        || ["name", "domain", "opcua_name"]
                             .iter()
-                            .any(|column| list.get(row, column).to_lowercase().contains(&search)))
+                            .any(|column| holds(list.get(row, column)))
+                        // As the table shows it, also where it is made from
+                        // the names.
+                        || list.topic(row).is_some_and(|topic| holds(&topic)))
             })
             .collect()
     }
@@ -280,6 +300,8 @@ pub struct Comparison {
     pub new: Vec<usize>,
     /// Rows that say the same as what is there.
     pub same: usize,
+    /// Rows of the imported list with a point that came before in it.
+    pub repeated: Vec<usize>,
     /// Rows of the list and of the imported one that differ, with the columns
     /// that do.
     pub differing: Vec<(usize, usize, Vec<&'static str>)>,
@@ -295,6 +317,7 @@ pub fn compare(list: &List, imported: &List) -> Comparison {
         let key = imported.key(row);
         // Of a point that comes twice the first counts.
         if !seen.insert(key.clone()) {
+            found.repeated.push(row);
             continue;
         }
         let Some(&old) = there.get(&key) else {
@@ -411,6 +434,30 @@ south,,breaker,state,
         let mut new = list.clone();
         new.set(1, "name", "other");
         assert!(list.lost_topics(&new).is_empty(), "it was not published");
+
+        // Two points that swap their topics keep both, and not their own.
+        let mut before = list.clone();
+        before.set(0, "mqtt_topic", "site/a");
+        before.set(2, "mqtt_topic", "site/b");
+        let mut new = before.clone();
+        new.set(0, "mqtt_topic", "site/b");
+        new.set(2, "mqtt_topic", "site/a");
+        assert_eq!(before.lost_topics(&new), ["site/a", "site/b"]);
+    }
+
+    #[test]
+    fn a_search_finds_a_topic_as_it_is_shown() {
+        let list = List::parse(LIST).unwrap();
+        let found = |search: &str, domain: &str| {
+            let filter = Filter {
+                search: search.to_owned(),
+                domain: domain.to_owned(),
+                ..Filter::default()
+            };
+            filter.rows(&list, &HashSet::new())
+        };
+        assert_eq!(found("v1/north", ""), [0]);
+        assert_eq!(found("", WHOLE_SERVER), [2]);
     }
 
     #[test]

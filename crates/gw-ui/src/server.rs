@@ -369,7 +369,12 @@ async fn route(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer {
             _ => not_found(&user),
         };
     }
-    let Some(body) = body(request, LARGEST).await else {
+    // Only an editor has anything long to send, a point list.
+    let largest = match user.role {
+        Role::Editor => LARGEST,
+        Role::Viewer => LARGEST_SIGN_IN,
+    };
+    let Some(body) = body(request, largest).await else {
         let viewer = user.viewer();
         return refused(StatusCode::PAYLOAD_TOO_LARGE, Some(&viewer), "Too much.");
     };

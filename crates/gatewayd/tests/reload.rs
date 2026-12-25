@@ -448,21 +448,30 @@ async fn names_are_listed_before_there_are_points() {
     setup.write(&[("north", "a"), ("south", "b")]);
     let (north, south) = (setup.simulator("north"), setup.simulator("south"));
     north.listen(&setup.north.to_string()).await.unwrap();
-    south.listen(&setup.south.to_string()).await.unwrap();
     setup.write(&[]);
-    let _gateway = start(&setup);
     let exchange = Exchange::new(setup.folder.join("exchange"));
-    let listed = |partner: &str, name: &str| {
-        let wanted = (DOMAIN.to_owned(), name.to_owned());
+    // What was listed before a start is not forgotten by it.
+    std::fs::write(
+        setup.folder.join("exchange/names.json"),
+        r#"[{"partner":"south","offered":[["OLD","kept"]],"missing":[]},
+            {"partner":"gone","offered":[["OLD","dropped"]],"missing":[]}]"#,
+    )
+    .unwrap();
+    let _gateway = start(&setup);
+    let listed = |partner: &str, domain: &str, name: &str| {
+        let wanted = (domain.to_owned(), name.to_owned());
         let names = exchange.names();
         names
             .iter()
             .any(|each| each.partner == partner && each.offered.contains(&wanted))
     };
-    until("the names are listed", || {
-        listed("north", "a") && listed("south", "b")
-    })
-    .await;
+    until("north is listed", || listed("north", DOMAIN, "a")).await;
+    // South cannot be reached yet, and a partner of another time is not
+    // carried along.
+    assert!(listed("south", "OLD", "kept"), "{:?}", exchange.names());
+    assert!(!listed("gone", "OLD", "dropped"), "{:?}", exchange.names());
+    south.listen(&setup.south.to_string()).await.unwrap();
+    until("south is listed", || listed("south", DOMAIN, "b")).await;
 
     // The connection stays, and reads a point once it is configured.
     sleep(Duration::from_secs(3)).await;

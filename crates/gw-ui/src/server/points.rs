@@ -2,7 +2,9 @@
 //! everything else: see the module above.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
+use gw_core::config::Texts;
 use gw_core::exchange::{Exchange, Files, PartnerNames};
 use hyper::StatusCode;
 
@@ -14,6 +16,8 @@ use crate::pages;
 use crate::screens;
 use crate::screens::points::{self as screen, PAGE};
 
+/// The most problems of points one page names.
+const PROBLEMS: usize = 20;
 const OUT_OF_DATE: &str = "The page was out of date. Go back, reload it and try again.";
 
 /// What the screens work on: the configuration and the list as the user sees
@@ -56,13 +60,30 @@ impl State {
         })
     }
 
-    /// The points of the list the partners do not have.
+    /// The points of the list the partners do not have: those the gateway
+    /// found missing, and those added since that a partner does not list.
     fn lacking(&self) -> HashSet<Key> {
-        let each = self.names.iter().flat_map(|names| {
+        let mut lacking = HashSet::new();
+        for names in &self.names {
+            let key = |domain: &str, name: &str| {
+                (names.partner.clone(), domain.to_owned(), name.to_owned())
+            };
             let missing = names.missing.iter();
-            missing.map(|(domain, name)| (names.partner.clone(), domain.clone(), name.clone()))
-        });
-        each.collect()
+            lacking.extend(missing.map(|(domain, name)| key(domain, name)));
+            let offered: HashSet<_> = names.offered.iter().collect();
+            // Only of a domain whose names are known can it be told.
+            let read: HashSet<&str> = names.offered.iter().map(|(d, _)| d.as_str()).collect();
+            for row in 0..self.list.len() {
+                let (partner, domain, name) = self.list.key(row);
+                if partner == names.partner
+                    && read.contains(domain.as_str())
+                    && !offered.contains(&(domain, name))
+                {
+                    lacking.insert(self.list.key(row));
+                }
+            }
+        }
+        lacking
     }
 
     /// Names the list a form is made from.
@@ -121,8 +142,8 @@ pub(super) fn get(
         ["names"] if user.edits() => {
             let partner = query.get("partner").map_or("", String::as_str);
             let search = query.get("search").map_or("", String::as_str);
-            let offered = offered(&state, partner, search);
-            let content = screen::names(partner, &offered, search, &version, &viewer);
+            let (offered, left_out) = offered(&state, partner, search);
+            let content = screen::names(partner, &offered, left_out, search, &version, &viewer);
             page(user, "Add points from names", &state.note, &content)
         }
         [row] => match row.parse() {
@@ -144,21 +165,78 @@ pub(super) fn get(
     }
 }
 
+/// Whether the gateway takes `name` for a part of a point. A partner can list
+/// whatever it likes.
+fn usable(name: &str) -> bool {
+    name.len() <= 255 && name.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// The names `partner` lists that are no points of the list yet and hold
-/// `search`.
-fn offered(state: &State, partner: &str, search: &str) -> Vec<(String, String)> {
+/// `search`, and how many more cannot be points.
+fn offered(state: &State, partner: &str, search: &str) -> (Vec<(String, String)>, usize) {
     let there = state.list.keys();
     let search = search.to_lowercase();
     let names = state.names.iter().find(|names| names.partner == partner);
-    names
+    let found = names
         .into_iter()
         .flat_map(|names| &names.offered)
         .filter(|(domain, name)| {
             let key = (partner.to_owned(), domain.clone(), name.clone());
             !there.contains_key(&key) && name.to_lowercase().contains(&search)
-        })
+        });
+    let (usable, not): (Vec<_>, Vec<_>) = found
         .cloned()
+        .partition(|(domain, name)| usable(domain) && !name.is_empty() && usable(name));
+    (usable, not.len())
+}
+
+/// What the gateway would say is wrong with the list `points` under `config`,
+/// each with the point it is about. The configuration's own problems are not
+/// among them.
+fn wrong(path: &Path, config: &str, points: &str) -> Vec<(Option<Key>, String)> {
+    let Ok(config) = edit::with_point_list(config, "points.csv") else {
+        return Vec::new();
+    };
+    let texts = Texts {
+        config,
+        points: Some(points.as_bytes().to_vec()),
+    };
+    let Err(problems) = gw_core::config::load_texts(path, &texts, None) else {
+        return Vec::new();
+    };
+    let list = List::parse(points).ok();
+    let of_list = problems.into_iter().filter(|problem| problem.file != path);
+    of_list
+        .map(|problem| {
+            // The header is line 1.
+            let row = problem.line.and_then(|line| line.checked_sub(2));
+            let row = row.and_then(|row| usize::try_from(row).ok());
+            let list = list.as_ref();
+            let key = row.and_then(|row| list.filter(|l| row < l.len()).map(|l| l.key(row)));
+            // Which other line it is about moves with every change.
+            let message = problem.message.split(" on line ").next();
+            (key, message.unwrap_or_default().to_owned())
+        })
         .collect()
+}
+
+/// The problems `new` would bring, said by point; none that are there already.
+fn refused_points(app: &App, state: &State, new: &List) -> Vec<String> {
+    let path = &app.settings.config;
+    let after = wrong(path, &state.files.config, &new.text());
+    if after.is_empty() {
+        return Vec::new();
+    }
+    let before = wrong(path, &state.files.config, &state.files.points);
+    let before: HashSet<_> = before.into_iter().collect();
+    let new = after
+        .into_iter()
+        .filter(|problem| !before.contains(problem));
+    let said = new.map(|(key, message)| match key {
+        Some((partner, domain, name)) => format!("{partner} {domain} {name}: {message}"),
+        None => message,
+    });
+    said.take(PROBLEMS).collect()
 }
 
 /// Puts `new` into the draft in place of the list of `state` and goes on to
@@ -174,6 +252,14 @@ fn keep(
 ) -> Answer {
     if *new == state.list {
         return redirect(on);
+    }
+    let mut refused = refused_points(app, &state, new);
+    if !refused.is_empty() {
+        refused.insert(
+            0,
+            "Nothing was changed: the gateway would refuse this.".to_owned(),
+        );
+        return not_done(user, StatusCode::UNPROCESSABLE_ENTITY, &refused);
     }
     let lost = state.list.lost_topics(new);
     if !lost.is_empty() && fields.get("confirm").map(String::as_str) != Some("yes") {
@@ -253,10 +339,14 @@ pub(super) fn post(
             };
             let filter = Filter::from(fields);
             let rows: HashSet<usize> = match field("apply") {
-                "matching" => filter
-                    .rows(&state.list, &state.lacking())
-                    .into_iter()
-                    .collect(),
+                "matching" => {
+                    let matching = filter.rows(&state.list, &state.lacking());
+                    // What a partner lacks can change under the page.
+                    if screens::digest(matching.as_slice()) != field("matched") {
+                        return complaint(user, StatusCode::CONFLICT, OUT_OF_DATE);
+                    }
+                    matching.into_iter().collect()
+                }
                 _ => fields
                     .keys()
                     .filter_map(|key| key.strip_prefix("p.")?.parse().ok())
@@ -279,14 +369,22 @@ pub(super) fn post(
                 Err(why) => complaint(user, StatusCode::UNPROCESSABLE_ENTITY, &why),
             }
         }
+        ["import"] | ["import", "apply"] if field("csv").contains('\u{fffd}') => {
+            let why = "The file is not UTF-8: save it as such and choose it again.";
+            complaint(user, StatusCode::UNPROCESSABLE_ENTITY, why)
+        }
         ["import"] => match List::parse(field("csv")) {
             Ok(imported) => {
                 let found = list::compare(&state.list, &imported);
+                let mut all = state.list.clone();
+                list::import(&mut all, &imported, |_| true);
+                let refused = refused_points(app, &state, &all);
                 let content = screen::compared(
                     &state.list,
                     &imported,
                     &found,
                     field("csv"),
+                    &refused,
                     &state.version(),
                     &user.viewer(),
                 );
@@ -312,13 +410,16 @@ pub(super) fn post(
                 return complaint(user, StatusCode::UNPROCESSABLE_ENTITY, why);
             }
             // Only what the partner lists, whatever the form says.
-            let offered = offered(&state, partner, field("search"));
+            let (offered, _) = offered(&state, partner, field("search"));
             let chosen: HashSet<(&str, &str)> = fields
                 .iter()
                 .filter(|(key, _)| key.starts_with("add."))
                 .filter_map(|(_, value)| value.split_once(' '))
                 .collect();
             let all = field("apply") == "all";
+            if all && screens::digest(offered.as_slice()) != field("offered") {
+                return complaint(user, StatusCode::CONFLICT, OUT_OF_DATE);
+            }
             for (domain, name) in &offered {
                 if all || chosen.contains(&(domain.as_str(), name.as_str())) {
                     let row = new.push();

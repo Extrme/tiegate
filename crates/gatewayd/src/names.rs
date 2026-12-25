@@ -33,6 +33,16 @@ impl Names {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// What was known before the gateway was started, until a partner is
+    /// checked again.
+    pub(crate) fn seed(&self, known: Vec<PartnerNames>) {
+        let mut held = self.held();
+        for names in known {
+            held.partners.entry(names.partner.clone()).or_insert(names);
+        }
+        held.version += 1;
+    }
+
     /// What a check of `partner` has found.
     pub(crate) fn note(&self, partner: &str, checked: &Checked) {
         let found = PartnerNames {

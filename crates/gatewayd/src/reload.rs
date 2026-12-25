@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gw_core::config::{self, Plan, Problem};
-use gw_core::exchange::{BEAT, Exchange, Files, Id, Outcome, RejectedList, Reply, Request};
+use gw_core::exchange::{
+    BEAT, Exchange, Files, Id, Outcome, PartnerNames, RejectedList, Reply, Request,
+};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval};
@@ -58,6 +60,8 @@ pub(crate) struct Desk {
     looked: Option<Instant>,
     /// Which state of the partners' names is in the folder.
     named: Option<u64>,
+    /// The names that were in the folder at the start.
+    kept: Option<Vec<PartnerNames>>,
 }
 
 impl Desk {
@@ -70,6 +74,7 @@ impl Desk {
         stopping: watch::Receiver<bool>,
     ) -> Self {
         let exchange = Exchange::new(folder);
+        let kept = Some(exchange.names());
         // Who asked before this start is not to think the answer is to now.
         for (id, _) in exchange.take_requests().unwrap_or_default() {
             let message = "the gateway was started anew; ask again";
@@ -100,6 +105,7 @@ impl Desk {
             rejected: None,
             looked: None,
             named: None,
+            kept,
         }
     }
 
@@ -116,6 +122,10 @@ impl Desk {
 
     /// Writes what the partners list to the folder when it has changed.
     fn list_names(&mut self, gateway: &Gateway) {
+        // Or a start would forget what an unreachable partner had listed.
+        if let Some(kept) = self.kept.take() {
+            gateway.names().seed(kept);
+        }
         let found = gateway
             .names()
             .newer(self.named, &gateway.config().partners);

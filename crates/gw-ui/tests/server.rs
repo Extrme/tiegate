@@ -619,7 +619,7 @@ async fn five_thousand_points_are_searched_and_changed_at_once() {
     assert!(
         asked
             .body
-            .contains("1000 topic(s) will no longer be published")
+            .contains("1000 topic(s) will stop, or carry another point")
     );
     assert!(
         !ui.get("/", Some(&cookie))
@@ -741,4 +741,102 @@ async fn a_changed_topic_is_asked_about() {
     // A form made before this change is not taken.
     let again = ui.post("/points/0", Some(&cookie), &encoded(&fields)).await;
     assert_eq!(again.status, 409, "{}", again.body);
+}
+
+#[tokio::test]
+async fn nothing_the_gateway_would_refuse_gets_into_the_list() {
+    let ui = ui("refused-points").await;
+    with_points(&ui, "partner,domain,name,type\nnorth,D,voltage,real\n");
+    let (cookie, _) = ui.sign_in("emil").await;
+    let page = ui.get("/points/import", Some(&cookie)).await;
+    let csv = "partner,domain,name,type,mqtt_topic\r\nnobody,D,x,real,\r\n\
+               north,D,y,float,\r\nnorth,D,z,real,a/#\r\nnorth,D,z,state,\r\n";
+    let mut fields = hidden_of(&page.body, "/points/import", &["csrf", "version"]);
+    fields.push(("csv".into(), csv.into()));
+    let shown = ui
+        .post("/points/import", Some(&cookie), &encoded(&fields))
+        .await;
+    for said in ["nobody D x:", "north D y:", "north D z:", "1 row(s) repeat"] {
+        assert!(shown.body.contains(said), "{said}: {}", shown.body);
+    }
+    let apply = form_of(&shown.body, "/points/import/apply");
+    let refused = ui
+        .post("/points/import/apply", Some(&cookie), &encoded(&apply))
+        .await;
+    assert_eq!(refused.status, 422, "{}", refused.body);
+    assert!(refused.body.contains("Nothing was changed"));
+    let typed = [("mqtt_topic", "a//b")];
+    let refused = ui.save(&cookie, "/points/0", "/points/0", &typed).await;
+    assert_eq!(refused.status, 422, "{}", refused.body);
+    assert!(
+        !ui.get("/", Some(&cookie))
+            .await
+            .body
+            .contains("not written")
+    );
+
+    fields.pop();
+    fields.push(("csv".into(), "partner,domain,name,type\n\u{fffd}".into()));
+    let refused = ui
+        .post("/points/import", Some(&cookie), &encoded(&fields))
+        .await;
+    assert!(refused.body.contains("not UTF-8"), "{}", refused.body);
+}
+
+#[tokio::test]
+async fn what_a_partner_lists_is_held_against_what_the_gateway_takes() {
+    let ui = ui("odd-names").await;
+    with_points(&ui, "partner,domain,name,type\nnorth,D,voltage,real\n");
+    let exchange = Exchange::new(ui.folder.join("exchange"));
+    let listed = |offered: &[&str]| {
+        let offered = offered.iter().map(|n| ("D".to_owned(), (*n).to_owned()));
+        let names = gw_core::exchange::PartnerNames {
+            partner: "north".to_owned(),
+            offered: offered.collect(),
+            missing: Vec::new(),
+        };
+        exchange.set_names(&[names]).unwrap();
+    };
+    listed(&["current", "Grün", " pad", "a b"]);
+    let (cookie, token) = ui.sign_in("emil").await;
+    // The point of the list is none the partner lists, though it was not
+    // found missing when the gateway last connected.
+    let page = ui.get("/points", Some(&cookie)).await;
+    assert!(page.body.contains("the partner does not have it"));
+
+    let page = ui.get("/points/names?partner=north", Some(&cookie)).await;
+    assert!(page.body.contains("1 name(s)") && page.body.contains("3 more cannot"));
+
+    // "All that match" means those of the page, or nothing.
+    let lacking = ui.get("/points?lacking=yes", Some(&cookie)).await;
+    let mut remove = hidden_of(
+        &lacking.body,
+        "/points/bulk",
+        &["csrf", "version", "lacking", "matched"],
+    );
+    remove.push(("action".into(), "remove".into()));
+    remove.push(("apply".into(), "matching".into()));
+    let saving = page
+        .body
+        .split("method=\"post\" action=\"/points/names\"")
+        .nth(1);
+    let saving = format!("action=\"saving\"{}", saving.unwrap());
+    let mut add = hidden_of(
+        &saving,
+        "saving",
+        &["csrf", "version", "partner", "offered"],
+    );
+    add.push(("kind".into(), "real".into()));
+    add.push(("apply".into(), "all".into()));
+    listed(&["voltage", "power"]);
+    for (path, fields) in [("/points/bulk", remove), ("/points/names", add)] {
+        let answer = ui.post(path, Some(&cookie), &encoded(&fields)).await;
+        assert_eq!(answer.status, 409, "{path}: {}", answer.body);
+    }
+
+    // A viewer has nothing long to send.
+    let (viewer, _) = ui.sign_in("vera").await;
+    let long = format!("csrf={token}&x={}", "a".repeat(32 * 1024));
+    let answer = ui.post("/points/bulk", Some(&viewer), &long).await;
+    assert_eq!(answer.status, 413);
 }

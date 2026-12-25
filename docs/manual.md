@@ -192,7 +192,8 @@ The connection goes through `CONNECTING`, `CHECKING_TABLE`, `TRANSFER_SETS` and
 `SYNC` to `ACTIVE`; the metric of the current state is 1.
 
 An **OPC UA client** is refused the first time, and its certificate is kept. After
-you have checked the thumbprint with whoever runs the client:
+you have checked the thumbprint with whoever runs the client, trust it in the UI
+(section 9) or by hand:
 
 ```sh
 sudo ls /var/lib/tiegate/pki/rejected
@@ -573,7 +574,7 @@ Every client has to trust the new certificate.
 
 - **Users:** change the files named in `users`, then restart.
 - **Clients:** move the new certificate from `pki/rejected` to `pki/trusted` after
-  its first try (section 2.5). Remove the old one from `trusted`, and restart to
+  its first try (section 2.5), or trust it in the UI. Remove the old one from `trusted`, and restart to
   end sessions made with it.
 
 ## 8. Backup, restore and update
@@ -632,14 +633,14 @@ out of use, remove the four folders by hand.
 
 ## 9. Configuration UI
 
-`tiegate-ui` serves web pages over HTTPS that show the configuration and have the
-running gateway take it over. It is a service of its own: the gateway runs without
+`tiegate-ui` serves web pages over HTTPS that show and change the configuration
+and have the running gateway take it over. It is a service of its own: the gateway runs without
 it, and stopping it changes nothing.
 
 | Role | May |
 |---|---|
-| `viewer` | See the configuration, the point list and whether the gateway runs |
-| `editor` | Also have the gateway take over the files (as `sudo gatewayd reload`) |
+| `viewer` | See the partners, outputs, refused client certificates, the two files and whether the gateway runs |
+| `editor` | Also change partners and outputs, write the files, trust a client certificate and have the gateway take the files over (as `sudo gatewayd reload`) |
 
 ### Set it up
 
@@ -703,3 +704,23 @@ certificate needs `sudo systemctl restart tiegate-ui`, which signs everybody
 out. A sign-in also ends after `session_idle_min` without a request and after 12
 hours. After a few wrong passwords from one address, each further try has to wait
 longer, up to 5 minutes.
+
+### Change the configuration
+
+**Partners** and **Outputs** have forms for what a partner and the two outputs
+need. A setting with a default shows it and stays out of the file as long as
+nobody gives it another value. Certificates and keys are entered as paths; the UI
+neither shows nor takes what a key holds. Comments, and whatever the forms do not
+cover, stay in `gateway.toml` as they are.
+
+"Save" keeps a change aside, for your user only, until you write it. "Write them"
+puts your changes into the files; it is refused if somebody else has changed them
+since you began, and then you discard yours and make them again. Writing does not
+touch the running gateway: that is the button on the overview, which checks the
+files and says what is wrong with them. Changes not yet written are lost when the
+service restarts.
+
+**OPC UA clients** lists the certificates the server has refused. Compare the
+thumbprint with the one the client's operator reads out, then "Trust": the gateway
+moves the certificate into `pki/trusted`, and the client can connect without a
+restart.

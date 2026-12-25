@@ -1142,6 +1142,7 @@ name = "gatewayd"
 version = "0.1.0"
 dependencies = [
  "async-opcua",
+ "aws-lc-rs",
  "clap",
  "gw-core",
  "gw-mqtt",
@@ -1160,6 +1161,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "x509-cert",
 ]
 
 [[package]]
@@ -1273,6 +1275,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2953,6 +2956,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

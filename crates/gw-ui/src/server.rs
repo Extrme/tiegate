@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use gw_core::config;
-use gw_core::exchange::{Exchange, Outcome, Request as Ask};
+use gw_core::exchange::{Exchange, Files, Outcome, Request as Ask};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -28,10 +28,15 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use toml_edit::DocumentMut;
 use tracing::{info, warn};
 
+use crate::draft::{self, Drafts};
+use crate::edit;
 use crate::form;
 use crate::pages::{self, Viewer};
+use crate::schema;
+use crate::screens;
 use crate::sessions::{Sessions, Throttle, caller};
 use crate::settings::Settings;
 use crate::users::{self, Role, Users};
@@ -62,6 +67,7 @@ pub struct App {
     /// What a password is held against where there is no such user, so that
     /// this takes as long.
     nobody: String,
+    drafts: Drafts,
 }
 
 /// The HTTPS of the pages, from the certificate and key of the settings.
@@ -93,6 +99,7 @@ impl App {
             throttle: Throttle::default(),
             verifying: Semaphore::new(VERIFYING),
             nobody,
+            drafts: Drafts::default(),
         }))
     }
 }
@@ -189,10 +196,12 @@ fn html(status: StatusCode, body: String) -> Answer {
     response(status, "text/html; charset=utf-8", body)
 }
 
-fn redirect(to: &'static str) -> Answer {
+fn redirect(to: &str) -> Answer {
     let mut answer = response(StatusCode::SEE_OTHER, "text/plain", "");
-    let headers = answer.headers_mut();
-    headers.insert(header::LOCATION, HeaderValue::from_static(to));
+    // Only ever a path of ours.
+    if let Ok(to) = HeaderValue::from_str(to) {
+        answer.headers_mut().insert(header::LOCATION, to);
+    }
     answer
 }
 
@@ -331,13 +340,22 @@ async fn route(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer {
         };
     };
     if reads {
-        return match path.as_str() {
-            "/" => overview(app, &user),
-            _ => {
-                let viewer = user.viewer();
-                let page = pages::message("Not found", Some(&viewer), "There is no such page.");
-                html(StatusCode::NOT_FOUND, page)
+        return match segments(&path).as_slice() {
+            [""] => overview(app, &user),
+            ["partners"] => screen(app, &user, "Partners", |document, _, viewer| {
+                Some(screens::partners(document, viewer))
+            }),
+            ["partners", number] => {
+                let number = number.parse().ok();
+                screen(app, &user, "Partner", |document, version, viewer| {
+                    screens::partner(document, number?, version, viewer)
+                })
             }
+            ["outputs"] => screen(app, &user, "Outputs", |document, version, viewer| {
+                Some(screens::outputs(document, version, viewer))
+            }),
+            ["clients"] => clients(app, &user),
+            _ => not_found(&user),
         };
     }
     let Some(body) = body(request).await else {
@@ -364,11 +382,182 @@ async fn route(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer {
         let why = "Your role may look, not change anything.";
         return refused(StatusCode::FORBIDDEN, Some(&user.viewer()), why);
     }
-    match path.as_str() {
-        "/reload" => reload(app, &user).await,
+    match segments(&path).as_slice() {
+        ["reload"] => reload(app, &user).await,
+        ["clients", "approve"] => approve(app, &user, &fields).await,
+        ["draft", "write"] => write_draft(app, &user),
+        ["draft", "discard"] => {
+            app.drafts.discard(&user.name);
+            redirect("/")
+        }
+        ["partners"] => change(app, &user, &fields, None, |text| {
+            let name = fields.get("name").map(|name| name.trim());
+            let name = name.filter(|name| !name.is_empty());
+            let name = name.ok_or_else(|| vec!["a partner needs a name".to_owned()])?;
+            let (text, number) = edit::add_partner(text, name).map_err(|error| vec![error])?;
+            Ok((text, format!("/partners/{number}")))
+        }),
+        ["partners", number] => match number.parse() {
+            Ok(number) => change(app, &user, &fields, Some(&path), |text| {
+                let text = edit::partner(text, number, schema::PARTNER, &fields)?;
+                Ok((text, path.clone()))
+            }),
+            Err(_) => not_found(&user),
+        },
+        ["partners", number, "remove"] => match number.parse() {
+            Ok(number) => change(app, &user, &fields, Some(&path), |text| {
+                let text = edit::remove_partner(text, number).map_err(|error| vec![error])?;
+                Ok((text, "/partners".to_owned()))
+            }),
+            Err(_) => not_found(&user),
+        },
+        ["outputs", name @ ("opcua" | "mqtt")] => {
+            let groups = match *name {
+                "opcua" => schema::OPCUA,
+                _ => schema::MQTT,
+            };
+            change(app, &user, &fields, Some(&path), |text| {
+                let text = edit::output(text, name, groups, &fields)?;
+                Ok((text, "/outputs".to_owned()))
+            })
+        }
         _ => {
             let why = "There is no such action.";
             refused(StatusCode::NOT_FOUND, Some(&user.viewer()), why)
+        }
+    }
+}
+
+/// The parts of a path; the root has one, which is empty.
+fn segments(path: &str) -> Vec<&str> {
+    path.strip_prefix('/').unwrap_or(path).split('/').collect()
+}
+
+fn not_found(user: &SignedIn) -> Answer {
+    let viewer = user.viewer();
+    let page = pages::message("Not found", Some(&viewer), "There is no such page.");
+    html(StatusCode::NOT_FOUND, page)
+}
+
+/// A page with why something was not done.
+fn not_done(user: &SignedIn, status: StatusCode, complaints: &[String]) -> Answer {
+    let viewer = user.viewer();
+    let content = format!(
+        "{}<p><a href=\"/\">Back</a></p>",
+        pages::list("error", complaints)
+    );
+    html(status, pages::page("Not done", Some(&viewer), &content))
+}
+
+/// What a user is to see: their draft where they have one, else the files.
+/// With it, the note of the draft.
+fn current(app: &App, user: &SignedIn) -> Result<(Files, String), String> {
+    let disk = draft::on_disk(&app.settings.config)?;
+    let draft = app.drafts.get(&user.name);
+    Ok(match draft.filter(|_| user.role == Role::Editor) {
+        Some(draft) => {
+            let note = screens::draft_note(disk != draft.base, &user.viewer());
+            (draft.files, note)
+        }
+        None => (disk, String::new()),
+    })
+}
+
+/// A screen of what the configuration holds, made by `show`.
+fn screen(
+    app: &App,
+    user: &SignedIn,
+    title: &str,
+    show: impl FnOnce(&DocumentMut, &str, &Viewer) -> Option<String>,
+) -> Answer {
+    let read = current(app, user).and_then(|(files, note)| {
+        let document = edit::parse(&files.config)?;
+        Ok((document, screens::version(&files.config), note))
+    });
+    let (document, version, note) = match read {
+        Ok(read) => read,
+        Err(error) => return not_done(user, StatusCode::OK, &[error]),
+    };
+    let viewer = user.viewer();
+    let Some(shown) = show(&document, &version, &viewer) else {
+        return not_found(user);
+    };
+    let content = format!("{note}{shown}");
+    html(StatusCode::OK, pages::page(title, Some(&viewer), &content))
+}
+
+/// Puts what `edit` makes of the configuration into the draft of the user, and
+/// sends them on to where it says. With `shown_at`, only if the form was made
+/// from the configuration as it is now.
+fn change(
+    app: &App,
+    user: &SignedIn,
+    fields: &HashMap<String, String>,
+    shown_at: Option<&str>,
+    edit: impl FnOnce(&str) -> Result<(String, String), Vec<String>>,
+) -> Answer {
+    let disk = match draft::on_disk(&app.settings.config) {
+        Ok(disk) => disk,
+        Err(error) => return not_done(user, StatusCode::INTERNAL_SERVER_ERROR, &[error]),
+    };
+    let draft = app.drafts.get(&user.name);
+    let files = draft.map_or_else(|| disk.clone(), |draft| draft.files);
+    if shown_at.is_some() && fields.get("version") != Some(&screens::version(&files.config)) {
+        let why = "The page was out of date. Go back, reload it and try again.";
+        return not_done(user, StatusCode::CONFLICT, &[why.to_owned()]);
+    }
+    match edit(&files.config) {
+        Ok((config, on)) => {
+            let files = Files { config, ..files };
+            app.drafts.change(&user.name, disk, files);
+            redirect(&on)
+        }
+        Err(complaints) => not_done(user, StatusCode::UNPROCESSABLE_ENTITY, &complaints),
+    }
+}
+
+fn write_draft(app: &App, user: &SignedIn) -> Answer {
+    match app.drafts.write(&user.name, &app.settings.config) {
+        Ok(()) => {
+            info!(user = user.name, "wrote the configuration files");
+            redirect("/")
+        }
+        Err(error) => {
+            warn!(user = user.name, %error, "the configuration was not written");
+            not_done(user, StatusCode::CONFLICT, &[error])
+        }
+    }
+}
+
+fn clients(app: &App, user: &SignedIn) -> Answer {
+    let exchange = Exchange::new(&app.settings.exchange);
+    let viewer = user.viewer();
+    let content = screens::clients(&exchange.rejected(), exchange.alive(), &viewer);
+    let page = pages::page("OPC UA clients", Some(&viewer), &content);
+    html(StatusCode::OK, page)
+}
+
+async fn approve(app: &App, user: &SignedIn, fields: &HashMap<String, String>) -> Answer {
+    let exchange = Exchange::new(&app.settings.exchange);
+    let field = |name| fields.get(name).cloned().unwrap_or_default();
+    let (file, thumbprint) = (field("file"), field("thumbprint"));
+    if !exchange.alive() {
+        let why = "The gateway does not run: nothing was asked of it.";
+        return not_done(user, StatusCode::SERVICE_UNAVAILABLE, &[why.to_owned()]);
+    }
+    info!(user = user.name, "asked the gateway to trust a client");
+    let request = Ask::Approve { file, thumbprint };
+    match exchange.request(&request, PATIENCE).await {
+        Ok(Some(reply)) if reply.outcome == Outcome::Applied => redirect("/clients"),
+        Ok(Some(reply)) => not_done(user, StatusCode::CONFLICT, &reply.messages),
+        Ok(None) => {
+            let why = "The gateway has not answered; see its log.";
+            not_done(user, StatusCode::GATEWAY_TIMEOUT, &[why.to_owned()])
+        }
+        Err(error) => {
+            warn!(%error, "the request cannot be written");
+            let why = "The request cannot be written to the exchange folder.";
+            not_done(user, StatusCode::INTERNAL_SERVER_ERROR, &[why.to_owned()])
         }
     }
 }
@@ -445,7 +634,17 @@ fn overview(app: &App, user: &SignedIn) -> Answer {
         true => "<p class=\"good\">The gateway runs.</p>\n",
         false => "<p class=\"error\">The gateway does not run, or cannot be reached.</p>\n",
     });
+    if viewer.edits()
+        && let Some(draft) = app.drafts.get(&user.name)
+    {
+        let stale = draft::on_disk(&app.settings.config).is_ok_and(|disk| disk != draft.base);
+        content.push_str(&screens::draft_note(stale, &viewer));
+    }
     match config::read_texts(&app.settings.config) {
+        Err(_) if !app.settings.config.exists() => content.push_str(
+            "<p>There is no configuration yet. Begin with a \
+             <a href=\"/partners\">partner</a>.</p>\n",
+        ),
         Ok(texts) => {
             let points = texts.points.unwrap_or_default();
             let points = String::from_utf8_lossy(&points);

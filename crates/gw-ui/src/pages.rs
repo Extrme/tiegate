@@ -50,7 +50,8 @@ pub fn page(title: &str, viewer: Option<&Viewer>, content: &str) -> String {
         let csrf = viewer.csrf_field();
         let _ = write!(
             head,
-            "<nav><a href=\"/\">Overview</a></nav>\
+            "<nav><a href=\"/\">Overview</a><a href=\"/partners\">Partners</a>\
+             <a href=\"/outputs\">Outputs</a><a href=\"/clients\">OPC UA clients</a></nav>\
              <form method=\"post\" action=\"/logout\">{csrf}\
              <span>{name} ({role})</span> <button>Sign out</button></form>"
         );

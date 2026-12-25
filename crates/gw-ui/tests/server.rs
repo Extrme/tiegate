@@ -245,7 +245,16 @@ async fn a_viewer_sees_and_is_refused_every_change() {
     assert!(page.body.contains("# &lt;not a tag&gt;"), "{}", page.body);
     assert!(!page.body.contains("/reload"), "{}", page.body);
     // Sent without the page, with all that a page would send.
-    for path in ["/reload", "/apply", "/anything"] {
+    for path in [
+        "/reload",
+        "/partners",
+        "/partners/0",
+        "/partners/0/remove",
+        "/outputs/mqtt",
+        "/clients/approve",
+        "/draft/write",
+        "/anything",
+    ] {
         let answer = ui.post(path, Some(&cookie), &format!("csrf={token}")).await;
         assert_eq!(answer.status, 403, "{path}");
     }
@@ -329,4 +338,222 @@ async fn wrong_passwords_slow_down_further_attempts() {
     assert!(answer.header("set-cookie").is_none());
     sleep(Duration::from_millis(1500)).await;
     assert_eq!(ui.post("/login", None, &right).await.status, 303);
+}
+
+/// What the form that saves to `action` on `page` would send if nothing were
+/// touched.
+fn form_of(page: &str, action: &str) -> Vec<(String, String)> {
+    let plain = |text: &str| {
+        text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+    };
+    let start = page.split(&format!("action=\"{action}\"")).nth(1);
+    let form = start.expect(action).split("</form>").next().unwrap();
+    let attribute = |tag: &str, name: &str| {
+        let after = tag.split(&format!("{name}=\"")).nth(1)?;
+        Some(plain(after.split('"').next()?))
+    };
+    let mut fields = Vec::new();
+    for tag in form.split("<input ").skip(1) {
+        let tag = tag.split('>').next().unwrap();
+        fields.extend(attribute(tag, "name").zip(attribute(tag, "value")));
+    }
+    for select in form.split("<select ").skip(1) {
+        let select = select.split("</select>").next().unwrap();
+        let chosen = select.split("<option ").find(|o| o.contains(" selected>"));
+        let chosen = chosen.or_else(|| select.split("<option ").nth(1)).unwrap();
+        fields.extend(attribute(select, "name").zip(attribute(chosen, "value")));
+    }
+    for area in form.split("<textarea ").skip(1) {
+        let (tag, rest) = area.split_once(">\n").unwrap();
+        let value = plain(rest.split("</textarea>").next().unwrap());
+        // As a browser sends the ends of lines.
+        let value = value.replace('\n', "\r\n");
+        fields.extend(attribute(tag, "name").map(|name| (name, value)));
+    }
+    fields
+}
+
+fn encoded(fields: &[(String, String)]) -> String {
+    let encode =
+        |text: &str| -> String { text.bytes().map(|byte| format!("%{byte:02x}")).collect() };
+    let pairs = fields
+        .iter()
+        .map(|(name, value)| format!("{}={}", encode(name), encode(value)));
+    pairs.collect::<Vec<_>>().join("&")
+}
+
+impl Ui {
+    /// Opens the page at `page`, fills in the form that saves to `action` and
+    /// sends it.
+    async fn save(&self, cookie: &str, page: &str, action: &str, typed: &[(&str, &str)]) -> Answer {
+        let shown = self.get(page, Some(cookie)).await;
+        assert_eq!(shown.status, 200, "{page}: {}", shown.body);
+        let mut fields = form_of(&shown.body, action);
+        for (name, value) in typed {
+            let field = fields.iter_mut().find(|(field, _)| field == name);
+            field.expect(name).1 = (*value).to_owned();
+        }
+        self.post(action, Some(cookie), &encoded(&fields)).await
+    }
+
+    fn file(&self, name: &str) -> String {
+        std::fs::read_to_string(self.folder.join(name)).unwrap()
+    }
+}
+
+/// The files a partner and the outputs name.
+fn certificates(folder: &Path) {
+    let made = rcgen::generate_simple_self_signed(["partner.example".to_owned()]).unwrap();
+    std::fs::write(folder.join("cert.pem"), made.cert.pem()).unwrap();
+    std::fs::write(folder.join("cert.der"), made.cert.der()).unwrap();
+    std::fs::write(folder.join("key.pem"), made.signing_key.serialize_pem()).unwrap();
+}
+
+#[tokio::test]
+async fn a_partner_and_both_outputs_are_set_up_from_nothing() {
+    let ui = ui("set-up").await;
+    certificates(&ui.folder);
+    std::fs::remove_file(ui.folder.join("gateway.toml")).unwrap();
+    std::fs::write(
+        ui.folder.join("points.csv"),
+        "partner,domain,name,type\nnorth,NORTH,voltage,real\n",
+    )
+    .unwrap();
+    let (cookie, token) = ui.sign_in("emil").await;
+    assert!(
+        ui.get("/", Some(&cookie))
+            .await
+            .body
+            .contains("no configuration yet")
+    );
+
+    let body = format!("csrf={token}&name=north");
+    let added = ui.post("/partners", Some(&cookie), &body).await;
+    assert_eq!(added.status, 303, "{}", added.body);
+    assert_eq!(added.header("location"), Some("/partners/0"));
+    let page = ui.get("/partners/0", Some(&cookie)).await;
+    assert!(
+        page.body.contains("class=\"warning\">Without TLS"),
+        "{}",
+        page.body
+    );
+    let typed = [
+        ("f.tase2_version", "2000-08"),
+        ("f.bilateral_table_id", "TABLE_1"),
+        ("f.domain", "NORTH"),
+        ("f.connect", "192.0.2.10:3782"),
+        ("f.tls.certificate", "cert.pem"),
+        ("f.tls.key", "key.pem"),
+        ("f.tls.ca", "cert.pem"),
+    ];
+    let saved = ui.save(&cookie, "/partners/0", "/partners/0", &typed).await;
+    assert_eq!(saved.status, 303, "{}", saved.body);
+    let page = ui.get("/partners/0", Some(&cookie)).await;
+    assert!(
+        !page.body.contains("class=\"warning\">Without TLS"),
+        "{}",
+        page.body
+    );
+
+    let typed = [
+        ("opcua.present", "yes"),
+        ("opcua.f.host", "gateway.example"),
+        ("opcua.f.users", "cert.der"),
+    ];
+    let saved = ui.save(&cookie, "/outputs", "/outputs/opcua", &typed).await;
+    assert_eq!(saved.status, 303, "{}", saved.body);
+    let typed = [
+        ("mqtt.present", "yes"),
+        ("mqtt.f.host", "broker.example"),
+        ("mqtt.f.ca", "cert.pem"),
+        ("mqtt.f.certificate", "cert.pem"),
+        ("mqtt.f.key", "key.pem"),
+    ];
+    let saved = ui.save(&cookie, "/outputs", "/outputs/mqtt", &typed).await;
+    assert_eq!(saved.status, 303, "{}", saved.body);
+    // Nothing is written until it is asked for.
+    assert!(!ui.folder.join("gateway.toml").exists());
+    let body = format!("csrf={token}");
+    let written = ui.post("/draft/write", Some(&cookie), &body).await;
+    assert_eq!(written.status, 303, "{}", written.body);
+
+    let config = gw_core::config::load(&ui.folder.join("gateway.toml")).unwrap();
+    assert_eq!(config.partners.len(), 1);
+    assert!(config.opcua.is_some() && config.mqtt.is_some());
+    // What has a default stayed out.
+    let file = ui.file("gateway.toml");
+    for key in ["port", "limits", "reports", "selector", "buffer", "pki"] {
+        assert!(!file.contains(key), "{key}: {file}");
+    }
+}
+
+#[tokio::test]
+async fn saving_without_a_change_changes_nothing() {
+    let ui = ui("unchanged").await;
+    let example = include_str!("../../../config/gateway.example.toml");
+    let outputs = "\n[opcua]   # ours\nhost = 'gateway.example'\nusers = [\n  \"a.der\", # anna\n  \
+                   \"b.der\",\n]\n\n[mqtt]\nhost=\"broker.example\"\nport = 8883\n";
+    let file = format!("{example}{outputs}");
+    std::fs::write(ui.folder.join("gateway.toml"), &file).unwrap();
+    let (cookie, token) = ui.sign_in("emil").await;
+    for (page, action) in [
+        ("/partners/0", "/partners/0"),
+        ("/outputs", "/outputs/opcua"),
+        ("/outputs", "/outputs/mqtt"),
+    ] {
+        let saved = ui.save(&cookie, page, action, &[]).await;
+        assert_eq!(saved.status, 303, "{action}: {}", saved.body);
+    }
+    let page = ui.get("/", Some(&cookie)).await;
+    assert!(!page.body.contains("not written"), "{}", page.body);
+    let body = format!("csrf={token}");
+    let written = ui.post("/draft/write", Some(&cookie), &body).await;
+    assert_eq!(written.status, 409, "{}", written.body);
+    assert_eq!(ui.file("gateway.toml"), file);
+
+    // A change, and it alone.
+    let typed = [("f.domain", "OTHER")];
+    let saved = ui.save(&cookie, "/partners/0", "/partners/0", &typed).await;
+    assert_eq!(saved.status, 303, "{}", saved.body);
+    let written = ui.post("/draft/write", Some(&cookie), &body).await;
+    assert_eq!(written.status, 303, "{}", written.body);
+    let changed = file.replace("domain = \"PARTNER_1\"", "domain = \"OTHER\"");
+    assert_eq!(ui.file("gateway.toml"), changed);
+}
+
+#[tokio::test]
+async fn a_form_of_an_older_text_is_not_saved() {
+    let ui = ui("outdated").await;
+    let file = "points = \"points.csv\"\n[[partner]]\nname = \"north\"\n";
+    std::fs::write(ui.folder.join("gateway.toml"), file).unwrap();
+    let (cookie, _) = ui.sign_in("emil").await;
+    let page = ui.get("/partners/0", Some(&cookie)).await;
+    let fields = encoded(&form_of(&page.body, "/partners/0"));
+    std::fs::write(ui.folder.join("gateway.toml"), format!("# new\n{file}")).unwrap();
+    let saved = ui.post("/partners/0", Some(&cookie), &fields).await;
+    assert_eq!(saved.status, 409, "{}", saved.body);
+}
+
+#[tokio::test]
+async fn a_refused_client_is_trusted_through_the_gateway() {
+    let ui = ui("clients").await;
+    let exchange = Exchange::new(ui.folder.join("exchange"));
+    let gateway = gateway(&ui.folder);
+    exchange
+        .set_rejected(&[gw_core::exchange::Rejected {
+            file: "scada [00ff].der".to_owned(),
+            subject: "CN=<scada>".to_owned(),
+            thumbprint: "00ff".to_owned(),
+        }])
+        .unwrap();
+    let (cookie, _) = ui.sign_in("emil").await;
+    let page = ui.get("/clients", Some(&cookie)).await;
+    assert!(page.body.contains("CN=&lt;scada&gt;"), "{}", page.body);
+    let trusted = ui.save(&cookie, "/clients", "/clients/approve", &[]).await;
+    assert_eq!(trusted.status, 303, "{}", trusted.body);
+    assert_eq!(gateway.await.unwrap(), 1);
 }

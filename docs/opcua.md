@@ -132,7 +132,8 @@ of 0 and a queue (at most 10).
 - **Clients:** a certificate nobody has trusted is refused and kept in
   `pki/rejected`, named after its common name and thumbprint. To approve it,
   check the thumbprint with whoever runs the client and move the file into the
-  folder `pki/trusted/`. No restart is needed. Under the systemd service the
+  folder `pki/trusted/`, or press "Trust" in the configuration UI, which has the
+  running gateway do that. No restart is needed. Under the systemd service the
   store is `/var/lib/tiegate/pki`.
 - **Users** log in with a certificate, one of those configured, and only while
   it is valid. `gw-opcua` checks this itself: the built-in authenticator of the

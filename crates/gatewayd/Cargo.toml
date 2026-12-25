@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The thumbprint of a certificate, as OPC UA names it.
+aws-lc-rs = "1"
 clap.workspace = true
 gw-core = { path = "../gw-core" }
 gw-mqtt = { path = "../gw-mqtt" }
@@ -22,6 +24,7 @@ tase2-client.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt", "json", "std"] }
+x509-cert = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 # The clients are for tests only.

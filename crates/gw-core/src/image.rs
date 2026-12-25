@@ -1,7 +1,7 @@
 //! The process image: the latest of every point, and the subscriptions that
 //! follow it. Both outputs read from here.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,8 @@ struct Queue {
     name: String,
     /// The one partner it follows; `None` for all.
     partner: Option<String>,
+    /// Points it does not follow.
+    skip: Mutex<HashSet<PointId>>,
     waiting: Mutex<Waiting>,
     ready: Notify,
     limit: usize,
@@ -482,20 +484,41 @@ impl ProcessImage {
     /// them beyond one per point over all points; past that the latest is kept
     /// and the loss counted.
     pub fn subscribe(&self, name: &str, limit: usize) -> Subscription {
-        self.follow(name, None, limit)
+        self.follow(name, None, limit, HashSet::new())
     }
 
     /// As [`subscribe`](Self::subscribe), for the points of `partner` only:
     /// what happens to other partners takes none of its room.
     pub fn subscribe_partner(&self, name: &str, partner: &str, limit: usize) -> Subscription {
-        self.follow(name, Some(partner.to_owned()), limit)
+        self.follow(name, Some(partner.to_owned()), limit, HashSet::new())
     }
 
-    fn follow(&self, name: &str, partner: Option<String>, limit: usize) -> Subscription {
+    /// As [`subscribe`](Self::subscribe), or
+    /// [`subscribe_partner`](Self::subscribe_partner) with a `partner`, without
+    /// the points in `skip`: nothing of them waits, counts against the limit or
+    /// is lost.
+    pub fn subscribe_without(
+        &self,
+        name: &str,
+        partner: Option<&str>,
+        limit: usize,
+        skip: HashSet<PointId>,
+    ) -> Subscription {
+        self.follow(name, partner.map(str::to_owned), limit, skip)
+    }
+
+    fn follow(
+        &self,
+        name: &str,
+        partner: Option<String>,
+        limit: usize,
+        skip: HashSet<PointId>,
+    ) -> Subscription {
         let mut inner = lock(&self.inner);
         let queue = Arc::new(Queue {
             name: name.to_owned(),
             partner,
+            skip: Mutex::new(skip),
             waiting: Mutex::default(),
             ready: Notify::new(),
             limit,
@@ -516,6 +539,7 @@ impl Queue {
         self.partner
             .as_deref()
             .is_none_or(|partner| point.partner() == partner)
+            && !lock(&self.skip).contains(point)
     }
 }
 

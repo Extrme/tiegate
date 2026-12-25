@@ -432,3 +432,30 @@ async fn what_was_published_in_one_step_is_taken_in_one() {
     drop(image);
     assert_eq!(subscription.recv_all().await, None);
 }
+
+#[tokio::test]
+async fn a_point_that_is_skipped_takes_no_room_and_loses_nothing() {
+    let (a, b) = (PointId::new("p", "D", "a"), PointId::new("p", "D", "b"));
+    let image = ProcessImage::new([a.clone(), b.clone()]);
+    let skip = [a.clone()].into_iter().collect();
+    let mut subscription = image.subscribe_without("out", None, 0, skip);
+    for bits in [1, 2, 3] {
+        image.apply([PointUpdate {
+            point: a.clone(),
+            value: Value::State(State::new(bits).unwrap()),
+            quality: Quality {
+                validity: Validity::Valid,
+                origin: Origin::Telemetered,
+                normal_value: false,
+                time_valid: false,
+            },
+            source_time: None,
+            received_at: std::time::SystemTime::UNIX_EPOCH,
+            cause: Cause::Change,
+        }]);
+    }
+    assert_eq!(subscription.overload().lost, 0);
+    let only = subscription.try_recv().unwrap();
+    assert_eq!(only.point, b);
+    assert!(subscription.try_recv().is_none());
+}

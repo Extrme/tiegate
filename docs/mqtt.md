@@ -83,6 +83,9 @@ The account of the gateway needs to write its own topics and nothing else. For
 Mosquitto, with `use_identity_as_username` and a gateway certificate named
 `gateway`:
 
+An own topic outside of `tase2/v1/` needs a line of its own, such as
+`topic write plant/#`.
+
 ```
 user gateway
 topic write tase2/v1/#

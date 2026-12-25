@@ -785,11 +785,19 @@ fn each_point_can_be_switched_off_renamed_and_moved() {
     assert_eq!(c.mapping, Mapping::default());
     assert!(!d.mapping.opcua && !d.mapping.mqtt);
     // Allowed, and said, with file and line.
+    let [remark] = &config.remarks[..] else {
+        panic!("{:?}", config.remarks);
+    };
+    assert_eq!(remark.line, Some(5));
+    assert!(remark.file.ends_with("points.csv"));
+    assert!(remark.message.contains("point north/D/d is switched off"));
+    // The log of the running gateway gets their number only.
     let warnings = config.warnings().join("\n");
     assert!(
-        warnings.contains("points.csv:5: point north/D/d is switched off for OPC UA and for MQTT"),
+        warnings.contains("1 point(s) are switched off"),
         "{warnings}"
     );
+    assert!(!warnings.contains("north/D/d"), "{warnings}");
 }
 
 #[test]

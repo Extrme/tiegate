@@ -257,7 +257,10 @@ async fn serve_opcua(
     };
     let server = gw_opcua::Server::start(settings, &config.points).await;
     let mut server = server.map_err(|error| format!("OPC UA: {error}"))?;
-    server.follow(image.subscribe("opcua", config.state_change_limit));
+    let without = config.points.iter().filter(|point| !point.mapping.opcua);
+    let without = without.map(|point| point.id.clone()).collect();
+    let limit = config.state_change_limit;
+    server.follow(image.subscribe_without("opcua", None, limit, without));
     info!(address = %server.address(), "OPC UA server listens");
     Ok(server)
 }

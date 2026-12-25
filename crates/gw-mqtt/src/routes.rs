@@ -1,7 +1,7 @@
 //! Which points of the list are published and on which topic: only what
 //! differs from every point going to the topic made from its names.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gw_core::config::Point;
 use gw_core::point::PointId;
@@ -27,6 +27,12 @@ impl Routes {
             })
             .collect();
         Self { other }
+    }
+
+    /// The points that are not published.
+    pub fn off(&self) -> HashSet<PointId> {
+        let off = self.other.iter().filter(|(_, topic)| topic.is_none());
+        off.map(|(point, _)| point.clone()).collect()
     }
 
     pub fn publishes(&self, point: &PointId) -> bool {

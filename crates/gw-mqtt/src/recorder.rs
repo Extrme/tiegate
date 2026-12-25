@@ -14,7 +14,6 @@ use tracing::{error, warn};
 
 use crate::buffer::{Buffer, BufferError, Discarded, Kind, Record, Stored};
 use crate::record;
-use crate::routes::Routes;
 
 /// While records are being discarded or refused, or the buffer fails, how often
 /// that is logged.
@@ -146,8 +145,6 @@ pub(crate) struct Recorder {
     /// picture has every point.
     pub(crate) stored: watch::Sender<Option<u64>>,
     pub(crate) stopped: watch::Receiver<bool>,
-    /// Which points are published at all.
-    pub(crate) routes: Arc<Routes>,
 }
 
 impl Recorder {
@@ -156,8 +153,11 @@ impl Recorder {
         let mut losses = Losses::default();
         // What a subscription holds at first is every point.
         let mut states = self.waiting();
+        // Also with nothing to record: the sender waits to hear where the
+        // buffer stands, for the status and for what is in it from before.
+        let mut first = true;
         loop {
-            if !states.is_empty() {
+            if std::mem::take(&mut first) || !states.is_empty() {
                 losses.add(self.record(states).await);
             }
             losses.tell(&self.partner, false);
@@ -187,9 +187,7 @@ impl Recorder {
     /// Writes `states`, trying again while the buffer fails; once stopped, one
     /// attempt is all. A point that waits for its first value has nothing to
     /// be buffered: it only gets a number.
-    async fn record(&mut self, mut states: Vec<PointState>) -> Option<Discarded> {
-        // What is not published is neither kept nor numbered.
-        states.retain(|state| self.routes.publishes(&state.point));
+    async fn record(&mut self, states: Vec<PointState>) -> Option<Discarded> {
         let waiting = |state: &PointState| state.availability == Availability::Waiting;
         let reserved = states.iter().filter(|state| waiting(state)).count() as u64;
         let records: Arc<Vec<_>> = Arc::new(
@@ -236,6 +234,9 @@ impl Recorder {
         let mut reserved_numbers = first_reserved.unwrap_or_default()..;
         let mut record_numbers = stored.first..;
         let mut picture = self.latest.lock();
+        // Without a state to record, what the buffer holds is still older than
+        // what comes.
+        picture.next = picture.next.max(stored.first);
         for state in states {
             let numbers = match waiting(&state) {
                 true => &mut reserved_numbers,
@@ -298,7 +299,6 @@ mod tests {
             latest: Arc::default(),
             stored: watch::channel(None).0,
             stopped,
-            routes: Arc::default(),
         };
         (image, buffer, stop, recorder)
     }

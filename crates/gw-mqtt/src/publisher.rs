@@ -107,11 +107,15 @@ impl Publisher {
         let recorder = Recorder {
             partner: Arc::clone(&partner),
             buffer: Arc::clone(&buffer),
-            subscription: image.subscribe_partner("mqtt", &partner, options.state_changes),
+            subscription: image.subscribe_without(
+                "mqtt",
+                Some(&partner),
+                options.state_changes,
+                options.routes.off(),
+            ),
             latest: Arc::clone(&latest),
             stored,
             stopped: stopped.clone(),
-            routes: Arc::clone(&options.routes),
         };
         let worker = Worker {
             partner: Arc::clone(&partner),

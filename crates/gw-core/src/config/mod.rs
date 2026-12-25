@@ -260,7 +260,15 @@ pub enum PointKind {
 impl Config {
     /// What is allowed but should be said at every start.
     pub fn warnings(&self) -> Vec<String> {
-        let mut warnings: Vec<String> = self.remarks.iter().map(ToString::to_string).collect();
+        let mut warnings = Vec::new();
+        // Counted only: the log of the running gateway is not to hold the
+        // point list. The lines are in `remarks`.
+        if !self.remarks.is_empty() {
+            warnings.push(format!(
+                "{} point(s) are switched off for OPC UA and for MQTT; gatewayd check names them",
+                self.remarks.len()
+            ));
+        }
         for partner in &self.partners {
             if partner.security == Security::Plain {
                 warnings.push(format!(

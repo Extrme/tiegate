@@ -9,6 +9,7 @@ use gw_core::exchange::Files;
 
 use crate::apply::{self, Checked, Proposal};
 use crate::edit;
+use crate::list;
 use crate::pages::{self, Viewer, escape};
 use crate::screens::digest;
 use crate::versions::{Version, when};
@@ -19,16 +20,28 @@ const SHOWN: usize = 500;
 /// Where the problems of a configuration lead to.
 pub struct Fields<'a> {
     /// The path of the configuration file, and what it would hold.
-    pub path: &'a Path,
-    pub config: &'a str,
+    path: &'a Path,
+    config: &'a str,
+    /// The line each point of the list begins on.
+    rows: Vec<u64>,
 }
 
-impl Fields<'_> {
+impl<'a> Fields<'a> {
+    pub fn new(path: &'a Path, files: &'a Files) -> Self {
+        Self {
+            path,
+            config: &files.config,
+            rows: list::row_lines(&files.points),
+        }
+    }
+
     /// The page and field `problem` is about, if it can be told.
     pub fn link(&self, problem: &Problem) -> Option<String> {
         if problem.file.file_name() != self.path.file_name() {
-            // The header of the list is line 1.
-            return Some(match problem.line.and_then(|line| line.checked_sub(2)) {
+            let row = problem
+                .line
+                .and_then(|line| self.rows.binary_search(&line).ok());
+            return Some(match row {
                 Some(row) => format!("/points/{row}"),
                 None => "/points".to_owned(),
             });
@@ -310,10 +323,11 @@ mod tests {
         let config = "points = \"points.csv\"\n[[partner]]\nname = \"north\"\n\
                       [[partner]]\nname = \"south\"\n[partner.tls]\nca = \"x\"\n\
                       [mqtt]\nhost = \"\"\n";
-        let fields = Fields {
-            path: Path::new("/etc/tiegate/gateway.toml"),
-            config,
+        let files = Files {
+            config: config.to_owned(),
+            points: "partner,domain,name,type\nn,D,a,real\n\nn,D,b,real\nn,D,c,real\n".to_owned(),
         };
+        let fields = Fields::new(Path::new("/etc/tiegate/gateway.toml"), &files);
         let problem = |file: &str, line, message: &str| Problem {
             file: file.into(),
             line,
@@ -340,8 +354,9 @@ mod tests {
             "/partners/1"
         );
         assert_eq!(said("mqtt: no key").unwrap(), "/outputs");
-        let row = fields.link(&problem("/etc/tiegate/points.csv", Some(4), ""));
-        assert_eq!(row.unwrap(), "/points/2");
+        let row = |line| fields.link(&problem("/etc/tiegate/points.csv", Some(line), ""));
+        assert_eq!(row(5).unwrap(), "/points/2");
+        assert_eq!(row(1).unwrap(), "/points");
     }
 
     #[test]

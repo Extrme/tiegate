@@ -1,6 +1,7 @@
 //! What the screens to check, apply and roll back are asked. Behind the same
 //! rules as everything else: see the module above.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gw_core::exchange::{Exchange, Outcome, Reply};
@@ -10,7 +11,7 @@ use tracing::{info, warn};
 use super::{Answer, App, SignedIn, html, not_done, not_found, redirect};
 use crate::apply::{self, Done, Proposal, Proposed};
 use crate::draft;
-use crate::pages;
+use crate::pages::{self, escape};
 use crate::screens::apply::{self as screen, Fields};
 
 const OUT_OF_DATE: &str = "The page was out of date. Go back, reload it and try again.";
@@ -53,10 +54,7 @@ async fn checked_page(
     let alive = exchange.alive();
     let running = exchange.running().filter(|_| alive);
     let from = running.map_or_else(|| proposal.disk.clone(), |running| running.files);
-    let fields = Fields {
-        path,
-        config: &proposal.new.config,
-    };
+    let fields = Fields::new(path, &proposal.new);
     let content = screen::proposal(proposal, &from, &checked, alive, &fields, &user.viewer());
     page(user, status, "Check and apply", &content)
 }
@@ -106,16 +104,14 @@ async fn run(app: Arc<App>, user: SignedIn, version: String) -> Answer {
             return complaint(&user, StatusCode::INTERNAL_SERVER_ERROR, &error);
         }
     };
-    if !matches!(done, Done::Refused(_))
+    let has_draft = drafted.is_some();
+    if !matches!(done, Done::Refused { .. } | Done::Overtaken)
         && let Some(drafted) = drafted
-        && let Ok(now) = draft::on_disk(path)
     {
-        app.drafts.applied(&user.name, &drafted, now);
+        app.drafts
+            .applied(&user.name, &drafted, proposal.new.clone());
     }
-    let fields = Fields {
-        path,
-        config: &proposal.new.config,
-    };
+    let fields = Fields::new(path, &proposal.new);
     let said = |reply: &Reply| {
         let problems = fields.list("warning", &reply.problems);
         format!("{problems}{}", pages::list("messages", &reply.messages))
@@ -144,17 +140,49 @@ async fn run(app: Arc<App>, user: SignedIn, version: String) -> Answer {
                 text.to_owned(),
             )
         }
-        Done::Refused(reply) => {
-            let text = "<p class=\"error\">The gateway did not take the configuration over. It \
-                        runs as before, and the old files are back. Your changes are still \
-                        here.</p>\n";
+        Done::Refused {
+            reply,
+            written,
+            left,
+        } => {
+            let text = refused(written, &left, has_draft);
             let problems = fields.list("error", &reply.problems);
             let messages = pages::list("messages", &reply.messages);
             let content = format!("{text}{problems}{messages}");
             (StatusCode::CONFLICT, "Not applied", content)
         }
+        Done::Overtaken => {
+            let text = "<p class=\"error\">The files were changed while this was being checked. \
+                        Nothing was written. <a href=\"/apply\">Check again</a>.</p>\n";
+            (StatusCode::CONFLICT, "Not applied", text.to_owned())
+        }
     };
     page(&user, status, title, &format!("{content}{back}"))
+}
+
+/// What is to be said when the gateway has not taken the files.
+fn refused(written: bool, left: &[PathBuf], has_draft: bool) -> String {
+    let mut text = String::from(
+        "<p class=\"error\">The gateway did not take the configuration over. It runs as before. ",
+    );
+    if !written {
+        text.push_str(
+            "Nothing was written: the files hold this already, and the gateway would read them \
+             when it starts. What it runs is under <a href=\"/versions\">Versions</a>.",
+        );
+    } else if left.is_empty() {
+        text.push_str("The old files are back.");
+    } else {
+        let left: Vec<_> = left.iter().map(|path| path.display().to_string()).collect();
+        text.push_str("Not all old files are back. Left as it is, having been changed since: ");
+        text.push_str(&escape(&left.join(", ")));
+        text.push_str(". The old files are under <a href=\"/versions\">Versions</a>.");
+    }
+    if has_draft {
+        text.push_str(" Your changes are still here.");
+    }
+    text.push_str("</p>\n");
+    text
 }
 
 /// The list of the earlier versions, or one of them.

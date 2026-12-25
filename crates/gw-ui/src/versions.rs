@@ -67,6 +67,13 @@ impl Versions {
         Ok(id)
     }
 
+    /// Whether the newest version holds `files` already.
+    pub fn latest_is(&self, files: &Files) -> bool {
+        let newest = self.ids().ok().and_then(|ids| ids.into_iter().next());
+        let newest = newest.and_then(|id| self.get(&id));
+        newest.is_some_and(|version| version.files == *files)
+    }
+
     pub fn remove(&self, id: &str) {
         if is_id(id) {
             let _ = fs::remove_file(self.path(id));

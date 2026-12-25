@@ -10,6 +10,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use gw_core::config;
 use gw_core::exchange::Files;
 
+/// The list a configuration without one is given.
+pub const LIST: &str = "points.csv";
+
 #[derive(Debug, Clone)]
 pub struct Draft {
     /// The files as they were when it was begun.
@@ -23,9 +26,9 @@ pub struct Draft {
 impl Draft {
     /// Whether applying it would overwrite what somebody else has written since
     /// it was begun: `disk` is what the files hold now. A list it does not
-    /// change is not written.
+    /// change is not written, but a rollback is of both files.
     pub fn stale(&self, disk: &Files) -> bool {
-        let list_changed = self.files.points != self.base.points;
+        let list_changed = self.restored.is_some() || self.files.points != self.base.points;
         disk.config != self.base.config || (list_changed && disk.points != self.base.points)
     }
 }
@@ -48,14 +51,13 @@ fn read(path: &Path) -> Result<String, String> {
     }
 }
 
-/// The configuration at `path` and the point list it names, as they are.
+/// The configuration at `path` and the point list it names, as they are; where
+/// it names none, the list it would be given.
 pub fn on_disk(path: &Path) -> Result<Files, String> {
     let config = read(path)?;
-    let points = config::point_list(path, &config).map(|list| read(&list));
-    Ok(Files {
-        points: points.transpose()?.unwrap_or_default(),
-        config,
-    })
+    let list = config::point_list(path, &config);
+    let points = read(&list.unwrap_or_else(|| path.with_file_name(LIST)))?;
+    Ok(Files { config, points })
 }
 
 impl Drafts {
@@ -108,12 +110,19 @@ impl Drafts {
         lock(&self.open).remove(user);
     }
 
-    /// The draft of `user` that held `applied` is in the files, which now are
-    /// `now`. What was saved meanwhile stays, on top of them.
-    pub fn applied(&self, user: &str, applied: &Files, now: Files) {
+    /// The draft of `user` that held `applied` is in the files, as `written`.
+    /// What was saved meanwhile stays, on top of them.
+    pub fn applied(&self, user: &str, applied: &Files, written: Files) {
         let mut open = lock(&self.open);
         match open.get_mut(user) {
-            Some(draft) if draft.files != *applied => draft.base = now,
+            Some(draft) if draft.files != *applied => {
+                // A list it has not changed since is the one that was written.
+                if draft.files.points == applied.points {
+                    draft.files.points.clone_from(&written.points);
+                }
+                draft.base = written;
+                draft.restored = None;
+            }
             _ => {
                 open.remove(user);
             }
@@ -149,6 +158,11 @@ mod tests {
         assert!(of_config.stale(&files("c", "1")));
         let of_list = draft(files("a", "1"), files("a", "3"));
         assert!(of_list.stale(&files("a", "2")));
+        let rollback = Draft {
+            restored: Some(7),
+            ..of_config
+        };
+        assert!(rollback.stale(&files("a", "2")));
     }
 
     #[test]
@@ -167,6 +181,14 @@ mod tests {
         assert_eq!((kept.base, kept.files), (files("b", "1"), files("c", "1")));
         drafts.applied("anna", &files("c", "1"), files("c", "1"));
         assert!(drafts.get("anna").is_none());
+
+        // A list changed by hand, which the draft only carried along, is not
+        // written back by what was saved while applying.
+        change(&drafts, disk.clone(), files("b", "1"));
+        change(&drafts, disk.clone(), files("c", "1"));
+        drafts.applied("anna", &files("b", "1"), files("b", "2"));
+        assert_eq!(drafts.get("anna").unwrap().files, files("c", "2"));
+        drafts.discard("anna");
 
         drafts.restore("anna", disk.clone(), files("old", "1"), 7);
         assert_eq!(drafts.get("anna").unwrap().restored, Some(7));

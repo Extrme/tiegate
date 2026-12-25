@@ -643,7 +643,7 @@ it, and stopping it changes nothing.
 
 | Role | May |
 |---|---|
-| `viewer` | See the partners, points, outputs, refused client certificates, the two files and whether the gateway runs |
+| `viewer` | See the partners, points, outputs, refused client certificates, the two files, their earlier versions and whether the gateway runs |
 | `editor` | Also change partners, points and outputs, check and apply them, roll back to an earlier version, and trust a client certificate |
 
 ### Set it up
@@ -740,13 +740,15 @@ them over, as `sudo gatewayd reload` does. The page says how it went:
 |---|---|
 | Applied | The gateway runs the new files |
 | Saved, not applied | The gateway does not run. It takes the files when it starts |
-| Not applied | The gateway could not take them. It runs as before, the old files are back and your changes are still there |
+| Not applied | The gateway could not take them and runs as before. The old files are back and your changes are still there. Where a file was changed by somebody else in that moment, it is left as it is and the page names it; where you applied an edit made by hand, nothing was written and the edit is still in the file |
 | No answer yet | The files are written and left so; the gateway has not said what it made of them. Look at the overview and `journalctl -u tiegate` |
 
 Where somebody else, by hand or in the UI, has changed the files since you began,
 your changes are not written over theirs: you are shown what they changed, and
-you discard yours and make them again. While the gateway does not run, the UI
-cannot check the certificates and keys it may not read.
+you discard yours and make them again. Nor is a point list written over that
+`gateway.toml` does not name yet, unless it holds the same: the page names it.
+While the gateway does not run, the UI cannot check the certificates and keys it
+may not read.
 
 ### Roll back
 
@@ -759,7 +761,8 @@ certificates and keys they name.
 
 Every apply and rollback goes into the log with the user, the time and the lines
 that changed: of `gateway.toml` at most 100, of the point list at most 20, and
-never all of the list.
+never all of the list. What follows `key =`, and any line that speaks of a
+password, secret or token, is not logged.
 
 ```sh
 journalctl -u tiegate-ui | grep -E 'applied a configuration|rolled back|changed'

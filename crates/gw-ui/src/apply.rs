@@ -11,12 +11,10 @@ use gw_core::exchange::{self, Exchange, Files, Outcome, Reply, Request};
 use similar::{ChangeTag, TextDiff};
 use tracing::{info, warn};
 
-use crate::draft::{self, Draft};
+use crate::draft::{self, Draft, LIST};
 use crate::edit;
 use crate::versions::Versions;
 
-/// The list a configuration without one is given.
-const LIST: &str = "points.csv";
 /// What a new list holds: the columns every list has.
 const EMPTY_LIST: &str = "partner,domain,name,type\n";
 /// How long the gateway is waited for to check, and to take over: a partner
@@ -64,21 +62,58 @@ pub fn propose(path: &Path, draft: Option<Draft>) -> Result<Proposed, String> {
             disk,
         });
     }
-    let config = edit::with_point_list(&draft.files.config, LIST)?;
-    // A list the draft does not change stays as it is now.
-    let mut points = if draft.files.points == draft.base.points {
-        disk.points.clone()
+    let new = if draft.restored.is_some() {
+        // An earlier version goes back as it was, both files.
+        let mut files = draft.files;
+        if files.points.is_empty() {
+            EMPTY_LIST.clone_into(&mut files.points);
+        }
+        files
     } else {
-        draft.files.points
+        let config = edit::with_point_list(&draft.files.config, LIST)?;
+        // A list the draft does not change stays as it is now.
+        let mut points = if draft.files.points == draft.base.points {
+            disk.points.clone()
+        } else {
+            draft.files.points
+        };
+        if points.is_empty() {
+            EMPTY_LIST.clone_into(&mut points);
+        }
+        Files { config, points }
     };
-    if points.is_empty() {
-        EMPTY_LIST.clone_into(&mut points);
-    }
+    unseen_list(path, &disk, &new)?;
     Ok(Proposed::Ready(Proposal {
-        new: Files { config, points },
+        new,
         disk,
         restored: draft.restored,
     }))
+}
+
+/// A list that the configuration comes to name holds what nobody has been
+/// shown: it is not written over.
+fn unseen_list(path: &Path, disk: &Files, new: &Files) -> Result<(), String> {
+    let Some(list) = config::point_list(path, &new.config) else {
+        return Ok(());
+    };
+    // Without a name, `disk` holds what the usual list does.
+    let now = config::point_list(path, &disk.config);
+    let now = now.unwrap_or_else(|| path.with_file_name(LIST));
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    if real(&now) == real(&list) {
+        return Ok(());
+    }
+    match std::fs::read_to_string(&list) {
+        Ok(text) if text != new.points => Err(format!(
+            "{} is there and holds something else, while gateway.toml does not name it. It is \
+             not written over: name it in gateway.toml, or move it away.",
+            list.display()
+        )),
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(format!("{} cannot be read: {error}", list.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// What a check has found.
@@ -145,18 +180,25 @@ fn unwritable(error: &std::io::Error) -> String {
 struct Written(Vec<(PathBuf, Option<String>, String)>);
 
 impl Written {
-    /// Puts back what was there, where nobody has written since.
-    fn put_back(&self) -> Result<(), String> {
+    /// Puts back what was there, and tells which files are left as they are
+    /// because somebody has written them since, or cannot be written.
+    fn put_back(&self) -> Vec<PathBuf> {
+        let mut left = Vec::new();
         for (path, before, after) in self.0.iter().rev() {
-            // A file there was none before is left: nothing names it.
-            let Some(before) = before else {
-                continue;
-            };
-            if std::fs::read_to_string(path).is_ok_and(|now| now == *after) {
-                replace(path, before)?;
+            let ours = std::fs::read_to_string(path).is_ok_and(|now| now == *after);
+            let back = ours
+                && match before {
+                    Some(before) => replace(path, before).is_ok(),
+                    // There was none: what a link names goes, not the link.
+                    None => std::fs::canonicalize(path)
+                        .and_then(std::fs::remove_file)
+                        .is_ok(),
+                };
+            if !back {
+                left.push(path.clone());
             }
         }
-        Ok(())
+        left
     }
 }
 
@@ -166,8 +208,8 @@ fn replace(path: &Path, text: &str) -> Result<(), String> {
 }
 
 /// Writes what of `new` differs from the files, the list before the file that
-/// names it.
-fn write(path: &Path, new: &Files) -> Result<Written, String> {
+/// names it. Where that fails, the second value tells whether all is as it was.
+fn write(path: &Path, new: &Files) -> Result<Written, (String, bool)> {
     let mut written = Written(Vec::new());
     let list = config::point_list(path, &new.config).map(|list| (list, &new.points));
     let config = (path.to_owned(), &new.config);
@@ -175,14 +217,16 @@ fn write(path: &Path, new: &Files) -> Result<Written, String> {
         let before = match std::fs::read_to_string(&path) {
             Ok(before) => Some(before),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(format!("{} cannot be read: {error}", path.display())),
+            Err(error) => {
+                let error = format!("{} cannot be read: {error}", path.display());
+                return Err((error, written.put_back().is_empty()));
+            }
         };
         if before.as_ref() == Some(text) {
             continue;
         }
         if let Err(error) = replace(&path, text) {
-            written.put_back()?;
-            return Err(error);
+            return Err((error, written.put_back().is_empty()));
         }
         written.0.push((path, before, text.clone()));
     }
@@ -197,8 +241,17 @@ pub enum Done {
     Saved,
     /// The files are written; the gateway has not said what it made of them.
     Unanswered,
-    /// The gateway did not take them, and the old files are back.
-    Refused(Reply),
+    /// The gateway did not take them.
+    Refused {
+        reply: Reply,
+        /// Whether a file had been written at all: what was edited by hand is
+        /// there already.
+        written: bool,
+        /// Files that do not hold again what they held before.
+        left: Vec<PathBuf>,
+    },
+    /// The files are not what was checked any more; nothing was written.
+    Overtaken,
 }
 
 /// Replaces the files by those of `proposal`, which has passed the check, and
@@ -210,6 +263,10 @@ pub async fn apply(
     user: &str,
     proposal: &Proposal,
 ) -> Result<Done, String> {
+    // The check takes its time, and somebody may have written meanwhile.
+    if draft::on_disk(path)? != proposal.disk {
+        return Ok(Done::Overtaken);
+    }
     let alive = exchange.alive();
     let running = exchange.running().map(|running| running.files);
     // What gives way: the files, or, where somebody has written them already,
@@ -218,51 +275,64 @@ pub async fn apply(
         Some(running) if proposal.disk == proposal.new => running,
         _ => &proposal.disk,
     };
-    let kept = if old.config.is_empty() || *old == proposal.new {
+    let kept = if old.config.is_empty() || *old == proposal.new || versions.latest_is(old) {
         None
     } else {
         let kept = versions.keep(old, user);
         Some(kept.map_err(|error| format!("the old files cannot be kept: {error}"))?)
     };
     let forget = || kept.iter().for_each(|id| versions.remove(id));
-    let written = write(path, &proposal.new).inspect_err(|_| forget())?;
+    let written = write(path, &proposal.new).map_err(|(error, all_back)| {
+        if all_back {
+            forget();
+        }
+        error
+    })?;
     let done = if alive {
         let request = Request::Reload {
             expected: Some(proposal.new.clone()),
         };
         match exchange.request(&request, RELOAD_PATIENCE).await {
-            Ok(Some(reply)) => match reply.outcome {
-                Outcome::Applied | Outcome::Unchanged => Done::Applied(reply),
-                _ => Done::Refused(reply),
-            },
+            Ok(Some(reply)) => made_of(exchange, &proposal.new, reply),
             // It may still be at it, or have done it and not said so.
             Ok(None) => Done::Unanswered,
             Err(error) => {
-                written.put_back()?;
-                forget();
+                if written.put_back().is_empty() {
+                    forget();
+                }
                 return Err(unwritable(&error));
             }
         }
     } else {
         Done::Saved
     };
-    let what = match (&done, proposal.restored) {
-        (Done::Refused(_), _) => {
-            written.put_back()?;
-            forget();
+    let taken = match done {
+        Done::Refused { reply, .. } => {
+            let left = written.put_back();
+            let written = !written.0.is_empty();
+            // The copy stays where it is the only one of what was there.
+            if written && left.is_empty() {
+                forget();
+            }
             warn!(
                 user,
-                "the gateway did not take the configuration over; the old files are back"
+                written,
+                ?left,
+                "the gateway did not take the configuration over"
             );
-            return Ok(done);
+            return Ok(Done::Refused {
+                reply,
+                written,
+                left,
+            });
         }
-        (_, Some(_)) => "rolled back to an earlier configuration",
-        _ => "applied a configuration",
-    };
-    let taken = match done {
         Done::Applied(_) => "taken over",
         Done::Saved => "saved; the gateway does not run",
         _ => "saved; the gateway has not answered",
+    };
+    let what = match proposal.restored {
+        Some(_) => "rolled back to an earlier configuration",
+        None => "applied a configuration",
     };
     info!(
         user,
@@ -273,6 +343,26 @@ pub async fn apply(
     log_differences(user, old, &proposal.new);
     versions.prune();
     Ok(done)
+}
+
+/// What the gateway's answer to a reload of `new` means.
+fn made_of(exchange: &Exchange, new: &Files, reply: Reply) -> Done {
+    match reply.outcome {
+        Outcome::Applied | Outcome::Unchanged => Done::Applied(reply),
+        // A gateway that was started anew answers so, having read the files.
+        Outcome::Failed if exchange.running().is_some_and(|now| now.files == *new) => {
+            Done::Applied(Reply {
+                outcome: Outcome::Applied,
+                problems: Vec::new(),
+                messages: vec!["the gateway was started anew and has read these files".to_owned()],
+            })
+        }
+        _ => Done::Refused {
+            reply,
+            written: true,
+            left: Vec::new(),
+        },
+    }
 }
 
 /// The lines that differ, with a few around them: `-` gone, `+` new, a space
@@ -304,6 +394,34 @@ pub fn holds_a_key(old: &str, new: &str) -> bool {
     old.contains("PRIVATE KEY") || new.contains("PRIVATE KEY")
 }
 
+/// A changed line as it goes into the log. What stands for a private key or a
+/// password may be one, written there by mistake, so it is left out.
+fn without_secrets(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let named = ["pass", "pwd", "secret", "token"];
+    // What stands before any `=` but the last part of the line.
+    let sets_key = lower.split('=').rev().skip(1).any(|before| {
+        let name = before.trim_end().trim_end_matches(['"', '\'']);
+        name.ends_with("key")
+    });
+    if !sets_key && !named.iter().any(|word| lower.contains(word)) {
+        return line.to_owned();
+    }
+    match line.split_once('=') {
+        Some((name, _)) => format!("{name}= (not logged)"),
+        None => "(not logged)".to_owned(),
+    }
+}
+
+/// Whether a secret may run over several lines of one of the two, where it
+/// cannot be told line by line.
+fn long_secret(old: &str, new: &str) -> bool {
+    let long = |line: &str| {
+        (line.contains("\"\"\"") || line.contains("'''")) && without_secrets(line) != line
+    };
+    old.lines().chain(new.lines()).any(long)
+}
+
 /// The changed lines that may go into the log, and how many there are. Never
 /// all of a point list.
 fn loggable(old: &str, new: &str, most: usize, list: bool) -> (Vec<String>, usize) {
@@ -311,7 +429,7 @@ fn loggable(old: &str, new: &str, most: usize, list: bool) -> (Vec<String>, usiz
         .into_iter()
         .flatten()
         .filter(|(sign, _)| *sign != ' ')
-        .map(|(sign, line)| format!("{sign} {line}"))
+        .map(|(sign, line)| format!("{sign} {}", without_secrets(&line)))
         .collect();
     let count = changed.len();
     // The first line of a list names its columns.
@@ -341,10 +459,10 @@ fn log_differences(user: &str, old: &Files, new: &Files) {
         if old == new {
             continue;
         }
-        if holds_a_key(old, new) {
+        if holds_a_key(old, new) || (!list && long_secret(old, new)) {
             info!(
                 user,
-                file, "changed; not shown: a private key is written into it"
+                file, "changed; not shown: a key or password is written into it"
             );
             continue;
         }
@@ -370,6 +488,23 @@ mod tests {
         assert!(changed.contains(&('+', "B".to_owned())));
         assert!(changed.contains(&('-', "b".to_owned())));
         assert!(differences("a\n", "a\n").is_empty());
+    }
+
+    #[test]
+    fn what_may_be_a_password_is_not_logged() {
+        for line in [
+            "key = \"hunter2\"",
+            "tls = { certificate = \"a\", key = \"hunter2\" }",
+            "password=\"hunter2\"",
+            "# the password is hunter2",
+        ] {
+            let logged = without_secrets(line);
+            assert!(!logged.contains("hunter2"), "{logged}");
+        }
+        for line in ["host = \"broker\"", "[mqtt]", "keepalive_s = 30"] {
+            assert_eq!(without_secrets(line), line);
+        }
+        assert!(long_secret("key = \"\"\"\nhunter2\n\"\"\"\n", ""));
     }
 
     #[test]

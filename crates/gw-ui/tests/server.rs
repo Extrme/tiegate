@@ -185,6 +185,15 @@ impl Drop for Gateway {
 
 /// Finds nothing wrong in a check and answers all else with `outcome`.
 fn gateway(folder: &Path, outcome: Outcome) -> Gateway {
+    gateway_doing(folder, outcome, |_, _| {})
+}
+
+/// Like [`gateway`], and does `meanwhile` before it answers.
+fn gateway_doing(
+    folder: &Path,
+    outcome: Outcome,
+    meanwhile: impl Fn(&Request, &Exchange) + Send + 'static,
+) -> Gateway {
     let exchange = Exchange::new(folder.join("exchange"));
     exchange.beat().unwrap();
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -198,6 +207,7 @@ fn gateway(folder: &Path, outcome: Outcome) -> Gateway {
                     Request::Check { .. } => Outcome::Passed,
                     _ => outcome,
                 };
+                meanwhile(&request, &of);
                 noted.lock().unwrap().push(request);
                 let reply = Reply {
                     outcome,
@@ -528,6 +538,8 @@ async fn a_partner_and_both_outputs_are_set_up_from_nothing() {
 
     let config = gw_core::config::load(&ui.folder.join("gateway.toml")).unwrap();
     assert_eq!(config.partners.len(), 1);
+    // The list that was there before there was a configuration stays.
+    assert_eq!(config.points.len(), 1);
     assert!(config.opcua.is_some() && config.mqtt.is_some());
     // What has a default stayed out.
     let file = ui.file("gateway.toml");
@@ -1079,4 +1091,128 @@ async fn files_edited_by_hand_can_be_set_back_to_what_runs() {
     assert_eq!(ui.apply(&cookie).await.status, 200);
     assert!(ui.file("gateway.toml").contains("domain = \"RUNS\""));
     assert_eq!(kept(&ui), 1);
+}
+
+/// The two files of [`with_config`] with another domain, as the gateway may run
+/// them.
+fn running(domain: &str) -> Files {
+    Files {
+        config: CONFIG.replace("domain = \"D\"", &format!("domain = \"{domain}\"")),
+        points: POINTS.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn what_is_written_while_the_gateway_checks_stays() {
+    let ui = with_config("meanwhile").await;
+    let by_hand = CONFIG.replace("TABLE_1", "TABLE_9");
+    let (file, text) = (ui.folder.join("gateway.toml"), by_hand.clone());
+    let (cookie, _) = ui.sign_in("emil").await;
+    change_domain(&ui, &cookie, "OTHER").await;
+    let page = ui.get("/apply", Some(&cookie)).await;
+    let fields = encoded(&form_of(&page.body, "/apply"));
+    let gateway = gateway_doing(&ui.folder, Outcome::Applied, move |request, _| {
+        if matches!(request, Request::Check { .. }) {
+            std::fs::write(&file, &text).unwrap();
+        }
+    });
+    let refused = ui.post("/apply", Some(&cookie), &fields).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body.contains("while this was being checked"));
+    assert!(gateway.reloads().is_empty());
+    assert_eq!(both(&ui), (by_hand, POINTS.to_owned()));
+    assert_eq!(kept(&ui), 0);
+}
+
+#[tokio::test]
+async fn a_gateway_started_anew_has_the_new_files() {
+    let ui = with_config("anew").await;
+    let _gateway = gateway_doing(&ui.folder, Outcome::Failed, |request, exchange| {
+        if let Request::Reload { expected } = request {
+            exchange.set_running(expected.as_ref().unwrap()).unwrap();
+        }
+    });
+    let (cookie, _) = ui.sign_in("emil").await;
+    change_domain(&ui, &cookie, "OTHER").await;
+    let applied = ui.apply(&cookie).await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    assert!(applied.body.contains("started anew"), "{}", applied.body);
+    assert!(ui.file("gateway.toml").contains("OTHER"));
+}
+
+#[tokio::test]
+async fn what_could_not_be_put_back_is_said_and_kept() {
+    let ui = with_config("not-back").await;
+    let list = ui.folder.join("points.csv");
+    let _gateway = gateway_doing(&ui.folder, Outcome::Refused, move |request, _| {
+        if matches!(request, Request::Reload { .. }) {
+            std::fs::write(&list, "by hand\n").unwrap();
+        }
+    });
+    let (cookie, _) = ui.sign_in("emil").await;
+    // A change of both files.
+    let added = "partner,domain,name,type\nnorth,D,current,real\n";
+    let shown = ui.get("/points/import", Some(&cookie)).await;
+    let mut fields = hidden_of(&shown.body, "/points/import", &["csrf", "version"]);
+    fields.push(("csv".into(), added.into()));
+    let shown = ui
+        .post("/points/import", Some(&cookie), &encoded(&fields))
+        .await;
+    let fields = encoded(&form_of(&shown.body, "/points/import/apply"));
+    ui.post("/points/import/apply", Some(&cookie), &fields)
+        .await;
+    change_domain(&ui, &cookie, "OTHER").await;
+
+    let refused = ui.apply(&cookie).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body.contains("Not all old files are back"));
+    assert_eq!(both(&ui), (CONFIG.to_owned(), "by hand\n".to_owned()));
+    assert_eq!(kept(&ui), 1, "the only copy of the old list");
+}
+
+#[tokio::test]
+async fn an_edit_by_hand_that_is_not_taken_is_not_said_to_be_undone() {
+    let ui = with_config("not-undone").await;
+    let gateway = gateway(&ui.folder, Outcome::Failed);
+    gateway.exchange.set_running(&running("RUNS")).unwrap();
+    let (cookie, _) = ui.sign_in("emil").await;
+    let refused = ui.apply(&cookie).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(
+        refused.body.contains("Nothing was written"),
+        "{}",
+        refused.body
+    );
+    assert!(!refused.body.contains("Your changes"), "{}", refused.body);
+    // What runs can be had back, and is kept once however often one tries.
+    assert_eq!(ui.apply(&cookie).await.status, 409);
+    assert_eq!(kept(&ui), 1);
+}
+
+#[tokio::test]
+async fn a_rollback_writes_over_nothing_it_has_not_shown() {
+    let ui = with_config("rollback-unseen").await;
+    let (cookie, token) = ui.sign_in("emil").await;
+    change_domain(&ui, &cookie, "OTHER").await;
+    assert_eq!(ui.apply(&cookie).await.status, 200);
+    let page = ui.get("/versions", Some(&cookie)).await;
+    let id = page.body.split("href=\"/versions/").nth(1).unwrap();
+    let restore = format!("/versions/{}/restore", id.split('"').next().unwrap());
+    let body = format!("csrf={token}");
+
+    // The list is written between choosing the version and applying it.
+    assert_eq!(ui.post(&restore, Some(&cookie), &body).await.status, 303);
+    std::fs::write(ui.folder.join("points.csv"), "by hand\n").unwrap();
+    assert_eq!(ui.get("/apply", Some(&cookie)).await.status, 409);
+
+    // Another list is named by now, and the version would write over the one
+    // it names.
+    let other = ui.file("gateway.toml").replace("points.csv", "new.csv");
+    std::fs::write(ui.folder.join("gateway.toml"), &other).unwrap();
+    std::fs::write(ui.folder.join("new.csv"), POINTS).unwrap();
+    assert_eq!(ui.post(&restore, Some(&cookie), &body).await.status, 303);
+    let page = ui.get("/apply", Some(&cookie)).await;
+    assert!(page.body.contains("holds something else"), "{}", page.body);
+    assert_eq!(ui.file("points.csv"), "by hand\n");
+    assert_eq!(ui.file("gateway.toml"), other);
 }

@@ -27,14 +27,22 @@ package=$work/package
 # Not below /usr/share/doc, which some hosts leave out.
 share=$package/usr/share/tiegate
 
-for binary in gatewayd tase2-cli; do
+for binary in gatewayd tase2-cli tiegate-ui; do
+    # cargo cyclonedx names the SBOM after the crate.
+    crate=$binary
+    if [ "$binary" = tiegate-ui ]; then
+        crate=gw-ui
+    fi
     install -Dm755 "$root/target/$target/release/$binary" "$package/usr/bin/$binary"
-    install -Dm644 "$root/crates/$binary/$binary.cdx.json" "$share/$binary.cdx.json"
+    install -Dm644 "$root/crates/$crate/$crate.cdx.json" "$share/$binary.cdx.json"
 done
-install -Dm644 "$root/packaging/tiegate.service" "$package/usr/lib/systemd/system/tiegate.service"
+for unit in tiegate tiegate-ui; do
+    install -Dm644 "$root/packaging/$unit.service" "$package/usr/lib/systemd/system/$unit.service"
+done
 install -Dm644 "$root/packaging/tiegate.sysusers" "$package/usr/lib/sysusers.d/tiegate.conf"
 install -Dm644 "$root/packaging/tiegate.tmpfiles" "$package/usr/lib/tmpfiles.d/tiegate.conf"
-for file in packaging/listen-low-port.conf config/gateway.example.toml config/points.example.csv; do
+for file in packaging/listen-low-port.conf config/gateway.example.toml config/points.example.csv \
+    config/ui.example.toml; do
     install -m644 "$root/$file" "$share/"
 done
 
@@ -45,7 +53,7 @@ notices() {
     echo
     echo "The programs contain the crates below, unchanged. The source of each"
     echo "is on https://crates.io under its name and version."
-    (cd "$root" && cargo tree --locked -p gatewayd -p tase2-cli --target "$target" \
+    (cd "$root" && cargo tree --locked -p gatewayd -p tase2-cli -p gw-ui --target "$target" \
         -e normal --prefix none -f '{p}|{l}') | tr -d '\r' |
         sed 's/ (proc-macro)//; s/ (\*)$//' | grep '|' | grep -v ' (' | sort -u |
         while IFS='|' read -r crate licence; do
@@ -97,6 +105,6 @@ done
 mkdir -p "$out"
 name=tiegate_${version}_$arch
 dpkg-deb --root-owner-group --build "$package" "$out/$name.deb"
-for binary in gatewayd tase2-cli; do
+for binary in gatewayd tase2-cli tiegate-ui; do
     cp "$share/$binary.cdx.json" "$out/${name}_$binary.cdx.json"
 done

@@ -20,7 +20,8 @@ if [ "$1" = configure ]; then
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
         if [ -n "$2" ]; then
-            systemctl try-restart tiegate.service
+            # The UI only where the operator has started it.
+            systemctl try-restart tiegate.service tiegate-ui.service
         fi
     fi
 fi

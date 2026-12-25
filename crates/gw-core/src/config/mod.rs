@@ -8,6 +8,7 @@
 
 mod outputs;
 mod partners;
+mod plan;
 mod points;
 
 use std::fmt;
@@ -22,6 +23,8 @@ use tase2_client::transfer_sets::ReportSettings;
 use tase2_osi::association::OsiAddress;
 
 use crate::point::PointId;
+
+pub use plan::{Change, Plan};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -103,7 +106,7 @@ pub struct Mqtt {
 pub const STATE_CHANGE_LIMIT: usize = 10_000;
 
 /// One partner control centre and what we have agreed with it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Partner {
     /// Our name for it, used in the point list and in what we publish.
     pub name: String,
@@ -319,7 +322,7 @@ impl Config {
 }
 
 /// One thing that is wrong, and where.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Problem {
     pub file: PathBuf,
     pub line: Option<u64>,
@@ -359,37 +362,99 @@ impl Problems {
     }
 }
 
+/// What the files of a configuration hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Texts {
+    /// The TOML file.
+    pub config: String,
+    /// The point list, if the TOML names one.
+    pub points: Option<Vec<u8>>,
+}
+
+fn problem(file: &Path, message: String) -> Vec<Problem> {
+    vec![Problem {
+        file: file.to_owned(),
+        line: None,
+        message,
+    }]
+}
+
+/// Where the point list that `config`, the text of the file at `path`, names
+/// is; `None` if it names none that can be told.
+pub fn point_list(path: &Path, config: &str) -> Option<PathBuf> {
+    let (root, _) = toml::de::DeTable::parse_recoverable(config);
+    let named = root.get_ref().iter();
+    let named = named
+        .filter(|(key, _)| key.get_ref() == "points")
+        .find_map(|(_, value)| value.get_ref().as_str());
+    named.map(|list| path.parent().unwrap_or(Path::new("")).join(list))
+}
+
+/// Reads the configuration file at `path` and the point list it names, without
+/// judging what they hold.
+pub fn read_texts(path: &Path) -> Result<Texts, Vec<Problem>> {
+    let read = |file: &Path| {
+        std::fs::read(file).map_err(|error| problem(file, format!("cannot be read: {error}")))
+    };
+    let config = String::from_utf8(read(path)?)
+        .map_err(|_| problem(path, "is not valid UTF-8".to_owned()))?;
+    let list = point_list(path, &config).map(|list| read(&list));
+    match list.transpose() {
+        Ok(points) => Ok(Texts { config, points }),
+        // What else is wrong with the file is to be said too.
+        Err(mut found) => {
+            let texts = Texts {
+                config,
+                points: None,
+            };
+            if let Err(mut more) = judge(path, &texts, None, true) {
+                more.retain(|one| one.file == path);
+                found.splice(0..0, more);
+            }
+            Err(found)
+        }
+    }
+}
+
 /// Reads the configuration at `path` and the point list it names. Paths in it
 /// are relative to its folder. Nothing is connected to.
 pub fn load(path: &Path) -> Result<Config, Vec<Problem>> {
-    read(path, None, true)
+    judge(path, &read_texts(path)?, None, true)
 }
 
 /// Like [`load`], for a gateway that may not write next to its configuration:
 /// what it writes (the MQTT buffer, captures, the certificate store of OPC UA)
 /// is relative to `state` instead.
 pub fn load_writing_to(path: &Path, state: &Path) -> Result<Config, Vec<Problem>> {
-    read(path, Some(state), true)
+    judge(path, &read_texts(path)?, Some(state), true)
+}
+
+/// Like [`load`] or [`load_writing_to`], for texts that are not, or not yet,
+/// in the files: `path` is where the TOML file is or would be.
+pub fn load_texts(
+    path: &Path,
+    texts: &Texts,
+    state: Option<&Path>,
+) -> Result<Config, Vec<Problem>> {
+    judge(path, texts, state, true)
 }
 
 /// Like [`load`], but a point list need not be named: enough to reach a partner
 /// before the gateway is configured.
 pub fn load_profile(path: &Path) -> Result<Config, Vec<Problem>> {
-    read(path, None, false)
+    judge(path, &read_texts(path)?, None, false)
 }
 
-fn read(path: &Path, state: Option<&Path>, points_needed: bool) -> Result<Config, Vec<Problem>> {
+fn judge(
+    path: &Path,
+    texts: &Texts,
+    state: Option<&Path>,
+    points_needed: bool,
+) -> Result<Config, Vec<Problem>> {
     let mut problems = Problems::new(path);
     let folder = path.parent().unwrap_or(Path::new(""));
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) => {
-            problems.add(None, format!("cannot be read: {error}"));
-            return Err(problems.found);
-        }
-    };
     let written = state.unwrap_or(folder);
-    let file = partners::read(&text, folder, written, points_needed, &mut problems);
+    let file = partners::read(&texts.config, folder, written, points_needed, &mut problems);
     let mut found = problems.found;
 
     let mut points = Vec::new();
@@ -400,7 +465,10 @@ fn read(path: &Path, state: Option<&Path>, points_needed: bool) -> Result<Config
         let mut notes = Problems::new(&path);
         let partners = file.all_named.then_some(file.partner_names.as_slice());
         let names = &file.partner_names;
-        points = points::read(&path, partners, names, &mut problems, &mut notes);
+        // A list that could not be read has been said to be so already.
+        if let Some(content) = &texts.points {
+            points = points::read(content, partners, names, &mut problems, &mut notes);
+        }
         found.append(&mut problems.found);
         remarks = notes.found;
     }

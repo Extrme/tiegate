@@ -250,6 +250,8 @@ struct Driver<T> {
     remains: bool,
     /// Whether a transfer set could not be stopped.
     unstopped: bool,
+    /// Why the connection is locked from the start, if it is.
+    locked_from_start: Option<Refusal>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -932,6 +934,9 @@ impl<T: Transport> Driver<T> {
         // Numbers the attempts, so that the lines of one are told from those
         // of the next.
         let mut association: u64 = 0;
+        if let Some(refusal) = self.locked_from_start.take() {
+            self.locked(refusal).await?;
+        }
         loop {
             self.was_active = false;
             association += 1;
@@ -971,6 +976,16 @@ impl<T: Transport> Driver<T> {
 
 /// Starts to keep the connection to a partner.
 pub fn start<T: Transport>(transport: T, settings: Settings) -> Session {
+    spawn(transport, settings, None)
+}
+
+/// Like [`start`], for a partner whose connection was locked when the session
+/// before this one ended: nothing is opened until a person releases it.
+pub fn start_locked<T: Transport>(transport: T, settings: Settings, refusal: Refusal) -> Session {
+    spawn(transport, settings, Some(refusal))
+}
+
+fn spawn<T: Transport>(transport: T, settings: Settings, locked: Option<Refusal>) -> Session {
     let (event_sender, events) = mpsc::channel(EVENTS);
     let (release, released) = mpsc::channel(1);
     let (end, ending) = watch::channel(false);
@@ -985,6 +1000,7 @@ pub fn start<T: Transport>(transport: T, settings: Settings) -> Session {
         was_active: false,
         remains: false,
         unstopped: false,
+        locked_from_start: locked,
     };
     let task = tokio::spawn(async move {
         let _ = driver.run().await;

@@ -355,7 +355,7 @@ fn certificates(folder: &Path) {
 }
 
 /// The certificate of the OPC UA user, as the gateway's configuration names it.
-fn operator(folder: &Path) -> (PathBuf, PathBuf) {
+pub fn operator(folder: &Path) -> (PathBuf, PathBuf) {
     let data = X509Data {
         key_size: 2048,
         common_name: "operator".to_owned(),
@@ -471,7 +471,11 @@ async fn connect(client: &mut Client, url: &str, user: IdentityToken) -> Option<
 }
 
 /// Connects as a client that a person lets in after its first attempt.
-async fn session(folder: &Path, url: &str, user: &(PathBuf, PathBuf)) -> (Client, Arc<Session>) {
+pub async fn session(
+    folder: &Path,
+    url: &str,
+    user: &(PathBuf, PathBuf),
+) -> (Client, Arc<Session>) {
     let trying = async {
         loop {
             let mut client = client(folder);
@@ -493,7 +497,7 @@ async fn session(folder: &Path, url: &str, user: &(PathBuf, PathBuf)) -> (Client
 }
 
 /// The index the server gives its namespace.
-async fn namespace(session: &Session) -> u16 {
+pub async fn namespace(session: &Session) -> u16 {
     let read = ReadValueId::new_value(NodeId::new(0, 2255_u32));
     let values = session
         .read(&[read], TimestampsToReturn::Neither, 0.0)

@@ -8,13 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gw_core::config::Point;
-use gw_core::image::Subscription;
+use gw_core::image::{Filter, Subscription};
+use gw_core::point::PointId;
 use gw_core::status::PartnerStatus;
 use opcua::crypto::{ApplicationCertificateKind, CertificateStore, SecurityPolicy, X509};
 use opcua::server::diagnostics::NamespaceMetadata;
 use opcua::server::node_manager::memory::{SimpleNodeManager, simple_node_manager};
 use opcua::server::{ServerBuilder, ServerHandle};
-use opcua::types::{DateTime, MessageSecurityMode};
+use opcua::types::{DateTime, MessageSecurityMode, NodeId};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -107,6 +108,13 @@ fn check_users(paths: &[PathBuf], users: &[X509]) -> Result<(), Error> {
     Ok(())
 }
 
+fn shown(points: &[Point]) -> HashMap<PointId, Point> {
+    let shown = points.iter().filter(|point| point.mapping.opcua);
+    shown
+        .map(|point| (point.id.clone(), point.clone()))
+        .collect()
+}
+
 /// A running server. Dropping it ends it.
 pub struct Server {
     handle: ServerHandle,
@@ -116,6 +124,10 @@ pub struct Server {
     /// Of our namespace.
     index: u16,
     feed: Option<JoinHandle<()>>,
+    /// Which points what [`follow`](Self::follow) was given does not follow.
+    filter: Option<Filter>,
+    /// The points that have nodes.
+    points: HashMap<PointId, Point>,
     /// The tasks that keep the status nodes of each partner.
     status_feeds: HashMap<String, JoinHandle<()>>,
 }
@@ -208,6 +220,8 @@ impl Server {
             manager,
             index,
             feed: None,
+            filter: None,
+            points: shown(points),
             status_feeds: HashMap::new(),
         })
     }
@@ -223,6 +237,7 @@ impl Server {
         let manager = Arc::clone(&self.manager);
         let subscriptions = Arc::clone(self.handle.subscriptions());
         let index = self.index;
+        self.filter = Some(subscription.filter());
         let before = self.feed.take();
         if let Some(before) = &before {
             before.abort();
@@ -284,6 +299,67 @@ impl Server {
             diagnostics::abandoned(&mut space, &subscriptions, index, &name, &shown);
         });
         self.status_feeds.insert(partner, feed);
+    }
+
+    /// Takes over `points` as a reload gives them, without closing anything:
+    /// nodes are added, removed and renamed, and those that stay are left
+    /// alone, so that who subscribes to them goes on being told.
+    ///
+    /// The subscription it follows is told which points it need not follow.
+    /// Returns those that have new nodes, which have no value yet.
+    pub fn update(&mut self, points: &[Point]) -> Vec<PointId> {
+        if let Some(filter) = &self.filter {
+            let without = points.iter().filter(|point| !point.mapping.opcua);
+            filter.skip(without.map(|point| point.id.clone()).collect());
+        }
+        let wanted = shown(points);
+        // A point of another type gets a new node.
+        let same = |point: &Point, other: Option<&Point>| {
+            other.is_some_and(|other| other.kind == point.kind)
+        };
+        let removed: Vec<PointId> = self
+            .points
+            .values()
+            .filter(|point| !same(point, wanted.get(&point.id)))
+            .map(|point| point.id.clone())
+            .collect();
+        let new: Vec<&Point> = points
+            .iter()
+            .filter(|point| point.mapping.opcua && !same(point, self.points.get(&point.id)))
+            .collect();
+        let renamed = points.iter().filter(|point| {
+            let held = self.points.get(&point.id);
+            same(point, held)
+                && point.mapping.opcua
+                && held.is_some_and(|held| held.display_name() != point.display_name())
+        });
+        {
+            let subscriptions = self.handle.subscriptions();
+            let mut space = self.manager.address_space().write();
+            nodes::remove(&mut space, subscriptions, self.index, &removed);
+            nodes::prune(&mut space, self.index, self.points.keys(), wanted.keys());
+            nodes::add(&mut space, self.index, new.iter().copied());
+            for point in renamed {
+                nodes::rename(&mut space, self.index, point);
+            }
+        }
+        let new = new.iter().map(|point| point.id.clone()).collect();
+        self.points = wanted;
+        new
+    }
+
+    /// Stops showing the status of `partner`, which is gone.
+    pub async fn forget(&mut self, partner: &str) {
+        if let Some(feed) = self.status_feeds.remove(partner) {
+            feed.abort();
+            let _ = feed.await;
+        }
+        let mut space = self.manager.address_space().write();
+        diagnostics::remove(&mut space, self.index, partner);
+        if !self.points.keys().any(|point| point.partner() == partner) {
+            let folder = NodeId::new(self.index, nodes::escape(partner));
+            space.delete(&folder, true);
+        }
     }
 
     /// Whether it serves and follows the image; a task of it that has ended

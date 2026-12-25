@@ -15,6 +15,10 @@ use redb::{Builder, Database, ReadableDatabase, ReadableTable, TableDefinition, 
 
 const COUNTS: TableDefinition<&str, u64> = TableDefinition::new("counts");
 
+/// The topics each partner has, or has had and not yet cleared, a retained
+/// message on.
+const TOPICS: TableDefinition<(&str, &str), ()> = TableDefinition::new("topics");
+
 /// The number the next record gets.
 const NEXT: &str = "next";
 
@@ -103,7 +107,7 @@ pub struct Buffer {
     database: RwLock<Option<Database>>,
     opener: Opener,
     path: String,
-    limit: u64,
+    limit: AtomicU64,
     /// Accesses that have failed.
     errors: AtomicU64,
     /// The last change did not get to the disk.
@@ -114,7 +118,7 @@ impl std::fmt::Debug for Buffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Buffer")
             .field("path", &self.path)
-            .field("limit", &self.limit)
+            .field("limit", &self.limit())
             .finish_non_exhaustive()
     }
 }
@@ -146,13 +150,14 @@ impl Buffer {
             database: RwLock::new(None),
             opener,
             path,
-            limit,
+            limit: AtomicU64::new(limit),
             errors: AtomicU64::new(0),
             failing: AtomicBool::new(false),
         };
         buffer.change(|database| {
             let transaction = database.begin_write()?;
             transaction.open_table(COUNTS)?;
+            transaction.open_table(TOPICS)?;
             transaction.commit()?;
             Ok(())
         })?;
@@ -253,7 +258,8 @@ impl Buffer {
                     number += 1;
                 }
                 let mut discarded = Discarded::default();
-                while bytes > self.limit {
+                let limit = self.limit();
+                while bytes > limit {
                     let set_aside = refused.pop_first()?.map(|(_, held)| {
                         let held = held.value();
                         let state = held.first() == Some(&STATE);
@@ -411,7 +417,76 @@ impl Buffer {
 
     /// The most the records of one partner may take.
     pub fn limit(&self) -> u64 {
-        self.limit
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    /// Changes the limit. What is past a lower one goes when the partner's
+    /// next record is stored.
+    pub fn set_limit(&self, limit: u64) {
+        self.limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// Notes that `partner` is about to have retained messages on `topics`, and
+    /// gives all that are noted of it.
+    pub fn note_topics(
+        &self,
+        partner: &str,
+        topics: &[String],
+    ) -> Result<Vec<String>, BufferError> {
+        self.change(|database| {
+            let transaction = database.begin_write()?;
+            let noted = {
+                let mut table = transaction.open_table(TOPICS)?;
+                for topic in topics {
+                    table.insert((partner, topic.as_str()), ())?;
+                }
+                let mut noted = Vec::new();
+                for entry in table.range((partner, "")..)? {
+                    let (key, _) = entry?;
+                    let (of, topic) = key.value();
+                    if of != partner {
+                        break;
+                    }
+                    noted.push(topic.to_owned());
+                }
+                noted
+            };
+            transaction.commit()?;
+            Ok(noted)
+        })
+    }
+
+    /// Takes back the note of `topics`: nothing of `partner` is retained there
+    /// any more.
+    pub fn forget_topics(&self, partner: &str, topics: &[String]) -> Result<(), BufferError> {
+        self.change(|database| {
+            let transaction = database.begin_write()?;
+            {
+                let mut table = transaction.open_table(TOPICS)?;
+                for topic in topics {
+                    table.remove((partner, topic.as_str()))?;
+                }
+            }
+            transaction.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The partners that have topics noted.
+    pub fn partners_with_topics(&self) -> Result<Vec<String>, BufferError> {
+        self.with(|database| {
+            let transaction = database.begin_read()?;
+            let table = transaction.open_table(TOPICS)?;
+            let mut partners: Vec<String> = Vec::new();
+            for entry in table.iter()? {
+                let (key, _) = entry?;
+                let (partner, _) = key.value();
+                if partners.last().is_none_or(|last| last != partner) {
+                    partners.push(partner.to_owned());
+                }
+            }
+            Ok(partners)
+        })
     }
 
     /// What has been discarded of `partner` since the buffer was made.

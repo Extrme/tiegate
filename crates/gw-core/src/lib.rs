@@ -5,6 +5,7 @@
 
 pub mod clock;
 pub mod config;
+pub mod exchange;
 pub mod feed;
 pub mod image;
 pub mod point;

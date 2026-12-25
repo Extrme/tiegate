@@ -33,6 +33,7 @@ for binary in gatewayd tase2-cli; do
 done
 install -Dm644 "$root/packaging/tiegate.service" "$package/usr/lib/systemd/system/tiegate.service"
 install -Dm644 "$root/packaging/tiegate.sysusers" "$package/usr/lib/sysusers.d/tiegate.conf"
+install -Dm644 "$root/packaging/tiegate.tmpfiles" "$package/usr/lib/tmpfiles.d/tiegate.conf"
 for file in packaging/listen-low-port.conf config/gateway.example.toml config/points.example.csv; do
     install -m644 "$root/$file" "$share/"
 done

@@ -138,7 +138,8 @@ of 0 and a queue (at most 10).
   it is valid. `gw-opcua` checks this itself: the built-in authenticator of the
   library accepts an expired certificate and asks for a login signature with
   SHA-1. A user's key is RSA of 2048 to 4096 bits, or the server does not
-  start. Refused logins and logins are logged. A new user needs a restart.
+  start. Refused logins and logins are logged. A new user needs a restart, or a
+  reload that changes `users`, which restarts the server.
 
 Not covered:
 

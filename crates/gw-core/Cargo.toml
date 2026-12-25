@@ -9,6 +9,9 @@ publish.workspace = true
 
 [dependencies]
 csv.workspace = true
+# What gatewayd and the configuration UI say to each other.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tase2-ber.workspace = true
 tase2-client.workspace = true
 tase2-mms.workspace = true

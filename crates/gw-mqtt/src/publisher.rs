@@ -20,6 +20,7 @@ use crate::encoding::{Encoding, Message};
 use crate::link::{Closed, Delivery, Link, Receipt};
 use crate::record;
 use crate::recorder::{Latest, RETRY, Recorder, Seldom, access};
+use crate::routes::Routes;
 
 /// How many further changes of state points wait while the buffer does not
 /// take them, unless the options say otherwise.
@@ -37,7 +38,7 @@ const LEAVING: Duration = Duration::from_secs(5);
 const CATCH_UP: Duration = Duration::from_millis(100);
 
 /// What can be set about a publisher.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// How many records that are late are sent in a second, at most. Live
     /// values are not limited and go first.
@@ -50,6 +51,8 @@ pub struct Options {
     /// How many changes of state points may wait for the buffer, beyond one
     /// per point; what goes past it is lost and counted.
     pub state_changes: usize,
+    /// Which points are published, and where.
+    pub routes: Arc<Routes>,
 }
 
 impl Default for Options {
@@ -58,6 +61,7 @@ impl Default for Options {
             replay_per_second: const { NonZeroU32::new(1_000).unwrap() },
             replay_unanswered: const { NonZeroU16::new(16).unwrap() },
             state_changes: WAITING,
+            routes: Arc::default(),
         }
     }
 }
@@ -107,6 +111,7 @@ impl Publisher {
             latest: Arc::clone(&latest),
             stored,
             stopped: stopped.clone(),
+            routes: Arc::clone(&options.routes),
         };
         let worker = Worker {
             partner: Arc::clone(&partner),
@@ -119,6 +124,9 @@ impl Publisher {
             stopped,
             replay_every: Duration::from_secs(1) / options.replay_per_second.get(),
             late_places: Arc::new(Semaphore::new(options.replay_unanswered.get().into())),
+            routes: options.routes,
+            unwanted: 0,
+            told_unwanted: Seldom::default(),
         };
         Self {
             partner,
@@ -255,6 +263,10 @@ struct Worker {
     replay_every: Duration,
     /// One for each record of the replay that may be without an answer.
     late_places: Arc<Semaphore>,
+    routes: Arc<Routes>,
+    /// Records dropped because their point is no longer published.
+    unwanted: u64,
+    told_unwanted: Seldom,
 }
 
 /// What there is to send next.
@@ -472,11 +484,20 @@ impl Worker {
                 let status: Status = self.status.get();
                 (self.encoding.status(&self.partner, &status), None)
             }
-            Next::Snapshot(number, state) => (self.encoding.point(state, *number, false), None),
+            Next::Snapshot(number, state) => (self.point(state, *number, false), None),
             Next::Buffered(number, state, late) => {
-                (self.encoding.point(state, *number, *late), Some(*number))
+                (self.point(state, *number, *late), Some(*number))
             }
         }
+    }
+
+    /// The message of a point, on the topic the point list gives it.
+    fn point(&self, state: &PointState, number: u64, late: bool) -> Message {
+        let mut message = self.encoding.point(state, number, late);
+        if let Some(topic) = self.routes.own_topic(&state.point) {
+            topic.clone_into(&mut message.topic);
+        }
+        message
     }
 
     /// The records from `from` on; `None`, after a wait, if the buffer fails.
@@ -500,16 +521,30 @@ impl Worker {
         }
     }
 
-    /// What a record says. One that cannot be read is taken out of the buffer.
-    async fn buffered(&self, held: Record, late: bool) -> Option<Next> {
-        if let Some(state) = record::read(&held.data) {
-            return Some(Next::Buffered(held.number, state, late));
-        }
+    /// What a record says. One that cannot be read, or is of a point that is
+    /// no longer published, is taken out of the buffer.
+    async fn buffered(&mut self, held: Record, late: bool) -> Option<Next> {
         let number = held.number;
-        error!(
-            partner = &*self.partner,
-            number, "a record in the buffer cannot be read and is dropped"
-        );
+        match record::read(&held.data) {
+            Some(state) if self.routes.publishes(&state.point) => {
+                return Some(Next::Buffered(number, state, late));
+            }
+            // Switched off in the point list since it was recorded.
+            Some(_) => {
+                self.unwanted += 1;
+                if self.told_unwanted.now() {
+                    warn!(
+                        partner = &*self.partner,
+                        records = self.unwanted,
+                        "records of points that are no longer published are dropped"
+                    );
+                }
+            }
+            None => error!(
+                partner = &*self.partner,
+                number, "a record in the buffer cannot be read and is dropped"
+            ),
+        }
         let partner = Arc::clone(&self.partner);
         let removed = access(&self.buffer, move |buffer| {
             buffer.remove(&partner, &[number])

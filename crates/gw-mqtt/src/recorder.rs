@@ -14,6 +14,7 @@ use tracing::{error, warn};
 
 use crate::buffer::{Buffer, BufferError, Discarded, Kind, Record, Stored};
 use crate::record;
+use crate::routes::Routes;
 
 /// While records are being discarded or refused, or the buffer fails, how often
 /// that is logged.
@@ -145,6 +146,8 @@ pub(crate) struct Recorder {
     /// picture has every point.
     pub(crate) stored: watch::Sender<Option<u64>>,
     pub(crate) stopped: watch::Receiver<bool>,
+    /// Which points are published at all.
+    pub(crate) routes: Arc<Routes>,
 }
 
 impl Recorder {
@@ -184,7 +187,9 @@ impl Recorder {
     /// Writes `states`, trying again while the buffer fails; once stopped, one
     /// attempt is all. A point that waits for its first value has nothing to
     /// be buffered: it only gets a number.
-    async fn record(&mut self, states: Vec<PointState>) -> Option<Discarded> {
+    async fn record(&mut self, mut states: Vec<PointState>) -> Option<Discarded> {
+        // What is not published is neither kept nor numbered.
+        states.retain(|state| self.routes.publishes(&state.point));
         let waiting = |state: &PointState| state.availability == Availability::Waiting;
         let reserved = states.iter().filter(|state| waiting(state)).count() as u64;
         let records: Arc<Vec<_>> = Arc::new(
@@ -293,6 +298,7 @@ mod tests {
             latest: Arc::default(),
             stored: watch::channel(None).0,
             stopped,
+            routes: Arc::default(),
         };
         (image, buffer, stop, recorder)
     }

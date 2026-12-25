@@ -200,6 +200,29 @@ does not appear, empty `rejected`. Clients must not ask for a sampling interval 
 [opcua.md](opcua.md)); to get every change of a state point, a client asks for 0
 and a queue.
 
+### 2.6 What a point is called in the outputs
+
+The point list has the columns `partner`, `domain`, `name` and `type`. Four more
+may be added, each on its own; an empty field is as if the column were missing.
+
+| Column | Meaning | If empty |
+|---|---|---|
+| `opcua` | The point appears in OPC UA, `yes` or `no` | `yes` |
+| `mqtt` | The point is published over MQTT, `yes` or `no` | `yes` |
+| `opcua_name` | Display name in OPC UA; the NodeId does not change | Name of the point |
+| `mqtt_topic` | Topic in place of `tase2/v1/<partner>/<domain>/<point>` | That topic |
+
+```csv
+partner,domain,name,type,mqtt,opcua_name,mqtt_topic
+north,EXAMPLE,busbar1_voltage,real,yes,Busbar 1 voltage,plant/busbar1/voltage
+north,EXAMPLE,breaker1_position,state,no,,
+```
+
+An own topic outside of `tase2/v1/` needs the right to write it at the broker.
+`gatewayd check` rejects a topic that two points share and warns about a point
+that is switched off for both outputs. A changed topic is a new topic to who
+subscribes, and the last message stays retained on the old one.
+
 ## 3. A test partner to practise on
 
 `tase2-sim` plays a partner from the gateway's own configuration. It is not part

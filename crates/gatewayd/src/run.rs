@@ -12,7 +12,7 @@ use gw_core::config::{Config, Endpoint, Mqtt, OpcUa, Partner, Security};
 use gw_core::feed::{self, Feed};
 use gw_core::image::ProcessImage;
 use gw_core::status::PartnerStatus;
-use gw_mqtt::{Buffer, Encoding, Json, Options, Publisher, Rumqtt};
+use gw_mqtt::{Buffer, Encoding, Json, Options, Publisher, Routes, Rumqtt};
 use tase2_client::session::{self, Event, Session, State};
 use tase2_client::tls::Tls;
 use tase2_client::transport::{Dial, Listen, Recorded, Ring};
@@ -268,6 +268,7 @@ fn publish(
     buffer: &Arc<Buffer>,
     image: &Arc<ProcessImage>,
     status: &PartnerStatus,
+    routes: &Arc<Routes>,
 ) -> Result<Publisher, String> {
     let link = gw_mqtt::Settings {
         host: settings.host.clone(),
@@ -284,6 +285,7 @@ fn publish(
         replay_per_second: settings.replay_per_second,
         replay_unanswered: settings.replay_unanswered,
         state_changes,
+        routes: Arc::clone(routes),
     };
     let encoding = Arc::new(Json);
     let buffer = Arc::clone(buffer);
@@ -356,6 +358,7 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
         .map(|partner| PartnerStatus::new(&partner.name))
         .collect();
     let mut publishers = Vec::new();
+    let routes = Arc::new(Routes::new(&config.points));
     for status in &statuses {
         if let Some(server) = &mut server {
             server.diagnostics(status);
@@ -363,7 +366,7 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
         if let (Some(mqtt), Some(buffer)) = (&config.mqtt, &buffer) {
             let limit = config.state_change_limit;
             let _partner = info_span!("mqtt", partner = status.partner()).entered();
-            publishers.push(publish(mqtt, limit, buffer, &image, status)?);
+            publishers.push(publish(mqtt, limit, buffer, &image, status, &routes)?);
         }
     }
     if let Some(listener) = metrics {

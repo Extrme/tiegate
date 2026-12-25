@@ -1,15 +1,26 @@
 //! The point list: a CSV file with the columns `partner`, `domain`, `name` and
 //! `type`. An empty domain stands for what a partner holds outside of any.
+//!
+//! Further columns map a point to the outputs, and each may be left out:
+//! `opcua` and `mqtt` (`yes` or `no`), `opcua_name` and `mqtt_topic`. An empty
+//! field is as if the column were not there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use csv::{ErrorKind, ReaderBuilder, StringRecord, Trim};
 
-use super::{Point, PointKind, Problems};
+use super::{Mapping, Point, PointKind, Problems};
 use crate::point::PointId;
+use crate::topic;
 
+/// The columns every list has, and those that may be there.
 const COLUMNS: [&str; 4] = ["partner", "domain", "name", "type"];
+const MAPPING: [&str; 4] = ["opcua", "mqtt", "opcua_name", "mqtt_topic"];
+/// What an MQTT topic can be long, in bytes.
+const LONGEST_TOPIC: usize = 65_535;
+/// How long a name shown in OPC UA can be, in bytes.
+const LONGEST_NAME: usize = 255;
 
 /// The line of the file on which what the reader found at `byte` begins. The
 /// reader's own count takes neither blank lines nor the end of a Windows line
@@ -30,18 +41,25 @@ impl Lines<'_> {
 }
 
 /// Where each column is; `None` for one that cannot be told.
-fn columns(header: &StringRecord, line: u64, problems: &mut Problems) -> [Option<usize>; 4] {
+struct Columns {
+    required: [Option<usize>; 4],
+    mapping: [Option<usize>; 4],
+}
+
+fn columns(header: &StringRecord, line: u64, problems: &mut Problems) -> Columns {
     for name in header {
-        if !COLUMNS.contains(&name) {
+        if !COLUMNS.contains(&name) && !MAPPING.contains(&name) {
             problems.add(Some(line), format!("unknown column {name}"));
         }
     }
-    COLUMNS.map(|column| {
+    let mut at = |column: &str, needed: bool| {
         let mut found = header.iter().enumerate().filter(|(_, n)| *n == column);
         match (found.next(), found.next()) {
             (Some((at, _)), None) => Some(at),
             (None, _) => {
-                problems.add(Some(line), format!("column {column} is missing"));
+                if needed {
+                    problems.add(Some(line), format!("column {column} is missing"));
+                }
                 None
             }
             (Some(_), Some(_)) => {
@@ -49,7 +67,85 @@ fn columns(header: &StringRecord, line: u64, problems: &mut Problems) -> [Option
                 None
             }
         }
-    })
+    };
+    Columns {
+        required: COLUMNS.map(|column| at(column, true)),
+        mapping: MAPPING.map(|column| at(column, false)),
+    }
+}
+
+fn switch(column: &str, text: &str, line: Option<u64>, problems: &mut Problems) -> bool {
+    match text {
+        "" | "yes" => true,
+        "no" => false,
+        _ => {
+            problems.add(line, format!("{column} is yes or no"));
+            true
+        }
+    }
+}
+
+/// What is wrong with a topic somebody wrote.
+fn topic_problem(topic: &str) -> Option<&'static str> {
+    if topic.contains(['+', '#']) {
+        Some("mqtt_topic must not hold + or #, the wildcards of a subscription")
+    } else if topic.split('/').any(str::is_empty) {
+        Some("mqtt_topic has an empty level")
+    } else if topic.starts_with('$') {
+        Some("mqtt_topic must not begin with $, which is the broker's")
+    } else if topic.chars().any(char::is_control) {
+        Some("mqtt_topic must not hold control characters")
+    } else if topic.len() > LONGEST_TOPIC {
+        Some("mqtt_topic is longer than MQTT can carry")
+    } else {
+        None
+    }
+}
+
+/// The mapping of the record, from the fields of the columns in [`MAPPING`].
+fn mapping(fields: [&str; 4], line: Option<u64>, problems: &mut Problems) -> Mapping {
+    let [opcua, mqtt, opcua_name, mqtt_topic] = fields;
+    let given = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+    if opcua_name.len() > LONGEST_NAME || opcua_name.chars().any(char::is_control) {
+        let message = "opcua_name is up to 255 bytes without control characters";
+        problems.add(line, message);
+    }
+    if let Some(wrong) = given(mqtt_topic).as_deref().and_then(topic_problem) {
+        problems.add(line, wrong);
+    }
+    Mapping {
+        opcua: switch("opcua", opcua, line, problems),
+        mqtt: switch("mqtt", mqtt, line, problems),
+        opcua_name: given(opcua_name),
+        mqtt_topic: given(mqtt_topic),
+    }
+}
+
+/// Every topic that is published has to be that of one point only, and not
+/// that of the state of a connection.
+fn topics(points: &[(u64, Point)], partners: &[String], problems: &mut Problems) {
+    let status: HashSet<String> = partners.iter().map(|p| topic::status(p)).collect();
+    let mut taken: HashMap<String, (u64, &Point)> = HashMap::new();
+    for (line, point) in points.iter().filter(|(_, point)| point.mapping.mqtt) {
+        let topic = point.topic();
+        if status.contains(&topic) && point.mapping.mqtt_topic.is_some() {
+            let message = format!("{topic} is where the state of a connection is published");
+            problems.add(Some(*line), message);
+        }
+        match taken.get(&topic) {
+            // Two points never have the same topic from their names alone.
+            Some((first, other)) => {
+                let message = format!(
+                    "point {} has the topic {topic}, which point {} has on line {first}",
+                    point.id, other.id
+                );
+                problems.add(Some(*line), message);
+            }
+            None => {
+                taken.insert(topic, (*line, point));
+            }
+        }
+    }
 }
 
 /// A name as MMS can carry it.
@@ -68,18 +164,22 @@ fn describe(error: &csv::Error) -> String {
     }
 }
 
-/// Reads the points. `partners` is `None` if they are not all known.
+/// Reads the points. `partners` is `None` if they are not all known; `named`
+/// holds those that are. What is allowed but odd goes to `remarks`.
 pub(super) fn read(
     path: &Path,
     partners: Option<&[String]>,
+    named: &[String],
     problems: &mut Problems,
+    remarks: &mut Problems,
 ) -> Vec<Point> {
-    let mut points = Vec::new();
+    // Each with its line.
+    let mut points: Vec<(u64, Point)> = Vec::new();
     let content = match std::fs::read(path) {
         Ok(content) => content,
         Err(error) => {
             problems.add(None, format!("cannot be read: {error}"));
-            return points;
+            return Vec::new();
         }
     };
     let lines = Lines { content: &content };
@@ -87,14 +187,15 @@ pub(super) fn read(
         .trim(Trim::All)
         .from_reader(content.as_slice());
     let header_line = lines.at(&csv::Position::new());
-    let [partner_at, domain_at, name_at, type_at] = match reader.headers() {
+    let columns = match reader.headers() {
         Ok(header) => columns(header, header_line, problems),
         Err(error) => {
             problems.add(Some(header_line), describe(&error));
-            return points;
+            return Vec::new();
         }
     };
 
+    let [partner_at, domain_at, name_at, type_at] = columns.required;
     let mut first_seen = HashMap::new();
     let mut records = 0_usize;
     for record in reader.records() {
@@ -140,6 +241,8 @@ pub(super) fn read(
             }
             None => None,
         };
+        let further = columns.mapping.map(|at| field(at).unwrap_or_default());
+        let mapping = mapping(further, line, problems);
 
         let (Some(partner), Some(domain), Some(name)) = (partner, domain, name) else {
             continue;
@@ -156,11 +259,17 @@ pub(super) fn read(
         if let Some(kind) = kind
             && problems.found.len() == before
         {
-            points.push(Point { id, kind });
+            let line = line.unwrap_or_default();
+            if !mapping.opcua && !mapping.mqtt {
+                let message = format!("point {id} is switched off for OPC UA and for MQTT");
+                remarks.add(Some(line), message);
+            }
+            points.push((line, Point { id, kind, mapping }));
         }
     }
+    topics(&points, named, problems);
     if records == 0 && problems.found.is_empty() {
         problems.add(None, "there are no points");
     }
-    points
+    points.into_iter().map(|(_, point)| point).collect()
 }

@@ -86,6 +86,10 @@ changed.
 
 ## What a client sees (T-41)
 
+The point list can leave a point out of OPC UA (`opcua` is `no`) or give it
+another display name (`opcua_name`). Its NodeId and browse name stay as they
+are, made from the names of the partner, the domain and the point.
+
 The mapping is a proposal, to be agreed with the operators of the OPC UA
 clients.
 

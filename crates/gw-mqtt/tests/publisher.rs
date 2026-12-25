@@ -10,10 +10,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use gw_core::config::{Point, PointKind};
 use gw_core::image::ProcessImage;
 use gw_core::point::PointId;
 use gw_core::status::{ConnectionState, PartnerStatus};
-use gw_mqtt::{Buffer, Closed, Delivery, Json, Link, Message, Options, Publisher, Receipt};
+use gw_mqtt::{Buffer, Closed, Delivery, Json, Link, Message, Options, Publisher, Receipt, Routes};
 use serde_json::Value as JsonValue;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, timeout};
@@ -651,4 +652,31 @@ async fn a_broker_that_is_not_there_does_not_hold_up_the_end() {
     timeout(Duration::from_secs(1), setup.publisher.stop())
         .await
         .expect("stops at once");
+}
+
+#[tokio::test]
+async fn the_point_list_says_which_points_are_published_and_where() {
+    let mut off = Point::new(point("a"), PointKind::Real);
+    off.mapping.mqtt = false;
+    let mut moved = Point::new(point("b"), PointKind::Real);
+    moved.mapping.mqtt_topic = Some("plant/b".to_owned());
+    let options = Options {
+        routes: Arc::new(Routes::new(&[off, moved])),
+        ..Options::default()
+    };
+    let path = file("routes");
+    let mut setup = setup_replaying(&path, 1_000_000, Broker::default(), options).await;
+    setup.image.apply([update("a", 1.0), update("b", 2.0)]);
+    settle().await;
+    setup.connection.send_replace(Some(1));
+    let status = setup.sent.recv().await.unwrap();
+    assert!(status.topic.ends_with("$status"));
+    // The latest, then what was stored before the connection: of b only.
+    let mut topics = Vec::new();
+    while let Ok(Some(message)) = timeout(Duration::from_secs(1), setup.sent.recv()).await {
+        topics.push(message.topic);
+    }
+    assert!(!topics.is_empty());
+    assert!(topics.iter().all(|topic| topic == "plant/b"), "{topics:?}");
+    setup.publisher.stop().await;
 }

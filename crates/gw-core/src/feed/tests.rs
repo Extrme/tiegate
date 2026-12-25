@@ -11,7 +11,7 @@ fn id(domain: &str, name: &str) -> PointId {
 }
 
 fn points() -> Vec<config::Point> {
-    let point = |id, kind| config::Point { id, kind };
+    let point = |id, kind| config::Point::new(id, kind);
     vec![
         point(id("D", "power"), config::PointKind::Real),
         point(id("", "switch"), config::PointKind::State),

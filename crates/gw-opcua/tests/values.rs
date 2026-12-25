@@ -110,10 +110,7 @@ impl Gateway {
 }
 
 fn point(partner: &str, name: &str, kind: PointKind) -> Point {
-    Point {
-        id: PointId::new(partner, "D", name),
-        kind,
-    }
+    Point::new(PointId::new(partner, "D", name), kind)
 }
 
 /// 2023-11-14T22:13:20.25Z.

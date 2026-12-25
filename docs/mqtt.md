@@ -14,6 +14,11 @@ A point outside of any domain has an empty level: `tase2/v1/centre//frequency`.
 Within a name, `%`, `/`, `+`, `#` and NUL are written as `%25`, `%2F`, `%2B`,
 `%23` and `%00`, so a topic always has these levels and never holds a wildcard.
 
+The point list can give a point a topic of its own (`mqtt_topic`), written as it
+is to be published, or leave the point out of MQTT (`mqtt` is `no`). No two
+published points share a topic, none takes the topic of a status, and an own
+topic holds no `+` or `#`, has no empty level and does not begin with `$`.
+
 ## How it is published
 
 - MQTT 5 over TLS; the gateway shows a client certificate and takes the
@@ -118,8 +123,8 @@ topic write tase2/v1/#
 `src`, `tq`, `nv` and `rx` are `null` while no value has arrived. Such a
 message takes the place of what a broker still holds from an earlier run of the
 gateway. The gateway does not clear the topics of a point that has been taken
-out of the point list: their last message stays at the broker until someone
-removes it there.
+out of the point list, switched off for MQTT or given another topic: the last
+message stays at the broker until someone removes it there.
 
 ## Connection
 

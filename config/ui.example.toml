@@ -1,0 +1,21 @@
+# Settings of the configuration UI, `tiegate-ui`. Every key is shown with its
+# default. Relative paths are relative to the folder of this file.
+
+# Where the pages are served, over HTTPS only. The default is reachable from the
+# host itself; to reach it from elsewhere, name an address of the host.
+listen = "127.0.0.1:8443"
+
+# The certificate of the pages and its key, PEM. A change needs a restart.
+certificate = "ui.pem"
+key = "ui.key"
+
+# Who may sign in. Written by `tiegate-ui user`, not by hand.
+users = "users.toml"
+
+# The gateway's configuration, and the folder the running gateway takes
+# requests through.
+config = "/etc/tiegate/gateway.toml"
+exchange = "/var/lib/tiegate-exchange"
+
+# A sign-in ends after this many minutes without a request.
+session_idle_min = 30

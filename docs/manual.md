@@ -12,6 +12,7 @@ no way to control anything at a partner.
 - [6. Release a locked connection](#6-release-a-locked-connection)
 - [7. Replace certificates](#7-replace-certificates)
 - [8. Backup, restore and update](#8-backup-restore-and-update)
+- [9. Configuration UI](#9-configuration-ui)
 
 ## 1. Install
 
@@ -21,15 +22,18 @@ The package is for Debian and Ubuntu, `amd64` and `arm64`:
 sudo apt install ./tiegate_<version>_<arch>.deb
 ```
 
-It installs the programs `gatewayd` (the gateway) and `tase2-cli` (a tool to try
-a partner), the service `tiegate` and the user `tiegate` it runs as.
+It installs the programs `gatewayd` (the gateway), `tase2-cli` (a tool to try a
+partner) and `tiegate-ui` (the configuration UI, section 9), the services
+`tiegate` and `tiegate-ui` and the users of those names they run as. `tiegate-ui`
+is not started unless you set it up.
 
 | Where | What | Who writes it |
 |---|---|---|
 | `/etc/tiegate/gateway.toml` | The configuration | You |
 | `/etc/tiegate/` | The point list, certificates and keys it names | You |
 | `/var/lib/tiegate/` | MQTT buffer, captures, OPC UA certificates | The gateway |
-| `/var/lib/tiegate-exchange/` | Requests to take over the configuration, and the answers | The gateway and `gatewayd reload` |
+| `/var/lib/tiegate-exchange/` | Requests to take over the configuration, and the answers | The gateway, `gatewayd reload` and the UI |
+| `/etc/tiegate-ui/` | Settings, certificate and users of the UI | You and `tiegate-ui user` |
 | `/usr/share/tiegate/` | Example configuration and point list, SBOMs | The package |
 
 Start from the examples. Every key is explained in the example configuration.
@@ -577,6 +581,7 @@ Every client has to trust the new certificate.
 **Back up**, and protect the copy as it holds keys:
 
 - `/etc/tiegate` – configuration, point list, certificates and keys
+- `/etc/tiegate-ui`, if you use the UI – its settings, certificate, key and users
 - `/var/lib/tiegate/pki` – the OPC UA identity and the trusted clients
 - `/etc/systemd/system/tiegate.service.d/`, if it exists – the right for low
   ports, the longer stop
@@ -598,6 +603,10 @@ sudo chown -R tiegate:tiegate /var/lib/tiegate
 sudo systemctl start tiegate
 ```
 
+With the UI, copy `/etc/tiegate-ui` back too, give it to its group
+(`sudo chown -R root:tiegate-ui /etc/tiegate-ui`) and repeat the steps of section
+9 that give the UI the two files.
+
 **Update:** read what changed, check the configuration with the new version, then
 install; the service is restarted.
 
@@ -612,6 +621,69 @@ Partners are connected again by themselves. To go back, install the older packag
 with `sudo apt install --allow-downgrades ./tiegate_<old>_<arch>.deb`.
 
 **Remove:** `sudo apt remove tiegate`, or `apt purge`, keeps `/etc/tiegate`,
-`/var/lib/tiegate`, `/var/lib/tiegate-exchange` and the user. Captures there hold
-partner data and are no longer removed by age. To take a host out of use, remove
-the three folders by hand.
+`/etc/tiegate-ui`, `/var/lib/tiegate`, `/var/lib/tiegate-exchange` and the users.
+Captures there hold partner data and are no longer removed by age. To take a host
+out of use, remove the four folders by hand.
+
+## 9. Configuration UI
+
+`tiegate-ui` serves web pages over HTTPS that show the configuration and have the
+running gateway take it over. It is a service of its own: the gateway runs without
+it, and stopping it changes nothing.
+
+| Role | May |
+|---|---|
+| `viewer` | See the configuration, the point list and whether the gateway runs |
+| `editor` | Also have the gateway take over the files (as `sudo gatewayd reload`) |
+
+### Set it up
+
+Let the UI write the configuration and the point list, and nothing else. It runs
+as the user `tiegate-ui`, which is not in the group `tiegate` and so reads no
+private key of the gateway. Keep the keys as section 1 says, `root:tiegate`.
+
+```sh
+sudo chgrp tiegate-config /etc/tiegate
+sudo chmod 1770 /etc/tiegate          # nobody removes another's files there
+sudo chown tiegate-ui:tiegate-config /etc/tiegate/gateway.toml /etc/tiegate/points.csv
+sudo chmod 640 /etc/tiegate/gateway.toml /etc/tiegate/points.csv
+sudo -u tiegate gatewayd check --config /etc/tiegate/gateway.toml   # still readable
+```
+
+Then its settings and certificate. Every setting is explained in the example.
+The certificate has to name the host in the address the browser is given.
+
+```sh
+sudo cp /usr/share/tiegate/ui.example.toml /etc/tiegate-ui/ui.toml
+cd /etc/tiegate-ui
+sudo openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -days 397 -subj /CN=gateway.example -addext 'subjectAltName=DNS:gateway.example' \
+    -keyout ui.key -out ui.pem
+sudo chmod 640 ui.key
+```
+
+Add the users. The password is asked for and has at least 12 characters.
+
+```sh
+sudo tiegate-ui user add alice --role editor
+sudo tiegate-ui user add bob --role viewer
+sudo tiegate-ui user list
+sudo tiegate-ui user password alice   # another password
+sudo tiegate-ui user remove bob
+```
+
+```sh
+sudo systemctl enable --now tiegate-ui
+journalctl -u tiegate-ui -f           # who signed in, and what they asked for
+```
+
+As installed it serves `https://127.0.0.1:8443`, which only the host itself
+reaches. To reach it from elsewhere, set `listen` to an address of the host in
+`ui.toml`, restart the service and let the firewall admit only those who may
+configure the gateway.
+
+A change of the users takes effect at once. A change of `ui.toml` or of the
+certificate needs `sudo systemctl restart tiegate-ui`, which signs everybody
+out. A sign-in also ends after `session_idle_min` without a request and after 12
+hours. After a few wrong passwords from one address, each further try has to wait
+longer, up to 5 minutes.

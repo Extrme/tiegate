@@ -2,3 +2,7 @@ u tiegate - "TieGate gateway" /var/lib/tiegate
 # Who is in this group may have the running gateway take another configuration.
 g tiegate-config -
 m tiegate tiegate-config
+# The configuration UI: in this group, and not in the group tiegate, so that it
+# reads no private key of the gateway.
+u tiegate-ui - "TieGate configuration UI"
+m tiegate-ui tiegate-config

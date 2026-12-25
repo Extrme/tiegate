@@ -1,0 +1,58 @@
+# The configuration UI as a service of its own: the gateway runs without it.
+# It is not enabled by the package; the manual says how to set it up.
+[Unit]
+Description=TieGate configuration UI
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/tiegate-ui/ui.toml
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/tiegate-ui run --config /etc/tiegate-ui/ui.toml
+User=tiegate-ui
+Group=tiegate-ui
+Restart=on-failure
+RestartSec=5
+
+# It may write the configuration and ask the running gateway to take it over.
+# What the gateway keeps for itself is out of its sight. The private keys in
+# /etc/tiegate belong to the group tiegate, which it is not in.
+UMask=0077
+ProtectSystem=strict
+ReadWritePaths=-/etc/tiegate -/var/lib/tiegate-exchange
+InaccessiblePaths=-/var/lib/tiegate
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+
+# No rights beyond those of its user. The pages are served on port 8443; a port
+# below 1024 would need one more.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateUsers=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+KeyringMode=private
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

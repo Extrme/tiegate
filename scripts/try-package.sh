@@ -81,6 +81,49 @@ if journalctl -u tiegate --no-pager | grep -iE 'read-only file system|permission
     exit 1
 fi
 
+# The configuration UI, set up as the manual says: a service of its own.
+chgrp tiegate-config /etc/tiegate
+chmod 1770 /etc/tiegate
+chown tiegate-ui:tiegate-config gateway.toml points.csv
+chmod 640 gateway.toml points.csv
+cp /usr/share/tiegate/ui.example.toml /etc/tiegate-ui/ui.toml
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+    -subj /CN=localhost -addext 'subjectAltName=IP:127.0.0.1' \
+    -keyout /etc/tiegate-ui/ui.key -out /etc/tiegate-ui/ui.pem
+chmod 640 /etc/tiegate-ui/ui.key
+password='a password of this test'
+echo "$password" | tiegate-ui user add tester --role editor
+systemctl start tiegate-ui
+
+site=https://127.0.0.1:8443
+ui() { curl -sS --cacert /etc/tiegate-ui/ui.pem -b /tmp/cookies -c /tmp/cookies "$@"; }
+for _ in $(seq 30); do
+    if ui -o /dev/null "$site/login"; then
+        break
+    fi
+    sleep 1
+done
+# Nothing without a sign-in; signed in, the files and a reload through them.
+[ "$(ui -o /dev/null -w '%{http_code}' "$site/")" = 303 ]
+ui -o /dev/null -H "Origin: $site" --data name=tester \
+    --data-urlencode "password=$password" "$site/login"
+ui "$site/" > /tmp/overview
+grep 'The gateway runs' /tmp/overview
+csrf=$(sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' /tmp/overview | head -n 1)
+ui -H "Origin: $site" --data-urlencode "csrf=$csrf" "$site/reload" | grep 'Nothing differs'
+
+# It reads no private key of the gateway, and the gateway still reads its files.
+if runuser -u tiegate-ui -- cat broker-client.key > /dev/null; then
+    exit 1
+fi
+runuser -u tiegate -- gatewayd check --config /etc/tiegate/gateway.toml
+if journalctl -u tiegate-ui --no-pager | grep -iE 'read-only file system|permission denied'; then
+    exit 1
+fi
+systemd-analyze security --no-pager --threshold=11 tiegate-ui.service
+systemctl stop tiegate-ui
+running
+
 # It comes back after a failure.
 first=$(systemctl show -p MainPID --value tiegate)
 kill -9 "$first"

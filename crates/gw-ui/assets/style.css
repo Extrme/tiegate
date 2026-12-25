@@ -1,0 +1,67 @@
+:root {
+  color-scheme: light dark;
+  --line: #9993;
+  --muted: #777;
+  --good: #1a7f37;
+  --bad: #c0392b;
+  --warn: #9a6700;
+}
+body {
+  font: 15px/1.45 system-ui, sans-serif;
+  margin: 0;
+}
+header {
+  display: flex;
+  gap: 1.5rem;
+  align-items: center;
+  padding: 0.6rem 1.5rem;
+  border-bottom: 1px solid var(--line);
+}
+header form {
+  margin-left: auto;
+}
+nav {
+  display: flex;
+  gap: 1rem;
+}
+main {
+  padding: 0 1.5rem 3rem;
+  max-width: 70rem;
+}
+pre {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.75rem;
+  overflow: auto;
+  max-height: 32rem;
+}
+label {
+  display: block;
+  margin: 0.5rem 0;
+}
+input,
+select,
+button {
+  font: inherit;
+  padding: 0.3rem 0.5rem;
+}
+.login {
+  max-width: 20rem;
+}
+.login input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+}
+.good {
+  color: var(--good);
+}
+.error {
+  color: var(--bad);
+}
+.warning {
+  color: var(--warn);
+}
+.busy {
+  color: var(--muted);
+}

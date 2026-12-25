@@ -1,3 +1,6 @@
 # Where another configuration is asked for while the gateway runs. Who may read
 # and write here may ask; the files hold the configuration and the point list.
 d /var/lib/tiegate-exchange 2770 root tiegate-config -
+# The settings, certificate and users of the configuration UI: written by root,
+# read by its service.
+d /etc/tiegate-ui 2750 root tiegate-ui -

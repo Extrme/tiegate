@@ -411,7 +411,7 @@ pub fn read_texts(path: &Path) -> Result<Texts, Vec<Problem>> {
                 config,
                 points: None,
             };
-            if let Err(mut more) = judge(path, &texts, None, true) {
+            if let Err(mut more) = judge(path, &texts, None, true, false) {
                 more.retain(|one| one.file == path);
                 found.splice(0..0, more);
             }
@@ -423,14 +423,14 @@ pub fn read_texts(path: &Path) -> Result<Texts, Vec<Problem>> {
 /// Reads the configuration at `path` and the point list it names. Paths in it
 /// are relative to its folder. Nothing is connected to.
 pub fn load(path: &Path) -> Result<Config, Vec<Problem>> {
-    judge(path, &read_texts(path)?, None, true)
+    judge(path, &read_texts(path)?, None, true, false)
 }
 
 /// Like [`load`], for a gateway that may not write next to its configuration:
 /// what it writes (the MQTT buffer, captures, the certificate store of OPC UA)
 /// is relative to `state` instead.
 pub fn load_writing_to(path: &Path, state: &Path) -> Result<Config, Vec<Problem>> {
-    judge(path, &read_texts(path)?, Some(state), true)
+    judge(path, &read_texts(path)?, Some(state), true, false)
 }
 
 /// Like [`load`] or [`load_writing_to`], for texts that are not, or not yet,
@@ -440,13 +440,20 @@ pub fn load_texts(
     texts: &Texts,
     state: Option<&Path>,
 ) -> Result<Config, Vec<Problem>> {
-    judge(path, texts, state, true)
+    judge(path, texts, state, true, false)
+}
+
+/// Like [`load_texts`], for who may not read the gateway's keys and
+/// certificates: a file it is not allowed to read is taken to be in order. The
+/// gateway itself reads it when it checks or starts.
+pub fn load_texts_unprivileged(path: &Path, texts: &Texts) -> Result<Config, Vec<Problem>> {
+    judge(path, texts, None, true, true)
 }
 
 /// Like [`load`], but a point list need not be named: enough to reach a partner
 /// before the gateway is configured.
 pub fn load_profile(path: &Path) -> Result<Config, Vec<Problem>> {
-    judge(path, &read_texts(path)?, None, false)
+    judge(path, &read_texts(path)?, None, false, false)
 }
 
 fn judge(
@@ -454,11 +461,19 @@ fn judge(
     texts: &Texts,
     state: Option<&Path>,
     points_needed: bool,
+    unprivileged: bool,
 ) -> Result<Config, Vec<Problem>> {
     let mut problems = Problems::new(path);
     let folder = path.parent().unwrap_or(Path::new(""));
     let written = state.unwrap_or(folder);
-    let file = partners::read(&texts.config, folder, written, points_needed, &mut problems);
+    let file = partners::read(
+        &texts.config,
+        folder,
+        written,
+        unprivileged,
+        points_needed,
+        &mut problems,
+    );
     let mut found = problems.found;
 
     let mut points = Vec::new();

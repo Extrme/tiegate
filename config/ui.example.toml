@@ -17,5 +17,9 @@ users = "users.toml"
 config = "/etc/tiegate/gateway.toml"
 exchange = "/var/lib/tiegate-exchange"
 
+# The last 20 configurations that were replaced are kept here, to roll back to.
+# They hold the point list: only the user of the UI may read the folder.
+state = "/var/lib/tiegate-ui"
+
 # A sign-in ends after this many minutes without a request.
 session_idle_min = 30

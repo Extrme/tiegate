@@ -840,3 +840,44 @@ fn every_edge_case_of_the_mapping_is_named_with_its_line() {
         assert!(message.contains(part), "{message}");
     }
 }
+
+/// The configuration UI may not read the gateway's keys: what it cannot open it
+/// leaves to the gateway, and what it can read it judges.
+#[cfg(unix)]
+#[test]
+fn a_key_that_may_not_be_read_is_left_to_the_gateway() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let toml = "points = \"points.csv\"\n[[partner]]\nname = \"north\"\n\
+                tase2_version = \"2000-08\"\nbilateral_table_id = \"T\"\n\
+                domain = \"D\"\nconnect = \"a:102\"\n[partner.tls]\n\
+                ca = \"cert.pem\"\ncertificate = \"cert.pem\"\nkey = \"secret/key.pem\"\n";
+    let points = "partner,domain,name,type\n";
+    let folder = folder(
+        "unprivileged",
+        &[
+            ("gateway.toml", toml),
+            ("points.csv", points),
+            ("cert.pem", CERTIFICATE),
+        ],
+    );
+    let secret = folder.join("secret");
+    let shut = |mode| std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(mode));
+    std::fs::create_dir_all(&secret).unwrap();
+    shut(0o700).unwrap();
+    std::fs::write(secret.join("key.pem"), KEY).unwrap();
+    shut(0o000).unwrap();
+    // Root reads whatever it likes: nothing to see then.
+    let hidden = std::fs::read(secret.join("key.pem")).is_err();
+    let path = folder.join("gateway.toml");
+    let texts = config::read_texts(&path).unwrap();
+    let checked = config::load_texts_unprivileged(&path, &texts);
+    let strict = config::load(&path);
+    shut(0o700).unwrap();
+    assert!(checked.is_ok(), "{checked:?}");
+    assert_eq!(strict.is_err(), hidden);
+
+    // A file that is not there is missed by both.
+    std::fs::remove_file(secret.join("key.pem")).unwrap();
+    assert!(config::load_texts_unprivileged(&path, &texts).is_err());
+}

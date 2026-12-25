@@ -3,10 +3,10 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gw_core::exchange::{Exchange, Outcome, Reply};
+use gw_core::exchange::{Exchange, Files, Outcome, Reply, Request};
 use gw_ui::server::{self, App};
 use gw_ui::settings::Settings;
 use gw_ui::users::{Role, Users};
@@ -58,7 +58,7 @@ async fn ui(test: &str) -> Ui {
     std::fs::write(folder.join("points.csv"), "partner,domain,name,type\n").unwrap();
     std::fs::write(
         folder.join("ui.toml"),
-        "config = \"gateway.toml\"\nexchange = \"exchange\"\n",
+        "config = \"gateway.toml\"\nexchange = \"exchange\"\nstate = \"state\"\n",
     )
     .unwrap();
     let settings = Settings::load(&folder.join("ui.toml")).unwrap();
@@ -156,33 +156,70 @@ impl Ui {
     }
 }
 
-/// Answers what is asked through the exchange folder, as the gateway would.
-fn gateway(folder: &Path) -> tokio::task::JoinHandle<usize> {
+/// A gateway as far as the exchange folder shows one. It is there until it is
+/// dropped.
+struct Gateway {
+    exchange: Exchange,
+    asked: Arc<Mutex<Vec<Request>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Gateway {
+    /// What it has been asked to take over.
+    fn reloads(&self) -> Vec<Option<Files>> {
+        let asked = self.asked.lock().unwrap();
+        let reload = |request: &Request| match request {
+            Request::Reload { expected } => Some(expected.clone()),
+            _ => None,
+        };
+        asked.iter().filter_map(reload).collect()
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.exchange.leave();
+    }
+}
+
+/// Finds nothing wrong in a check and answers all else with `outcome`.
+fn gateway(folder: &Path, outcome: Outcome) -> Gateway {
     let exchange = Exchange::new(folder.join("exchange"));
     exchange.beat().unwrap();
-    tokio::spawn(async move {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (of, noted) = (exchange.clone(), Arc::clone(&asked));
+    let task = tokio::spawn(async move {
         loop {
-            let requests = exchange.take_requests().unwrap();
-            if !requests.is_empty() {
-                for (id, _) in &requests {
-                    let reply = Reply {
-                        outcome: Outcome::Applied,
-                        problems: Vec::new(),
-                        messages: vec!["partner <north> reconnects".to_owned()],
-                    };
-                    exchange.reply(id, &reply).unwrap();
-                }
-                return requests.len();
+            of.beat().unwrap();
+            for (id, request) in of.take_requests().unwrap() {
+                let request = request.unwrap();
+                let outcome = match request {
+                    Request::Check { .. } => Outcome::Passed,
+                    _ => outcome,
+                };
+                noted.lock().unwrap().push(request);
+                let reply = Reply {
+                    outcome,
+                    problems: Vec::new(),
+                    messages: vec!["partner <north> reconnects".to_owned()],
+                };
+                of.reply(&id, &reply).unwrap();
             }
             sleep(Duration::from_millis(50)).await;
         }
-    })
+    });
+    Gateway {
+        exchange,
+        asked,
+        task,
+    }
 }
 
 #[tokio::test]
 async fn nobody_gets_in_without_signing_in() {
     let ui = ui("no-login").await;
-    for path in ["/", "/anything", "/reload"] {
+    for path in ["/", "/anything", "/apply", "/versions"] {
         let answer = ui.get(path, None).await;
         assert_eq!(answer.status, 303, "{path}");
         assert_eq!(answer.header("location"), Some("/login"), "{path}");
@@ -190,7 +227,7 @@ async fn nobody_gets_in_without_signing_in() {
     }
     let forged = "__Host-tiegate=0000";
     assert_eq!(ui.get("/", Some(forged)).await.status, 303);
-    for path in ["/reload", "/logout", "/anything"] {
+    for path in ["/apply", "/logout", "/anything"] {
         assert_eq!(ui.post(path, None, "").await.status, 401, "{path}");
     }
     let page = ui.get("/login", None).await;
@@ -238,15 +275,18 @@ async fn nothing_is_said_without_tls() {
 #[tokio::test]
 async fn a_viewer_sees_and_is_refused_every_change() {
     let ui = ui("viewer").await;
-    let gateway = gateway(&ui.folder);
+    let gateway = gateway(&ui.folder, Outcome::Applied);
     let (cookie, token) = ui.sign_in("vera").await;
     let page = ui.get("/", Some(&cookie)).await;
     assert!(page.body.contains("points.csv"));
     assert!(page.body.contains("# &lt;not a tag&gt;"), "{}", page.body);
-    assert!(!page.body.contains("/reload"), "{}", page.body);
+    assert!(!page.body.contains("/apply"), "{}", page.body);
+    assert_eq!(ui.get("/apply", Some(&cookie)).await.status, 404);
     // Sent without the page, with all that a page would send.
     for path in [
-        "/reload",
+        "/apply",
+        "/versions/1/restore",
+        "/draft/discard",
         "/partners",
         "/partners/0",
         "/partners/0/remove",
@@ -257,15 +297,14 @@ async fn a_viewer_sees_and_is_refused_every_change() {
         "/points/import/apply",
         "/points/names",
         "/clients/approve",
-        "/draft/write",
         "/anything",
     ] {
         let answer = ui.post(path, Some(&cookie), &format!("csrf={token}")).await;
         assert_eq!(answer.status, 403, "{path}");
     }
     assert_eq!(ui.requests(), 0);
-    assert!(!gateway.is_finished());
-    gateway.abort();
+    assert!(gateway.asked.lock().unwrap().is_empty());
+    drop(gateway);
 
     // A key written into the configuration by mistake is not shown.
     let mistake = "key = \"\"\"\n-----BEGIN PRIVATE KEY-----\nbm90IGEga2V5\n\"\"\"\n";
@@ -279,30 +318,25 @@ async fn a_viewer_sees_and_is_refused_every_change() {
 async fn an_editor_changes_only_from_our_own_pages() {
     let ui = ui("editor").await;
     let (cookie, token) = ui.sign_in("emil").await;
-    let body = format!("csrf={token}");
-    // The gateway does not run.
-    let answer = ui.post("/reload", Some(&cookie), &body).await;
-    assert_eq!(answer.status, 503, "{}", answer.body);
-    let gateway = gateway(&ui.folder);
+    let body = format!("csrf={token}&name=north");
     // Without the token, or with a wrong one.
-    for wrong in ["", "csrf=0000"] {
-        let answer = ui.post("/reload", Some(&cookie), wrong).await;
+    for wrong in ["name=north", "csrf=0000&name=north"] {
+        let answer = ui.post("/partners", Some(&cookie), wrong).await;
         assert_eq!(answer.status, 403);
     }
     // From a foreign website, and from nowhere.
     for origin in [Some("Origin: https://example.com"), None] {
         let mut headers = vec![format!("Cookie: {cookie}")];
         headers.extend(origin.map(str::to_owned));
-        let answer = ui.send("POST", "/reload", &headers, &body).await;
+        let answer = ui.send("POST", "/partners", &headers, &body).await;
         assert_eq!(answer.status, 403, "{origin:?}");
     }
-    assert_eq!(ui.requests(), 0);
-    let answer = ui.post("/reload", Some(&cookie), &body).await;
-    assert_eq!(answer.status, 200, "{}", answer.body);
-    assert!(answer.body.contains("Taken over"), "{}", answer.body);
-    assert!(answer.body.contains("partner &lt;north&gt; reconnects"));
-    assert_eq!(gateway.await.unwrap(), 1);
+    let page = ui.get("/", Some(&cookie)).await;
+    assert!(!page.body.contains("not applied"), "{}", page.body);
+    let answer = ui.post("/partners", Some(&cookie), &body).await;
+    assert_eq!(answer.status, 303, "{}", answer.body);
 
+    let body = format!("csrf={token}");
     let answer = ui.post("/logout", Some(&cookie), &body).await;
     assert_eq!(answer.status, 303);
     assert_eq!(ui.get("/", Some(&cookie)).await.status, 303);
@@ -320,7 +354,7 @@ async fn a_new_password_or_role_counts_at_once() {
         .for_each(|user| user.role = Role::Viewer);
     changed.save(&users).unwrap();
     let answer = ui
-        .post("/reload", Some(&cookie), &format!("csrf={token}"))
+        .post("/apply", Some(&cookie), &format!("csrf={token}"))
         .await;
     assert_eq!(answer.status, 403);
     changed
@@ -405,6 +439,11 @@ impl Ui {
         self.post(action, Some(cookie), &encoded(&fields)).await
     }
 
+    /// Presses the button of the page that checks and applies.
+    async fn apply(&self, cookie: &str) -> Answer {
+        self.save(cookie, "/apply", "/apply", &[]).await
+    }
+
     fn file(&self, name: &str) -> String {
         std::fs::read_to_string(self.folder.join(name)).unwrap()
     }
@@ -482,9 +521,10 @@ async fn a_partner_and_both_outputs_are_set_up_from_nothing() {
     assert_eq!(saved.status, 303, "{}", saved.body);
     // Nothing is written until it is asked for.
     assert!(!ui.folder.join("gateway.toml").exists());
-    let body = format!("csrf={token}");
-    let written = ui.post("/draft/write", Some(&cookie), &body).await;
-    assert_eq!(written.status, 303, "{}", written.body);
+    // The gateway does not run: the files are written, and that is said.
+    let saved = ui.apply(&cookie).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert!(saved.body.contains("Saved, not applied"), "{}", saved.body);
 
     let config = gw_core::config::load(&ui.folder.join("gateway.toml")).unwrap();
     assert_eq!(config.partners.len(), 1);
@@ -504,7 +544,7 @@ async fn saving_without_a_change_changes_nothing() {
                    \"b.der\",\n]\n\n[mqtt]\nhost=\"broker.example\"\nport = 8883\n";
     let file = format!("{example}{outputs}");
     std::fs::write(ui.folder.join("gateway.toml"), &file).unwrap();
-    let (cookie, token) = ui.sign_in("emil").await;
+    let (cookie, _) = ui.sign_in("emil").await;
     for (page, action) in [
         ("/partners/0", "/partners/0"),
         ("/outputs", "/outputs/opcua"),
@@ -514,18 +554,19 @@ async fn saving_without_a_change_changes_nothing() {
         assert_eq!(saved.status, 303, "{action}: {}", saved.body);
     }
     let page = ui.get("/", Some(&cookie)).await;
-    assert!(!page.body.contains("not written"), "{}", page.body);
-    let body = format!("csrf={token}");
-    let written = ui.post("/draft/write", Some(&cookie), &body).await;
-    assert_eq!(written.status, 409, "{}", written.body);
+    assert!(!page.body.contains("not applied"), "{}", page.body);
+    let _gateway = gateway(&ui.folder, Outcome::Applied);
+    let page = ui.get("/apply", Some(&cookie)).await;
+    assert!(page.body.contains("Nothing differs"), "{}", page.body);
+    assert!(!page.body.contains("action=\"/apply\""), "{}", page.body);
     assert_eq!(ui.file("gateway.toml"), file);
 
     // A change, and it alone.
     let typed = [("f.domain", "OTHER")];
     let saved = ui.save(&cookie, "/partners/0", "/partners/0", &typed).await;
     assert_eq!(saved.status, 303, "{}", saved.body);
-    let written = ui.post("/draft/write", Some(&cookie), &body).await;
-    assert_eq!(written.status, 303, "{}", written.body);
+    let applied = ui.apply(&cookie).await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
     let changed = file.replace("domain = \"PARTNER_1\"", "domain = \"OTHER\"");
     assert_eq!(ui.file("gateway.toml"), changed);
 }
@@ -547,7 +588,7 @@ async fn a_form_of_an_older_text_is_not_saved() {
 async fn a_refused_client_is_trusted_through_the_gateway() {
     let ui = ui("clients").await;
     let exchange = Exchange::new(ui.folder.join("exchange"));
-    let gateway = gateway(&ui.folder);
+    let gateway = gateway(&ui.folder, Outcome::Applied);
     exchange
         .set_rejected(&gw_core::exchange::RejectedList {
             full: true,
@@ -564,7 +605,8 @@ async fn a_refused_client_is_trusted_through_the_gateway() {
     assert!(page.body.contains("keeps no more"), "{}", page.body);
     let trusted = ui.save(&cookie, "/clients", "/clients/approve", &[]).await;
     assert_eq!(trusted.status, 303, "{}", trusted.body);
-    assert_eq!(gateway.await.unwrap(), 1);
+    let asked = gateway.asked.lock().unwrap();
+    assert!(matches!(&asked[..], [Request::Approve { thumbprint, .. }] if thumbprint == "00ff"));
 }
 
 /// A configuration with the partner `north` and the list `points`.
@@ -592,7 +634,7 @@ async fn five_thousand_points_are_searched_and_changed_at_once() {
         points.push_str(&format!("north,D,point_{number:04},real\n"));
     }
     with_points(&ui, &points);
-    let (cookie, token) = ui.sign_in("emil").await;
+    let (cookie, _) = ui.sign_in("emil").await;
     let within_a_second = |began: std::time::Instant, what: &str| {
         let taken = began.elapsed();
         assert!(taken < Duration::from_secs(1), "{what}: {taken:?}");
@@ -625,7 +667,7 @@ async fn five_thousand_points_are_searched_and_changed_at_once() {
         !ui.get("/", Some(&cookie))
             .await
             .body
-            .contains("not written")
+            .contains("not applied")
     );
 
     let confirmed = form_of(&asked.body, "/points/bulk");
@@ -635,9 +677,8 @@ async fn five_thousand_points_are_searched_and_changed_at_once() {
         .await;
     within_a_second(began, "the change");
     assert_eq!(done.status, 303, "{}", done.body);
-    let body = format!("csrf={token}");
-    let written = ui.post("/draft/write", Some(&cookie), &body).await;
-    assert_eq!(written.status, 303, "{}", written.body);
+    let saved = ui.apply(&cookie).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
     let config = gw_core::config::load(&ui.folder.join("gateway.toml")).unwrap();
     assert_eq!(config.points.len(), 5000);
     let off = config.points.iter().filter(|point| !point.mapping.mqtt);
@@ -657,7 +698,7 @@ async fn points_are_added_from_a_file_and_from_names() {
             missing: vec![name("voltage")],
         }])
         .unwrap();
-    let (cookie, token) = ui.sign_in("emil").await;
+    let (cookie, _) = ui.sign_in("emil").await;
     let page = ui.get("/points", Some(&cookie)).await;
     assert!(
         page.body.contains("the partner does not have it"),
@@ -710,9 +751,8 @@ async fn points_are_added_from_a_file_and_from_names() {
         .await;
     assert_eq!(done.status, 303, "{}", done.body);
 
-    let body = format!("csrf={token}");
-    let written = ui.post("/draft/write", Some(&cookie), &body).await;
-    assert_eq!(written.status, 303, "{}", written.body);
+    let saved = ui.apply(&cookie).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
     assert_eq!(
         ui.file("points.csv"),
         "partner,domain,name,type\nnorth,D,voltage,real\nnorth,D,current,state\n\
@@ -772,7 +812,7 @@ async fn nothing_the_gateway_would_refuse_gets_into_the_list() {
         !ui.get("/", Some(&cookie))
             .await
             .body
-            .contains("not written")
+            .contains("not applied")
     );
 
     fields.pop();
@@ -839,4 +879,204 @@ async fn what_a_partner_lists_is_held_against_what_the_gateway_takes() {
     let long = format!("csrf={token}&x={}", "a".repeat(32 * 1024));
     let answer = ui.post("/points/bulk", Some(&viewer), &long).await;
     assert_eq!(answer.status, 413);
+}
+
+/// A partner and one point, written as somebody would by hand.
+const CONFIG: &str = "# ours\r\npoints = \"points.csv\"\r\n\r\n[[partner]]\r\n\
+                      name = \"north\"\r\ntase2_version = \"2000-08\"\r\n\
+                      bilateral_table_id = \"TABLE_1\"   # theirs\r\ndomain = \"D\"\r\n\
+                      connect = \"192.0.2.10:102\"\r\ninsecure_without_tls = true";
+const POINTS: &str = "partner,domain,name,type\nnorth,D,voltage,real\n";
+
+fn both(ui: &Ui) -> (String, String) {
+    (ui.file("gateway.toml"), ui.file("points.csv"))
+}
+
+fn kept(ui: &Ui) -> usize {
+    std::fs::read_dir(ui.folder.join("state/versions")).map_or(0, |folder| folder.count())
+}
+
+/// A change of the partner's domain, not yet applied.
+async fn change_domain(ui: &Ui, cookie: &str, domain: &str) {
+    let typed = [("f.domain", domain)];
+    let saved = ui.save(cookie, "/partners/0", "/partners/0", &typed).await;
+    assert_eq!(saved.status, 303, "{}", saved.body);
+}
+
+async fn with_config(test: &str) -> Ui {
+    let ui = ui(test).await;
+    std::fs::write(ui.folder.join("gateway.toml"), CONFIG).unwrap();
+    std::fs::write(ui.folder.join("points.csv"), POINTS).unwrap();
+    ui
+}
+
+#[tokio::test]
+async fn a_change_reaches_the_running_gateway() {
+    let ui = with_config("applied").await;
+    let gateway = gateway(&ui.folder, Outcome::Applied);
+    let (cookie, _) = ui.sign_in("emil").await;
+    change_domain(&ui, &cookie, "OTHER").await;
+    let page = ui.get("/apply", Some(&cookie)).await;
+    assert!(page.body.contains("class=\"gone\""), "{}", page.body);
+    assert!(page.body.contains("partner &lt;north&gt; reconnects"));
+    assert_eq!(both(&ui).0, CONFIG, "a check writes nothing");
+    assert!(gateway.reloads().is_empty());
+
+    let applied = ui.apply(&cookie).await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    assert!(applied.body.contains("has taken"), "{}", applied.body);
+    // The editor ends the last line, which whoever wrote the file has not.
+    let changed = CONFIG.replace("domain = \"D\"", "domain = \"OTHER\"") + "\r\n";
+    assert_eq!(both(&ui), (changed.clone(), POINTS.to_owned()));
+    let expected = Files {
+        config: changed,
+        points: POINTS.to_owned(),
+    };
+    assert_eq!(gateway.reloads(), [Some(expected)]);
+    assert_eq!(kept(&ui), 1);
+    let page = ui.get("/", Some(&cookie)).await;
+    assert!(!page.body.contains("not applied"), "{}", page.body);
+}
+
+#[tokio::test]
+async fn what_the_gateway_does_not_take_is_put_back() {
+    let ui = with_config("put-back").await;
+    let gateway = gateway(&ui.folder, Outcome::Failed);
+    let (cookie, _) = ui.sign_in("emil").await;
+    change_domain(&ui, &cookie, "OTHER").await;
+    let refused = ui.apply(&cookie).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body.contains("old files are back"));
+    assert_eq!(gateway.reloads().len(), 1);
+    assert_eq!(both(&ui), (CONFIG.to_owned(), POINTS.to_owned()));
+    assert_eq!(kept(&ui), 0);
+    // The change is still there to be mended.
+    let page = ui.get("/partners/0", Some(&cookie)).await;
+    assert!(page.body.contains("value=\"OTHER\""), "{}", page.body);
+}
+
+#[tokio::test]
+async fn a_faulty_configuration_changes_nothing() {
+    let ui = with_config("faulty").await;
+    certificates(&ui.folder);
+    let (cookie, _) = ui.sign_in("emil").await;
+    // Two faults, told at once, each with the way to its field.
+    let typed = [("f.domain", ""), ("f.connect", "nowhere")];
+    let saved = ui.save(&cookie, "/partners/0", "/partners/0", &typed).await;
+    assert_eq!(saved.status, 303, "{}", saved.body);
+    let page = ui.get("/apply", Some(&cookie)).await;
+    assert!(page.body.contains("cannot be applied"), "{}", page.body);
+    assert!(page.body.contains("/partners/0#f.connect"), "{}", page.body);
+    assert!(page.body.contains("/partners/0#f.domain"), "{}", page.body);
+    assert!(!page.body.contains("action=\"/apply\""), "{}", page.body);
+    assert_eq!(both(&ui), (CONFIG.to_owned(), POINTS.to_owned()));
+
+    // A file that goes between the page and the button.
+    let typed = [
+        ("f.domain", "D"),
+        ("f.connect", "192.0.2.10:102"),
+        ("f.insecure_without_tls", ""),
+        ("f.tls.certificate", "cert.pem"),
+        ("f.tls.key", "key.pem"),
+        ("f.tls.ca", "cert.pem"),
+    ];
+    let saved = ui.save(&cookie, "/partners/0", "/partners/0", &typed).await;
+    assert_eq!(saved.status, 303, "{}", saved.body);
+    let page = ui.get("/apply", Some(&cookie)).await;
+    let fields = encoded(&form_of(&page.body, "/apply"));
+    std::fs::remove_file(ui.folder.join("cert.pem")).unwrap();
+    let refused = ui.post("/apply", Some(&cookie), &fields).await;
+    assert_eq!(refused.status, 422, "{}", refused.body);
+    assert_eq!(both(&ui), (CONFIG.to_owned(), POINTS.to_owned()));
+    assert_eq!(kept(&ui), 0);
+}
+
+#[tokio::test]
+async fn files_changed_by_somebody_else_are_not_written_over() {
+    let ui = with_config("by-hand").await;
+    let (cookie, _) = ui.sign_in("emil").await;
+    change_domain(&ui, &cookie, "OTHER").await;
+    let page = ui.get("/apply", Some(&cookie)).await;
+    let fields = encoded(&form_of(&page.body, "/apply"));
+    let by_hand = CONFIG.replace("TABLE_1", "TABLE_9");
+    std::fs::write(ui.folder.join("gateway.toml"), &by_hand).unwrap();
+
+    let refused = ui.post("/apply", Some(&cookie), &fields).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    let page = ui.get("/apply", Some(&cookie)).await;
+    assert_eq!(page.status, 409, "{}", page.body);
+    assert!(page.body.contains("TABLE_9"), "{}", page.body);
+    assert_eq!(ui.file("gateway.toml"), by_hand);
+    assert_eq!(kept(&ui), 0);
+}
+
+#[tokio::test]
+async fn rolling_back_restores_both_files_exactly() {
+    let ui = with_config("rollback").await;
+    let (cookie, token) = ui.sign_in("emil").await;
+    let page = ui.get("/versions", Some(&cookie)).await;
+    assert!(page.body.contains("no earlier version"), "{}", page.body);
+
+    change_domain(&ui, &cookie, "OTHER").await;
+    let row = "partner,domain,name,type\nnorth,D,current,real\n";
+    let shown = ui.get("/points/import", Some(&cookie)).await;
+    let mut fields = hidden_of(&shown.body, "/points/import", &["csrf", "version"]);
+    fields.push(("csv".into(), row.into()));
+    let shown = ui
+        .post("/points/import", Some(&cookie), &encoded(&fields))
+        .await;
+    let fields = encoded(&form_of(&shown.body, "/points/import/apply"));
+    let done = ui
+        .post("/points/import/apply", Some(&cookie), &fields)
+        .await;
+    assert_eq!(done.status, 303, "{}", done.body);
+    assert_eq!(ui.apply(&cookie).await.status, 200);
+    let changed = both(&ui);
+    assert!(changed.0 != CONFIG && changed.1 != POINTS, "{changed:?}");
+
+    let page = ui.get("/versions", Some(&cookie)).await;
+    assert!(page.body.contains(">emil<"), "{}", page.body);
+    let id = page.body.split("href=\"/versions/").nth(1).unwrap();
+    let id = id.split('"').next().unwrap().to_owned();
+    let page = ui.get(&format!("/versions/{id}"), Some(&cookie)).await;
+    assert!(page.body.contains("Roll back"), "{}", page.body);
+    let restored = ui
+        .post(
+            &format!("/versions/{id}/restore"),
+            Some(&cookie),
+            &format!("csrf={token}"),
+        )
+        .await;
+    assert_eq!(restored.status, 303, "{}", restored.body);
+    assert_eq!(
+        both(&ui),
+        changed,
+        "nothing is written before it is checked"
+    );
+    let page = ui.get("/apply", Some(&cookie)).await;
+    assert!(page.body.contains("This rolls back"), "{}", page.body);
+    assert_eq!(ui.apply(&cookie).await.status, 200);
+    assert_eq!(both(&ui), (CONFIG.to_owned(), POINTS.to_owned()));
+    // What was rolled back can be had again.
+    assert_eq!(kept(&ui), 2);
+}
+
+#[tokio::test]
+async fn files_edited_by_hand_can_be_set_back_to_what_runs() {
+    let ui = with_config("set-back").await;
+    let gateway = gateway(&ui.folder, Outcome::Unchanged);
+    gateway
+        .exchange
+        .set_running(&Files {
+            config: CONFIG.replace("domain = \"D\"", "domain = \"RUNS\"") + "\r\n",
+            points: POINTS.to_owned(),
+        })
+        .unwrap();
+    let (cookie, _) = ui.sign_in("emil").await;
+    change_domain(&ui, &cookie, "RUNS").await;
+    let page = ui.get("/apply", Some(&cookie)).await;
+    assert!(page.body.contains("runs this already"), "{}", page.body);
+    assert_eq!(ui.apply(&cookie).await.status, 200);
+    assert!(ui.file("gateway.toml").contains("domain = \"RUNS\""));
+    assert_eq!(kept(&ui), 1);
 }

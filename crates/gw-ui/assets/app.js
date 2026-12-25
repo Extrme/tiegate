@@ -7,6 +7,20 @@ document.addEventListener("click", (event) => {
   if (question && !window.confirm(question)) event.preventDefault();
 });
 
+// One box ticks all of its table.
+document.addEventListener("change", (event) => {
+  const box = event.target;
+  if (box.dataset && box.dataset.all !== undefined) {
+    const boxes = box.closest("table").querySelectorAll("input[type=checkbox]");
+    boxes.forEach((each) => (each.checked = box.checked));
+  }
+  // A chosen file goes into the field it is meant for.
+  if (box.dataset && box.dataset.into && box.files.length) {
+    const into = document.getElementById(box.dataset.into);
+    box.files[0].text().then((text) => (into.value = text));
+  }
+});
+
 // A form that takes a while says so, and is not sent twice.
 document.addEventListener("submit", (event) => {
   const form = event.target;

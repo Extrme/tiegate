@@ -28,6 +28,7 @@ use tracing::{Instrument, error, info, info_span, warn};
 use crate::captures::{self, Requests};
 use crate::check;
 use crate::metrics::{self, Reloads, Sources};
+use crate::names::Names;
 
 /// What ending a session takes beyond its waits for the partner.
 const MARGIN: Duration = Duration::from_secs(5);
@@ -134,6 +135,7 @@ async fn follow(
     partner: String,
     // How long the session may take to stop.
     patience: Duration,
+    names: Arc<Names>,
 ) -> Option<Refusal> {
     let mut release = release_requests();
     let mut deadline = None;
@@ -155,6 +157,7 @@ async fn follow(
                     }
                     Event::State(State::Connecting) => locked = false,
                     Event::Alarm(why) => refusal = Some(why.clone()),
+                    Event::Checked(checked) => names.note(&partner, checked),
                     _ => {}
                 }
                 feed.take(event);
@@ -483,6 +486,8 @@ pub(crate) struct Gateway {
     locked_gone: Vec<(Partner, Refusal)>,
     /// Set once the process is asked to end.
     stopping: watch::Receiver<bool>,
+    /// What the partners list.
+    names: Arc<Names>,
 }
 
 impl Gateway {
@@ -517,6 +522,7 @@ impl Gateway {
             routes: watch::Sender::default(),
             locked_gone: Vec::new(),
             stopping,
+            names: Arc::default(),
         };
         match gateway.apply(config).await {
             Ok(_) => {
@@ -534,6 +540,10 @@ impl Gateway {
     /// The configuration that runs.
     pub(crate) fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub(crate) fn names(&self) -> &Names {
+        &self.names
     }
 
     /// A person has released the locked connections, also those of partners
@@ -1066,7 +1076,8 @@ impl Gateway {
         // It stops the reports, removes the data sets and says goodbye.
         let patience = partner.limits.setup_timeout * 3 + MARGIN;
         let (end, ending) = watch::channel(false);
-        let following = follow(session, feed, ending, name.clone(), patience);
+        let names = Arc::clone(&self.names);
+        let following = follow(session, feed, ending, name.clone(), patience, names);
         connection.following = Some(Following {
             end,
             task: tokio::spawn(following.instrument(span)),

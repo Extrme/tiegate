@@ -24,7 +24,7 @@ use tase2_mms::variable::ObjectName;
 
 use crate::data_sets::{DataSet, REPORT_VARIABLES};
 
-const NEXT: &str = "Next_DSTransfer_Set";
+pub(crate) const NEXT: &str = "Next_DSTransfer_Set";
 /// Variables the client reads, which are no transfer sets.
 const OTHERS: [&str; 4] = [
     NEXT,

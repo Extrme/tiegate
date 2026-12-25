@@ -5,6 +5,8 @@
 //! website or from a viewer. A new page or action is behind them without
 //! doing anything for it.
 
+mod points;
+
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::IpAddr;
@@ -49,8 +51,10 @@ const CALLERS: usize = 64;
 const PER_CALLER: usize = 16;
 /// How many passwords are looked at at once: each takes memory and time.
 const VERIFYING: usize = 2;
-/// The most a request may hold.
-const LARGEST: usize = 1024 * 1024;
+/// The most a request of a user may hold, a long point list among it, and the
+/// most anybody may send to sign in.
+const LARGEST: usize = 8 * 1024 * 1024;
+const LARGEST_SIGN_IN: usize = 16 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// How long a connection may last, a slow answer of the gateway included.
 const CONNECTION: Duration = Duration::from_secs(5 * 60);
@@ -257,6 +261,10 @@ struct SignedIn {
 }
 
 impl SignedIn {
+    fn edits(&self) -> bool {
+        self.role == Role::Editor
+    }
+
     fn viewer(&self) -> Viewer<'_> {
         Viewer {
             name: &self.name,
@@ -290,8 +298,8 @@ fn signed_in(app: &App, headers: &HeaderMap) -> Option<SignedIn> {
     })
 }
 
-async fn body(request: Request<Incoming>) -> Option<Bytes> {
-    let body = Limited::new(request.into_body(), LARGEST).collect();
+async fn body(request: Request<Incoming>, largest: usize) -> Option<Bytes> {
+    let body = Limited::new(request.into_body(), largest).collect();
     let body = timeout(HANDSHAKE * 3, body).await.ok()?.ok()?;
     Some(body.to_bytes())
 }
@@ -303,6 +311,7 @@ fn refused(status: StatusCode, viewer: Option<&Viewer>, why: &str) -> Answer {
 async fn route(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
+    let query = request.uri().query().unwrap_or_default().to_owned();
     let reads = method == Method::GET || method == Method::HEAD;
     if reads {
         match path.as_str() {
@@ -340,6 +349,7 @@ async fn route(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer {
         };
     };
     if reads {
+        let query = form::parse(query.as_bytes());
         return match segments(&path).as_slice() {
             [""] => overview(app, &user),
             ["partners"] => screen(app, &user, "Partners", |document, _, viewer| {
@@ -354,11 +364,12 @@ async fn route(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer {
             ["outputs"] => screen(app, &user, "Outputs", |document, version, viewer| {
                 Some(screens::outputs(document, version, viewer))
             }),
+            ["points", rest @ ..] => points::get(app, &user, rest, &query),
             ["clients"] => clients(app, &user),
             _ => not_found(&user),
         };
     }
-    let Some(body) = body(request).await else {
+    let Some(body) = body(request, LARGEST).await else {
         let viewer = user.viewer();
         return refused(StatusCode::PAYLOAD_TOO_LARGE, Some(&viewer), "Too much.");
     };
@@ -383,6 +394,7 @@ async fn route(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer {
         return refused(StatusCode::FORBIDDEN, Some(&user.viewer()), why);
     }
     match segments(&path).as_slice() {
+        ["points", rest @ ..] => points::post(app, &user, &path, rest, &fields),
         ["reload"] => reload(app, &user).await,
         ["clients", "approve"] => approve(app, &user, &fields).await,
         ["draft", "write"] => write_draft(app, &user),
@@ -574,7 +586,7 @@ fn with_cookie(mut answer: Answer, token: &str, more: &str) -> Answer {
 }
 
 async fn sign_in(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer {
-    let Some(body) = body(request).await else {
+    let Some(body) = body(request, LARGEST_SIGN_IN).await else {
         return refused(StatusCode::PAYLOAD_TOO_LARGE, None, "Too much.");
     };
     let mut fields = form::parse(&body);

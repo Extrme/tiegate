@@ -251,6 +251,11 @@ async fn a_viewer_sees_and_is_refused_every_change() {
         "/partners/0",
         "/partners/0/remove",
         "/outputs/mqtt",
+        "/points/bulk",
+        "/points/add",
+        "/points/0/remove",
+        "/points/import/apply",
+        "/points/names",
         "/clients/approve",
         "/draft/write",
         "/anything",
@@ -560,4 +565,180 @@ async fn a_refused_client_is_trusted_through_the_gateway() {
     let trusted = ui.save(&cookie, "/clients", "/clients/approve", &[]).await;
     assert_eq!(trusted.status, 303, "{}", trusted.body);
     assert_eq!(gateway.await.unwrap(), 1);
+}
+
+/// A configuration with the partner `north` and the list `points`.
+fn with_points(ui: &Ui, points: &str) {
+    let config = "points = \"points.csv\"\n\
+                  [[partner]]\nname = \"north\"\ntase2_version = \"2000-08\"\n\
+                  bilateral_table_id = \"TABLE_1\"\ndomain = \"D\"\n\
+                  connect = \"192.0.2.10:102\"\ninsecure_without_tls = true\n";
+    std::fs::write(ui.folder.join("gateway.toml"), config).unwrap();
+    std::fs::write(ui.folder.join("points.csv"), points).unwrap();
+}
+
+/// The hidden fields of the form that saves to `action`, and the token.
+fn hidden_of(page: &str, action: &str, names: &[&str]) -> Vec<(String, String)> {
+    let mut fields = form_of(page, action);
+    fields.retain(|(name, _)| names.contains(&name.as_str()));
+    fields
+}
+
+#[tokio::test]
+async fn five_thousand_points_are_searched_and_changed_at_once() {
+    let ui = ui("many").await;
+    let mut points = "partner,domain,name,type\n".to_owned();
+    for number in 0..5000 {
+        points.push_str(&format!("north,D,point_{number:04},real\n"));
+    }
+    with_points(&ui, &points);
+    let (cookie, token) = ui.sign_in("emil").await;
+    let within_a_second = |began: std::time::Instant, what: &str| {
+        let taken = began.elapsed();
+        assert!(taken < Duration::from_secs(1), "{what}: {taken:?}");
+    };
+
+    let began = std::time::Instant::now();
+    let found = ui.get("/points?search=point_12", Some(&cookie)).await;
+    within_a_second(began, "search");
+    assert!(found.body.contains("100 of 5000 points"), "search");
+    let page = ui.get("/points", Some(&cookie)).await;
+    assert!(page.body.contains("point_0999") && !page.body.contains("point_1000"));
+
+    // The first 1,000 ticked, as with the box above them.
+    let mut fields = hidden_of(&page.body, "/points/bulk", &["csrf", "version"]);
+    fields.push(("action".into(), "mqtt-off".into()));
+    fields.push(("apply".into(), "selected".into()));
+    fields.extend((0..1000).map(|row| (format!("p.{row}"), "on".into())));
+    let began = std::time::Instant::now();
+    let asked = ui
+        .post("/points/bulk", Some(&cookie), &encoded(&fields))
+        .await;
+    within_a_second(began, "the question");
+    assert_eq!(asked.status, 200);
+    assert!(
+        asked
+            .body
+            .contains("1000 topic(s) will no longer be published")
+    );
+    assert!(
+        !ui.get("/", Some(&cookie))
+            .await
+            .body
+            .contains("not written")
+    );
+
+    let confirmed = form_of(&asked.body, "/points/bulk");
+    let began = std::time::Instant::now();
+    let done = ui
+        .post("/points/bulk", Some(&cookie), &encoded(&confirmed))
+        .await;
+    within_a_second(began, "the change");
+    assert_eq!(done.status, 303, "{}", done.body);
+    let body = format!("csrf={token}");
+    let written = ui.post("/draft/write", Some(&cookie), &body).await;
+    assert_eq!(written.status, 303, "{}", written.body);
+    let config = gw_core::config::load(&ui.folder.join("gateway.toml")).unwrap();
+    assert_eq!(config.points.len(), 5000);
+    let off = config.points.iter().filter(|point| !point.mapping.mqtt);
+    assert_eq!(off.count(), 1000);
+}
+
+#[tokio::test]
+async fn points_are_added_from_a_file_and_from_names() {
+    let ui = ui("add-points").await;
+    with_points(&ui, "partner,domain,name,type\nnorth,D,voltage,real\n");
+    let exchange = Exchange::new(ui.folder.join("exchange"));
+    let name = |name: &str| ("D".to_owned(), name.to_owned());
+    exchange
+        .set_names(&[gw_core::exchange::PartnerNames {
+            partner: "north".to_owned(),
+            offered: vec![name("current"), name("power"), name("voltage_new")],
+            missing: vec![name("voltage")],
+        }])
+        .unwrap();
+    let (cookie, token) = ui.sign_in("emil").await;
+    let page = ui.get("/points", Some(&cookie)).await;
+    assert!(
+        page.body.contains("the partner does not have it"),
+        "{}",
+        page.body
+    );
+
+    // From the names: what is ticked, and only what the partner lists.
+    let page = ui.get("/points/names?partner=north", Some(&cookie)).await;
+    assert!(page.body.contains("3 name(s)"), "{}", page.body);
+    // The form that saves comes after the one that chooses the partner.
+    let saving = page
+        .body
+        .split("method=\"post\" action=\"/points/names\"")
+        .nth(1);
+    let saving = format!("action=\"saving\"{}", saving.unwrap());
+    let mut fields = hidden_of(&saving, "saving", &["csrf", "version", "partner"]);
+    for (key, value) in [
+        ("kind", "state"),
+        ("apply", "ticked"),
+        ("add.0", "D current"),
+        ("add.9", "D made_up"),
+    ] {
+        fields.push((key.into(), value.into()));
+    }
+    let added = ui
+        .post("/points/names", Some(&cookie), &encoded(&fields))
+        .await;
+    assert_eq!(added.status, 303, "{}", added.body);
+
+    // From a file: one that is there and differs, and one that is new.
+    let page = ui.get("/points/import", Some(&cookie)).await;
+    let csv = "partner,domain,name,type\r\nnorth,D,voltage,discrete\r\nnorth,D,energy,real\r\n";
+    let mut fields = hidden_of(&page.body, "/points/import", &["csrf", "version"]);
+    fields.push(("csv".into(), csv.into()));
+    let shown = ui
+        .post("/points/import", Some(&cookie), &encoded(&fields))
+        .await;
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    assert!(
+        shown
+            .body
+            .contains("1 point(s) are new, 0 are there as they are, 1 differ")
+    );
+    assert!(shown.body.contains("type: discrete"), "{}", shown.body);
+    // Nothing ticked: what differs is left as it is.
+    let fields = form_of(&shown.body, "/points/import/apply");
+    let done = ui
+        .post("/points/import/apply", Some(&cookie), &encoded(&fields))
+        .await;
+    assert_eq!(done.status, 303, "{}", done.body);
+
+    let body = format!("csrf={token}");
+    let written = ui.post("/draft/write", Some(&cookie), &body).await;
+    assert_eq!(written.status, 303, "{}", written.body);
+    assert_eq!(
+        ui.file("points.csv"),
+        "partner,domain,name,type\nnorth,D,voltage,real\nnorth,D,current,state\n\
+         north,D,energy,real\n"
+    );
+}
+
+#[tokio::test]
+async fn a_changed_topic_is_asked_about() {
+    let ui = ui("topic").await;
+    with_points(&ui, "partner,domain,name,type\nnorth,D,voltage,real\n");
+    let (cookie, _) = ui.sign_in("emil").await;
+    let typed = [("mqtt_topic", "site/voltage")];
+    let asked = ui.save(&cookie, "/points/0", "/points/0", &typed).await;
+    assert_eq!(asked.status, 200, "{}", asked.body);
+    assert!(
+        asked.body.contains("tase2/v1/north/D/voltage"),
+        "{}",
+        asked.body
+    );
+    let fields = form_of(&asked.body, "/points/0");
+    let done = ui.post("/points/0", Some(&cookie), &encoded(&fields)).await;
+    assert_eq!(done.status, 303, "{}", done.body);
+    let page = ui.get("/points", Some(&cookie)).await;
+    assert!(page.body.contains("site/voltage"), "{}", page.body);
+    // A form made before this change is not taken.
+    let again = ui.post("/points/0", Some(&cookie), &encoded(&fields)).await;
+    assert_eq!(again.status, 409, "{}", again.body);
 }

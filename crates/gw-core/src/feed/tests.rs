@@ -53,6 +53,7 @@ fn connect(feed: &mut Feed) {
         table_id: "table-1".to_owned(),
         features: None,
         missing: vec![ObjectName::domain("D", "absent")],
+        offered: Vec::new(),
     }));
     feed.take(Event::State(Reached::Sync));
 }
@@ -304,6 +305,7 @@ async fn when_the_session_ends_nothing_of_the_partner_stands() {
             table_id: "table-1".to_owned(),
             features: None,
             missing: Vec::new(),
+            offered: Vec::new(),
         }),
         Event::Updates(vec![power(1.0, None)]),
         Event::State(Reached::Active),

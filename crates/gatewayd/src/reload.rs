@@ -56,6 +56,8 @@ pub(crate) struct Desk {
     /// they were last looked at.
     rejected: Option<RejectedList>,
     looked: Option<Instant>,
+    /// Which state of the partners' names is in the folder.
+    named: Option<u64>,
 }
 
 impl Desk {
@@ -97,6 +99,7 @@ impl Desk {
             stopping,
             rejected: None,
             looked: None,
+            named: None,
         }
     }
 
@@ -108,6 +111,18 @@ impl Desk {
         let found = opcua.map_or_else(RejectedList::default, |opcua| clients::rejected(&opcua.pki));
         if self.rejected.as_ref() != Some(&found) && self.exchange.set_rejected(&found).is_ok() {
             self.rejected = Some(found);
+        }
+    }
+
+    /// Writes what the partners list to the folder when it has changed.
+    fn list_names(&mut self, gateway: &Gateway) {
+        let found = gateway
+            .names()
+            .newer(self.named, &gateway.config().partners);
+        if let Some((version, names)) = found
+            && self.exchange.set_names(&names).is_ok()
+        {
+            self.named = Some(version);
         }
     }
 
@@ -133,6 +148,7 @@ impl Desk {
         if self.looked.is_none_or(|at| at.elapsed() >= LIST_EVERY) {
             self.list_rejected(gateway);
         }
+        self.list_names(gateway);
         let requests = match self.exchange.take_requests() {
             Ok(requests) => requests,
             Err(error) => {
@@ -151,7 +167,12 @@ impl Desk {
                 continue;
             }
             let (answered, broken) = match request {
-                Some(Request::Reload { expected }) => self.reload(gateway, expected).await,
+                Some(Request::Reload { expected }) => {
+                    let reloaded = self.reload(gateway, expected).await;
+                    // Partners may have gone.
+                    self.named = None;
+                    reloaded
+                }
                 Some(Request::Check { files }) => (self.check(gateway, files), None),
                 Some(Request::Approve { file, thumbprint }) => {
                     let approved = self.approve(gateway, &file, &thumbprint);

@@ -6,6 +6,7 @@
 pub mod draft;
 pub mod edit;
 pub mod form;
+pub mod list;
 pub mod pages;
 pub mod random;
 pub mod schema;

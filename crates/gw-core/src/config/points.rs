@@ -187,9 +187,7 @@ pub(super) fn read(
 
     let [partner_at, domain_at, name_at, type_at] = columns.required;
     let mut first_seen = HashMap::new();
-    let mut records = 0_usize;
     for record in reader.records() {
-        records += 1;
         let record = match record {
             Ok(record) => record,
             Err(error) => {
@@ -258,8 +256,5 @@ pub(super) fn read(
         }
     }
     topics(&points, named, problems);
-    if records == 0 && problems.found.is_empty() {
-        problems.add(None, "there are no points");
-    }
     points.into_iter().map(|(_, point)| point).collect()
 }

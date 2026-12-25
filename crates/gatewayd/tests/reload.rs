@@ -437,3 +437,43 @@ async fn what_cannot_be_applied_leaves_the_partners_as_they_were() {
     until("south is back", || south.connections() == 2).await;
     assert_eq!(north.connections(), before, "{}", setup.log());
 }
+
+/// A partner is connected before it has any point, and what it lists is put
+/// where the configuration UI adds points from.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_are_listed_before_there_are_points() {
+    let setup = prepared("names");
+    common::operator(&setup.folder);
+    // The partners have points; the gateway's list has none yet.
+    setup.write(&[("north", "a"), ("south", "b")]);
+    let (north, south) = (setup.simulator("north"), setup.simulator("south"));
+    north.listen(&setup.north.to_string()).await.unwrap();
+    south.listen(&setup.south.to_string()).await.unwrap();
+    setup.write(&[]);
+    let _gateway = start(&setup);
+    let exchange = Exchange::new(setup.folder.join("exchange"));
+    let listed = |partner: &str, name: &str| {
+        let wanted = (DOMAIN.to_owned(), name.to_owned());
+        let names = exchange.names();
+        names
+            .iter()
+            .any(|each| each.partner == partner && each.offered.contains(&wanted))
+    };
+    until("the names are listed", || {
+        listed("north", "a") && listed("south", "b")
+    })
+    .await;
+
+    // The connection stays, and reads a point once it is configured.
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        (north.connections(), south.connections()),
+        (1, 1),
+        "{}",
+        setup.log()
+    );
+    setup.write(&[("north", "a")]);
+    let answer = setup.reload().await;
+    assert!(answer.status.success(), "{}", setup.log());
+    until("north is read", || north.sending() > 0).await;
+}

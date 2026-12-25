@@ -6,6 +6,7 @@ mod check;
 mod clients;
 mod gateway;
 mod metrics;
+mod names;
 mod reload;
 mod run;
 

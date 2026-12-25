@@ -27,6 +27,7 @@ const SILENT: Duration = Duration::from_secs(10);
 /// Nothing longer is read.
 const LARGEST: u64 = 32 * 1024 * 1024;
 
+const NAMES: &str = "names.json";
 const REJECTED: &str = "rejected.json";
 const RUNNING: &str = "running.json";
 const ALIVE: &str = "alive.json";
@@ -44,6 +45,17 @@ pub enum Request {
     /// Trust the certificate of an OPC UA client that was refused: the file
     /// `file` of the rejected ones, if its thumbprint is still `thumbprint`.
     Approve { file: String, thumbprint: String },
+}
+
+/// What a partner listed when it was last connected to. A name is its domain,
+/// empty for one of the whole server, and the name itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartnerNames {
+    pub partner: String,
+    /// What it lists; not all of it has to be a point.
+    pub offered: Vec<(String, String)>,
+    /// The points of the list it does not have.
+    pub missing: Vec<(String, String)>,
 }
 
 /// The certificate of an OPC UA client that the server has refused.
@@ -339,6 +351,15 @@ impl Exchange {
 
     pub fn running(&self) -> Option<Running> {
         self.get(RUNNING)
+    }
+
+    /// Says what the partners list.
+    pub fn set_names(&self, names: &[PartnerNames]) -> io::Result<()> {
+        self.put(NAMES, &names)
+    }
+
+    pub fn names(&self) -> Vec<PartnerNames> {
+        self.get(NAMES).unwrap_or_default()
     }
 
     /// Says which client certificates the OPC UA server has refused.

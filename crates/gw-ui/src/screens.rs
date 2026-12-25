@@ -11,6 +11,8 @@ use crate::edit::{self, PREFIX};
 use crate::pages::{Viewer, escape};
 use crate::schema::{Field, Group, Kind, MQTT, OPCUA, PARTNER};
 
+pub mod points;
+
 const WITHOUT_TLS: &str = "Without TLS: nothing is encrypted and nobody is authenticated.";
 
 /// Names the text a form was made from: saving a form made from another one

@@ -5,8 +5,7 @@
 //! **Unverified:** the names, scopes and types of the three variables have not
 //! yet been checked against an independent TASE.2 peer (T-53).
 
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use tase2_mms::connection::Handle;
@@ -14,6 +13,9 @@ use tase2_mms::data::Data;
 use tase2_mms::name_list::{NameClass, Scope};
 use tase2_mms::variable::ObjectName;
 use tase2_mms::{MmsError, ServiceError};
+
+use crate::data_sets::REPORT_VARIABLES;
+use crate::transfer_sets;
 
 const VERSION: &str = "TASE2_Version";
 const FEATURES: &str = "Supported_Features";
@@ -98,6 +100,10 @@ pub struct Checked {
     pub features: Option<Features>,
     /// The points of the mapping the partner does not have.
     pub missing: Vec<ObjectName>,
+    /// What the partner lists in its domain, for the whole server and in the
+    /// domains of the points, but for the variables of TASE.2 the client
+    /// knows. Not all of it has to be a point.
+    pub offered: Vec<ObjectName>,
 }
 
 impl Checked {
@@ -198,31 +204,48 @@ pub(crate) fn says_nothing_there(error: ServiceError) -> bool {
     error.class == 7 || (error.class, error.code) == (2, 1)
 }
 
-/// The points the partner does not list, in the order of the mapping.
-async fn missing(handle: &Handle, points: &[ObjectName]) -> Result<Vec<ObjectName>, CheckError> {
+/// The variables of TASE.2 that are no points.
+fn standard(item: &str) -> bool {
+    [VERSION, FEATURES, TABLE_ID, transfer_sets::NEXT].contains(&item)
+        || REPORT_VARIABLES.contains(&item)
+}
+
+/// The points the partner does not list, in the order of the mapping, and what
+/// it lists: in `domain`, for the whole server and in the domains of the
+/// points.
+async fn listed(
+    handle: &Handle,
+    domain: &str,
+    points: &[ObjectName],
+) -> Result<(Vec<ObjectName>, Vec<ObjectName>), CheckError> {
+    let mut scopes: BTreeSet<Option<&str>> = points.iter().map(|point| place(point).0).collect();
+    scopes.extend([None, Some(domain)]);
     let mut listed: BTreeMap<Option<&str>, HashSet<String>> = BTreeMap::new();
-    let mut missing = Vec::new();
-    for point in points {
-        let (domain, item) = place(point);
-        let names = match listed.entry(domain) {
-            Entry::Occupied(listed) => listed.into_mut(),
-            Entry::Vacant(unlisted) => {
-                let scope = domain.map_or(Scope::Vmd, |domain| Scope::Domain(domain.to_owned()));
-                let names = match handle.name_list(NameClass::Variables, scope).await {
-                    Ok(names) => names.into_iter().collect(),
-                    // Such as a domain the partner does not have. Anything
-                    // else may pass, and says nothing about the points.
-                    Err(MmsError::Service(error)) if says_nothing_there(error) => HashSet::new(),
-                    Err(error) => return Err(error.into()),
-                };
-                unlisted.insert(names)
-            }
+    let mut offered = Vec::new();
+    for domain in scopes {
+        let scope = domain.map_or(Scope::Vmd, |domain| Scope::Domain(domain.to_owned()));
+        let mut names = match handle.name_list(NameClass::Variables, scope).await {
+            Ok(names) => names,
+            // Such as a domain the partner does not have. Anything else may
+            // pass, and says nothing about the points.
+            Err(MmsError::Service(error)) if says_nothing_there(error) => Vec::new(),
+            Err(error) => return Err(error.into()),
         };
-        if !names.contains(item) {
-            missing.push(point.clone());
-        }
+        names.sort();
+        let points = names.iter().filter(|name| !standard(name));
+        offered.extend(points.map(|name| match domain {
+            Some(domain) => ObjectName::domain(domain, name),
+            None => ObjectName::Vmd(name.clone()),
+        }));
+        listed.insert(domain, names.into_iter().collect());
     }
-    Ok(missing)
+    let missing = points.iter().filter(|point| {
+        let (domain, item) = place(point);
+        !listed
+            .get(&domain)
+            .is_some_and(|names| names.contains(item))
+    });
+    Ok((missing.cloned().collect(), offered))
 }
 
 /// Checks the partner of `handle`. The version and the table ID come first, so
@@ -234,10 +257,13 @@ pub async fn check(
 ) -> Result<Checked, CheckError> {
     check_version(handle, expected.version).await?;
     let table_id = check_table(handle, expected).await?;
+    let features = features(handle).await?;
+    let (missing, offered) = listed(handle, &expected.domain, points).await?;
     Ok(Checked {
         table_id,
-        features: features(handle).await?,
-        missing: missing(handle, points).await?,
+        features,
+        missing,
+        offered,
     })
 }
 

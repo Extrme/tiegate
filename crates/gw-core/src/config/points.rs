@@ -5,6 +5,7 @@
 //! `opcua` and `mqtt` (`yes` or `no`), `opcua_name` and `mqtt_topic`. An empty
 //! field is as if the column were not there.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use csv::{ErrorKind, ReaderBuilder, StringRecord, Trim};
@@ -26,6 +27,9 @@ const LONGEST_NAME: usize = 255;
 /// into account.
 struct Lines<'a> {
     content: &'a [u8],
+    /// How far the lines have been counted, and how many there are to there:
+    /// counting from the start for every point takes a long list for ever.
+    counted: Cell<(usize, u64)>,
 }
 
 impl Lines<'_> {
@@ -34,8 +38,15 @@ impl Lines<'_> {
         while matches!(self.content.get(start), Some(b'\r' | b'\n')) {
             start += 1;
         }
-        let before = self.content.get(..start).unwrap_or(self.content);
-        before.iter().filter(|&&byte| byte == b'\n').count() as u64 + 1
+        let start = start.min(self.content.len());
+        let (mut from, mut line) = self.counted.get();
+        if start < from {
+            (from, line) = (0, 1);
+        }
+        let more = self.content.get(from..start).unwrap_or_default();
+        line += more.iter().filter(|&&byte| byte == b'\n').count() as u64;
+        self.counted.set((start, line));
+        line
     }
 }
 
@@ -174,7 +185,10 @@ pub(super) fn read(
 ) -> Vec<Point> {
     // Each with its line.
     let mut points: Vec<(u64, Point)> = Vec::new();
-    let lines = Lines { content };
+    let lines = Lines {
+        content,
+        counted: Cell::new((0, 1)),
+    };
     let mut reader = ReaderBuilder::new().trim(Trim::All).from_reader(content);
     let header_line = lines.at(&csv::Position::new());
     let columns = match reader.headers() {
@@ -187,9 +201,7 @@ pub(super) fn read(
 
     let [partner_at, domain_at, name_at, type_at] = columns.required;
     let mut first_seen = HashMap::new();
-    let mut records = 0_usize;
     for record in reader.records() {
-        records += 1;
         let record = match record {
             Ok(record) => record,
             Err(error) => {
@@ -258,8 +270,5 @@ pub(super) fn read(
         }
     }
     topics(&points, named, problems);
-    if records == 0 && problems.found.is_empty() {
-        problems.add(None, "there are no points");
-    }
     points.into_iter().map(|(_, point)| point).collect()
 }

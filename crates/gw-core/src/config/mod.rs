@@ -272,6 +272,10 @@ impl Config {
                 self.remarks.len()
             ));
         }
+        // Allowed: a partner is first connected to read what it lists.
+        if self.points.is_empty() {
+            warnings.push("there are no points".to_owned());
+        }
         for partner in &self.partners {
             if partner.security == Security::Plain {
                 warnings.push(format!(

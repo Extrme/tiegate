@@ -83,6 +83,22 @@ td {
   border-radius: 6px;
   padding: 0 0.75rem;
 }
+.filter,
+.bulk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: center;
+}
+.points td {
+  white-space: nowrap;
+}
+.off {
+  color: var(--muted);
+}
+textarea {
+  font: inherit;
+}
 .login {
   max-width: 20rem;
 }

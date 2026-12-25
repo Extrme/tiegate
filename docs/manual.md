@@ -480,7 +480,7 @@ they are about to end: watch the metric.
 | `listen without remote.ap_title` | Whoever calls with a valid certificate is taken for the partner | Set `ap_title` in `[partner.remote]` |
 | `metrics are served to other hosts` | `[metrics] listen` is not local | Make sure only who may can reach it |
 | `N point(s) are switched off for OPC UA and for MQTT`, `point ... is switched off ...` | `opcua` and `mqtt` are both `no` | `gatewayd check` names them; switch on or remove |
-| `no points`, `there are no points` | A partner without points, or an empty list | Check the point list |
+| `no points`, `there are no points` | A partner without points, or an empty list: it is connected and its names are read, but nothing of it is passed on | Add the points, by hand or on the **Points** page (section 9) |
 | `buffer_time_s is longer than time_limit_s`, `interval_s is shorter than buffer_time_s` | The report times do not fit each other | Correct `[partner.reports]` |
 | `without TLS` | `insecure_without_tls` is set | Only for a test bench |
 | `neither [opcua] nor [mqtt] is configured` | No output | Configure one |
@@ -639,8 +639,8 @@ it, and stopping it changes nothing.
 
 | Role | May |
 |---|---|
-| `viewer` | See the partners, outputs, refused client certificates, the two files and whether the gateway runs |
-| `editor` | Also change partners and outputs, write the files, trust a client certificate and have the gateway take the files over (as `sudo gatewayd reload`) |
+| `viewer` | See the partners, points, outputs, refused client certificates, the two files and whether the gateway runs |
+| `editor` | Also change partners, points and outputs, write the files, trust a client certificate and have the gateway take the files over (as `sudo gatewayd reload`) |
 
 ### Set it up
 
@@ -725,3 +725,32 @@ thumbprint with the one the client's operator reads out, then "Trust": the gatew
 moves the certificate into `pki/trusted`, and the client can connect without a
 restart. Where the folder of the refused ones is full (200 files), the page says
 so: empty `pki/rejected` and have the client connect again.
+
+### Points
+
+**Points** shows one point per line: what it is at the partner, and what it is
+called in OPC UA and MQTT. Search by part of a name, a domain or a topic, and
+filter by partner, domain, type and output. A page shows 1000 points. A change
+under "Change" applies to the ticked points or to all that match the filter, and
+the name of a point leads to its own form.
+
+A change after which a topic stops, or carries another point (another name or
+topic, MQTT off, a point removed), is shown with the topics and asked about
+first. A change that would give the gateway a point list it refuses (an unknown
+partner or type, a topic used twice and the like) is not taken, and the points
+are named.
+
+Points are added one at a time, or:
+
+- **From a CSV file** with the columns of the point list. You are shown which
+  points are new and which differ from those in the list, and choose what to take
+  from the file. Nothing is removed. The file is UTF-8; of a point that is in it
+  twice the first row counts.
+- **From the names of a partner**, which the gateway reads each time it connects.
+  The UI opens no connection of its own. For a new partner, set it up, write,
+  have the gateway take the files over, and add the points once it is connected.
+  The type is not told by the name list: choose it when you add them.
+
+A point of the list that the partner does not list is marked "the partner does not
+have it" and stays in the list. As everywhere, "Save" keeps a change aside until
+you write it.

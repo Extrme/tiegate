@@ -14,6 +14,26 @@ pub fn parse(body: &[u8]) -> HashMap<String, String> {
         .collect()
 }
 
+/// The query of an address with these fields.
+pub fn encode<'a>(fields: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let encoded = |text: &str| {
+        let mut out = String::new();
+        for byte in text.bytes() {
+            match byte {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    out.push(char::from(byte));
+                }
+                _ => out.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        out
+    };
+    let pairs = fields
+        .into_iter()
+        .map(|(name, value)| format!("{}={}", encoded(name), encoded(value)));
+    pairs.collect::<Vec<_>>().join("&")
+}
+
 fn decode(text: &[u8]) -> String {
     let hex = |byte: u8| char::from(byte).to_digit(16);
     let mut bytes = Vec::with_capacity(text.len());
@@ -38,7 +58,14 @@ fn decode(text: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{encode, parse};
+
+    #[test]
+    fn what_is_encoded_is_read_back() {
+        let query = encode([("search", "a b&c=ä+%"), ("page", "2")]);
+        assert_eq!(parse(query.as_bytes())["search"], "a b&c=ä+%");
+        assert_eq!(parse(query.as_bytes())["page"], "2");
+    }
 
     #[test]
     fn fields_are_read_as_a_browser_writes_them() {

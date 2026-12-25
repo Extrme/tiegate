@@ -11,13 +11,20 @@ use crate::edit::{self, PREFIX};
 use crate::pages::{Viewer, escape};
 use crate::schema::{Field, Group, Kind, MQTT, OPCUA, PARTNER};
 
+pub mod points;
+
 const WITHOUT_TLS: &str = "Without TLS: nothing is encrypted and nobody is authenticated.";
 
 /// Names the text a form was made from: saving a form made from another one
 /// is refused.
 pub fn version(config: &str) -> String {
+    digest(config)
+}
+
+/// Names what a form was made from that is no text.
+pub fn digest(of: &(impl Hash + ?Sized)) -> String {
     let mut hasher = DefaultHasher::new();
-    config.hash(&mut hasher);
+    of.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
 

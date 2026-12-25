@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 clap.workspace = true
+csv = "1"
 gw-core = { path = "../gw-core" }
 # The pages are served over HTTPS.
 http-body-util = "0.1"

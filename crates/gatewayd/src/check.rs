@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use gw_core::config::{self, Config, Problem, Security, Texts};
+use gw_core::config::{self, Config, Mqtt, Problem, Security, Texts};
 use gw_core::exchange::Files;
 use gw_core::feed;
 
@@ -42,6 +42,11 @@ pub(crate) fn judge(path: &Path, texts: &Texts) -> Result<Judged, Vec<Problem>> 
             _ => {}
         }
     }
+    if let Some(mqtt) = &config.mqtt
+        && let Err(error) = gw_mqtt::Rumqtt::check(&link_settings(mqtt))
+    {
+        problem(format!("mqtt: {error}"));
+    }
     if let Some(opcua) = &config.opcua
         && let Err(error) = gw_opcua::check_user_certificates(&opcua.users)
     {
@@ -51,6 +56,18 @@ pub(crate) fn judge(path: &Path, texts: &Texts) -> Result<Judged, Vec<Problem>> 
         Ok(Judged { config, warnings })
     } else {
         Err(unusable)
+    }
+}
+
+/// What the MQTT link is told of the settings.
+pub(crate) fn link_settings(mqtt: &Mqtt) -> gw_mqtt::Settings {
+    gw_mqtt::Settings {
+        host: mqtt.host.clone(),
+        port: mqtt.port,
+        client_id: mqtt.client_id.clone(),
+        ca: mqtt.ca.clone(),
+        certificate: mqtt.certificate.clone(),
+        key: mqtt.key.clone(),
     }
 }
 

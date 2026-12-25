@@ -11,7 +11,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock};
 
-use redb::{Builder, Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
+use redb::{
+    Builder, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    TableError,
+};
 
 const COUNTS: TableDefinition<&str, u64> = TableDefinition::new("counts");
 
@@ -424,6 +427,25 @@ impl Buffer {
     /// next record is stored.
     pub fn set_limit(&self, limit: u64) {
         self.limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// Gives up every record of `partner`, which is gone, and says how many
+    /// there were. The counts of what was discarded and the topics stay.
+    pub fn drop_partner(&self, partner: &str) -> Result<u64, BufferError> {
+        let names = Names::of(partner);
+        self.change(|database| {
+            let transaction = database.begin_write()?;
+            let mut records = 0;
+            for name in [&names.measured, &names.states, &names.refused] {
+                records += transaction.open_table(table(name))?.len()?;
+                transaction.delete_table(table(name))?;
+            }
+            transaction
+                .open_table(COUNTS)?
+                .insert(names.bytes.as_str(), 0)?;
+            transaction.commit()?;
+            Ok(records)
+        })
     }
 
     /// Notes that `partner` is about to have retained messages on `topics`, and

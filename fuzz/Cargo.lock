@@ -201,6 +201,7 @@ name = "gw-core"
 version = "0.1.0"
 dependencies = [
  "csv",
+ "libc",
  "serde",
  "serde_json",
  "tase2-ber",

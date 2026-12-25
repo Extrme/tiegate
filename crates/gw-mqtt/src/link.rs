@@ -15,6 +15,10 @@ use rumqttc::{
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tracing::{Instrument, info, warn};
 
 use crate::encoding::Message;
@@ -76,6 +80,8 @@ pub enum Error {
     },
     #[error("the connection to the broker cannot be set up: {0}")]
     Build(String),
+    #[error("{path} cannot be used: {why}")]
+    Unusable { path: PathBuf, why: String },
 }
 
 /// How long the broker may be silent before either side gives the other up: it
@@ -100,6 +106,51 @@ pub struct Rumqtt {
 }
 
 impl Rumqtt {
+    /// Whether the certificate files of `settings` can be used, as far as
+    /// that shows without connecting.
+    pub fn check(settings: &Settings) -> Result<(), Error> {
+        let read = |path: &PathBuf| {
+            let failed = |source| Error::Read {
+                path: path.clone(),
+                source,
+            };
+            // Nothing that is not a file: a pipe would be waited for.
+            if !std::fs::metadata(path).map_err(failed)?.is_file() {
+                return Err(failed(std::io::ErrorKind::InvalidInput.into()));
+            }
+            std::fs::read(path).map_err(failed)
+        };
+        let unusable = |path: &PathBuf, why: &dyn std::fmt::Display| Error::Unusable {
+            path: path.clone(),
+            why: why.to_string(),
+        };
+        let certificates = |path: &PathBuf| {
+            let found = CertificateDer::pem_slice_iter(&read(path)?)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| unusable(path, &error))?;
+            match found.is_empty() {
+                true => Err(unusable(path, &"it holds no certificate")),
+                false => Ok(found),
+            }
+        };
+        let mut roots = RootCertStore::empty();
+        for certificate in certificates(&settings.ca)? {
+            roots
+                .add(certificate)
+                .map_err(|error| unusable(&settings.ca, &error))?;
+        }
+        let chain = certificates(&settings.certificate)?;
+        let key = PrivateKeyDer::from_pem_slice(&read(&settings.key)?)
+            .map_err(|error| unusable(&settings.key, &error))?;
+        ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| Error::Build(error.to_string()))?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(chain, key)
+            .map_err(|error| unusable(&settings.certificate, &error))?;
+        Ok(())
+    }
+
     /// Starts to connect for `partner`, and goes on connecting until closed.
     /// The broker sends out `last_will`, retained, if the connection ends
     /// without leave.

@@ -26,6 +26,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 use tracing::{Instrument, error, info, info_span, warn};
 
 use crate::captures::{self, Requests};
+use crate::check;
 use crate::metrics::{self, Reloads, Sources};
 
 /// What ending a session takes beyond its waits for the partner.
@@ -196,7 +197,7 @@ pub(crate) fn release_requests() -> Release {
 }
 
 impl Release {
-    async fn next(&mut self) {
+    pub(crate) async fn next(&mut self) {
         #[cfg(unix)]
         if let Some(signal) = &mut self.signal
             && signal.recv().await.is_some()
@@ -220,6 +221,11 @@ struct Opening {
 fn opening(partner: &Partner) -> Result<Opening, String> {
     let name = &partner.name;
     let tls = feed::tls(partner).map_err(|error| format!("partner {name}: {error}"))?;
+    Ok(opening_with(partner, tls))
+}
+
+/// As [`opening`], with certificates that are loaded already.
+fn opening_with(partner: &Partner, tls: Option<Tls>) -> Opening {
     let watched = match (&tls, &partner.security) {
         (
             Some(tls),
@@ -235,11 +241,11 @@ fn opening(partner: &Partner) -> Result<Opening, String> {
         }),
         _ => None,
     };
-    Ok(Opening {
+    Opening {
         watched,
         tls,
         listener: None,
-    })
+    }
 }
 
 async fn bind(of: &str, address: SocketAddr) -> Result<TcpListener, String> {
@@ -280,23 +286,54 @@ struct Ready {
 struct Ended(Vec<(Partner, Option<Refusal>)>);
 
 impl Ended {
-    /// The lock a partner of the new configuration starts with: its own, or
-    /// that of one under another name at the same address. A reload releases
-    /// nothing.
-    fn lock_of(&self, partner: &Partner) -> Option<Refusal> {
-        let own = self.0.iter().find(|(was, _)| was.name == partner.name);
-        let same = |(was, locked): &&(Partner, Option<Refusal>)| {
-            was.endpoint == partner.endpoint && locked.is_some()
-        };
-        match own {
-            Some((_, Some(locked))) => Some(locked.clone()),
-            _ => self
-                .0
-                .iter()
-                .find(same)
-                .and_then(|(_, locked)| locked.clone()),
+    /// Why the partner `name`, one of those ended, was locked, if it was.
+    fn lock_of(&self, name: &str) -> Option<Refusal> {
+        let own = self.0.iter().find(|(was, _)| was.name == name);
+        own.and_then(|(_, locked)| locked.clone())
+    }
+}
+
+/// The partners of `new` that start locked. A reload releases nothing: a
+/// partner that was locked stays so, also one that had been taken out in
+/// between, and one that now has another name at the same address. `gone`
+/// holds the locked partners that are not configured.
+fn locks(
+    gone: &mut Vec<(Partner, Refusal)>,
+    ended: &Ended,
+    new: &Config,
+    set_up: &HashSet<String>,
+) -> BTreeMap<String, Refusal> {
+    let configured = |name: &str| new.partners.iter().any(|partner| partner.name == name);
+    for (was, locked) in &ended.0 {
+        if let Some(refusal) = locked
+            && !configured(&was.name)
+        {
+            gone.retain(|(other, _)| other.name != was.name);
+            gone.push((was.clone(), refusal.clone()));
         }
     }
+    let mut locks = BTreeMap::new();
+    for partner in &new.partners {
+        if !set_up.contains(&partner.name) {
+            continue;
+        }
+        // One that goes on under its name is as it was, whatever another one
+        // at its address is.
+        let locked = if ended.0.iter().any(|(was, _)| was.name == partner.name) {
+            ended.lock_of(&partner.name)
+        } else {
+            let own = gone.iter().position(|(was, _)| was.name == partner.name);
+            let renamed = || {
+                gone.iter()
+                    .position(|(was, _)| was.endpoint == partner.endpoint && !configured(&was.name))
+            };
+            own.or_else(renamed).map(|place| gone.remove(place).1)
+        };
+        if let Some(refusal) = locked {
+            locks.insert(partner.name.clone(), refusal);
+        }
+    }
+    locks
 }
 
 /// What taking another configuration has done.
@@ -371,14 +408,7 @@ fn follow_image(
 }
 
 fn link(settings: &Mqtt, partner: &str) -> Result<Rumqtt, String> {
-    let link = gw_mqtt::Settings {
-        host: settings.host.clone(),
-        port: settings.port,
-        client_id: settings.client_id.clone(),
-        ca: settings.ca.clone(),
-        certificate: settings.certificate.clone(),
-        key: settings.key.clone(),
-    };
+    let link = check::link_settings(settings);
     Rumqtt::connect(&link, partner, Json.offline(partner)).map_err(|error| format!("MQTT: {error}"))
 }
 
@@ -447,11 +477,21 @@ pub(crate) struct Gateway {
     /// Removes old captures, or takes the requests for captures there are not.
     captures: Option<Task>,
     reloads: Arc<Reloads>,
+    /// Which points are published, and where; who clears old topics follows.
+    routes: watch::Sender<Arc<Routes>>,
+    /// Locked partners that are not configured any more.
+    locked_gone: Vec<(Partner, Refusal)>,
+    /// Set once the process is asked to end.
+    stopping: watch::Receiver<bool>,
 }
 
 impl Gateway {
     /// Sets up everything of `config`; what cannot be set up ends the start.
-    pub(crate) async fn start(config: Config, reloads: Arc<Reloads>) -> Result<Self, String> {
+    pub(crate) async fn start(
+        config: Config,
+        reloads: Arc<Reloads>,
+        stopping: watch::Receiver<bool>,
+    ) -> Result<Self, String> {
         let image = ProcessImage::new([]);
         let sources = watch::Sender::new(Arc::new(Sources {
             partners: Vec::new(),
@@ -474,6 +514,9 @@ impl Gateway {
             sources,
             captures: None,
             reloads,
+            routes: watch::Sender::default(),
+            locked_gone: Vec::new(),
+            stopping,
         };
         match gateway.apply(config).await {
             Ok(_) => {
@@ -491,6 +534,12 @@ impl Gateway {
     /// The configuration that runs.
     pub(crate) fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// A person has released the locked connections, also those of partners
+    /// that are not configured just now.
+    pub(crate) fn released(&mut self) {
+        self.locked_gone.clear();
     }
 
     /// What has ended that must not, if anything has.
@@ -519,23 +568,25 @@ impl Gateway {
             let locked = Vec::new();
             return Ok(Applied { plan, locked });
         }
+        if *self.stopping.borrow() && !self.partners.is_empty() {
+            return Err(Failure::Kept("the gateway is ending".to_owned()));
+        }
         let mut ready = self.prepare(&plan, &new).await.map_err(Failure::Kept)?;
         let ended = self.disconnect(&plan).await;
         if let Err(reason) = self.take_ports(&plan, &new, &mut ready).await {
             drop(ready);
             return Err(match self.go_back(ended).await {
-                Ok(()) => Failure::Kept(reason),
+                Ok(missing) => {
+                    let all: Vec<_> = std::iter::once(reason).chain(missing).collect();
+                    Failure::Kept(all.join("; "))
+                }
                 Err(back) => Failure::Broken(format!("{reason}; going back: {back}")),
             });
         }
         let set_up = set_up_anew(&plan);
-        let locked = new
-            .partners
-            .iter()
-            .filter(|partner| set_up.contains(&partner.name) && ended.lock_of(partner).is_some())
-            .map(|partner| partner.name.clone())
-            .collect();
-        self.commit(&plan, new, ready, ended)
+        let locks = locks(&mut self.locked_gone, &ended, &new, &set_up);
+        let locked = locks.keys().cloned().collect();
+        self.commit(&plan, new, ready, locks)
             .await
             .map_err(Failure::Broken)?;
         Ok(Applied { plan, locked })
@@ -585,10 +636,7 @@ impl Gateway {
         }
         if let Some(mqtt) = &new.mqtt {
             // They are read again when connecting starts.
-            for file in [&mqtt.ca, &mqtt.certificate, &mqtt.key] {
-                std::fs::read(file)
-                    .map_err(|error| format!("MQTT: {} cannot be read: {error}", file.display()))?;
-            }
+            Rumqtt::check(&check::link_settings(mqtt)).map_err(|error| format!("MQTT: {error}"))?;
             if self.buffer.is_none() || plan.buffer_moved {
                 let buffer = Buffer::open(&mqtt.buffer, mqtt.buffer_limit);
                 ready.buffer = Some(Arc::new(buffer.map_err(|error| error.to_string())?));
@@ -621,7 +669,31 @@ impl Gateway {
                 ending.spawn(async move { (partner, following.end().await) });
             }
         }
-        Ended(ending.join_all().await)
+        let others: Vec<_> = self
+            .partners
+            .values()
+            .filter_map(|connection| Some(connection.following.as_ref()?.end.clone()))
+            .collect();
+        let mut stopping = self.stopping.clone();
+        let ended = ending.join_all();
+        tokio::pin!(ended);
+        let asked = async move {
+            // Nobody to tell is no reason to end.
+            if stopping.wait_for(|&stop| stop).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let ended = tokio::select! {
+            ended = &mut ended => ended,
+            () = asked => {
+                // Ending takes as long as the slowest, not twice that.
+                for end in others {
+                    let _ = end.send(true);
+                }
+                ended.await
+            }
+        };
+        Ended(ended)
     }
 
     /// Takes what is to listen at a port that was held until now.
@@ -666,40 +738,59 @@ impl Gateway {
     }
 
     /// Sets up again what [`Gateway::disconnect`] and
-    /// [`Gateway::take_ports`] have taken down.
-    async fn go_back(&mut self, ended: Ended) -> Result<(), String> {
+    /// [`Gateway::take_ports`] have taken down. What an output of the old
+    /// configuration can no longer be set up with, a file that is gone say, is
+    /// returned: the partners run without it until another reload.
+    async fn go_back(&mut self, ended: Ended) -> Result<Vec<String>, String> {
         let config = self.config.clone();
+        let mut missing = Vec::new();
         if let Some(opcua) = &config.opcua
             && self.server.is_none()
         {
-            let mut server = serve_opcua(opcua, &config.points).await?;
-            follow_image(
-                &mut server,
-                &self.image,
-                &config.points,
-                config.state_change_limit,
-            );
-            for connection in self.partners.values() {
-                server.diagnostics(&connection.status);
+            match serve_opcua(opcua, &config.points).await {
+                Ok(mut server) => {
+                    let limit = config.state_change_limit;
+                    follow_image(&mut server, &self.image, &config.points, limit);
+                    for connection in self.partners.values() {
+                        server.diagnostics(&connection.status);
+                    }
+                    self.server = Some(server);
+                }
+                Err(error) => {
+                    // The next reload starts it.
+                    self.config.opcua = None;
+                    missing.push(format!("it could not be started again: {error}"));
+                }
             }
-            self.server = Some(server);
         }
         for (partner, _) in &ended.0 {
-            let mut opening = opening(partner)?;
+            if *self.stopping.borrow() {
+                break;
+            }
+            let name = &partner.name;
+            // The certificates as they are loaded: the files may have changed.
+            let connection = self.partners.get(name);
+            let tls = connection.and_then(|connection| connection.tls.clone());
+            let mut opening = opening_with(partner, tls);
             if let Endpoint::Listen(address) = partner.endpoint {
-                let of = format!("partner {}", partner.name);
+                let of = format!("partner {name}");
                 opening.listener = Some(bind(&of, address).await?);
             }
-            self.connect(&config, partner, opening, ended.lock_of(partner))?;
+            self.connect(&config, partner, opening, ended.lock_of(name))?;
         }
         if let Some(address) = config.metrics
             && self.metrics.is_none()
         {
-            let listener = bind("metrics", address).await?;
-            self.serve_metrics(listener);
+            match bind("metrics", address).await {
+                Ok(listener) => self.serve_metrics(listener),
+                Err(error) => {
+                    self.config.metrics = None;
+                    missing.push(format!("they could not be served again: {error}"));
+                }
+            }
         }
         self.tell_metrics();
-        Ok(())
+        Ok(missing)
     }
 
     /// Takes over `new`, for which everything that could fail is done.
@@ -708,7 +799,7 @@ impl Gateway {
         plan: &Plan,
         new: Config,
         mut ready: Ready,
-        ended: Ended,
+        mut locks: BTreeMap<String, Refusal>,
     ) -> Result<(), String> {
         let limit = new.state_change_limit;
         let routes = Arc::new(Routes::new(&new.points));
@@ -722,6 +813,25 @@ impl Gateway {
             }
         }
         stop_publishers(gone).await;
+        self.routes.send_replace(Arc::clone(&routes));
+        // What waits for the broker of a partner that is gone is not sent any
+        // more, and would be taken for news of one of the same name later.
+        if new.mqtt.is_some()
+            && !plan.buffer_moved
+            && let Some(buffer) = &self.buffer
+        {
+            for name in &plan.partners_removed {
+                match buffer.drop_partner(name) {
+                    Ok(0) => {}
+                    Ok(records) => warn!(
+                        partner = %name,
+                        records,
+                        "the partner is gone: what waited for the broker is dropped"
+                    ),
+                    Err(error) => warn!(partner = %name, %error, "the buffer cannot be emptied"),
+                }
+            }
+        }
         if new.mqtt.is_none() || plan.buffer_moved || plan.mqtt == Change::Rebuilt {
             // They are cleared by the settings in use.
             for (_, retiring) in std::mem::take(&mut self.retiring) {
@@ -860,7 +970,7 @@ impl Gateway {
                     name.clone(),
                     link,
                     Arc::clone(&buffer),
-                    Arc::clone(&routes),
+                    self.routes.subscribe(),
                     stopped,
                 );
                 let task = tokio::spawn(clearing.in_current_span());
@@ -870,9 +980,14 @@ impl Gateway {
 
         self.config = new;
         let new = self.config.clone();
+        // One that is asked to end does not start sessions to end them again.
+        let ending = *self.stopping.borrow() && !plan.partners_rebuilt.is_empty();
         for partner in &new.partners {
-            if let Some(opening) = ready.openings.remove(&partner.name) {
-                self.connect(&new, partner, opening, ended.lock_of(partner))?;
+            if let Some(opening) = ready.openings.remove(&partner.name)
+                && !ending
+            {
+                let locked = locks.remove(&partner.name);
+                self.connect(&new, partner, opening, locked)?;
             }
         }
 
@@ -1034,7 +1149,74 @@ fn set_up_anew(plan: &Plan) -> HashSet<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Said;
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    use gw_core::config::{self, Config, Texts};
+    use tase2_client::check::Refusal;
+
+    use super::{Ended, Said, locks};
+
+    /// A configuration of partners, as name and port of the invented address
+    /// they are called at.
+    fn partners(all: &[(&str, u16)]) -> Config {
+        let mut text = "points = \"points.csv\"\n".to_owned();
+        let mut points = "partner,domain,name,type\n".to_owned();
+        for (name, port) in all {
+            text.push_str(&format!(
+                "[[partner]]\nname = \"{name}\"\ntase2_version = \"2000-08\"\n\
+                 bilateral_table_id = \"T\"\ndomain = \"D\"\nconnect = \"192.0.2.1:{port}\"\n\
+                 insecure_without_tls = true\ndata_set_prefix = \"TG_{name}_\"\n"
+            ));
+            points.push_str(&format!("{name},D,a,state\n"));
+        }
+        let texts = Texts {
+            config: text,
+            points: Some(points.into_bytes()),
+        };
+        config::load_texts(Path::new("gateway.toml"), &texts, None).unwrap()
+    }
+
+    /// The names that start locked when `old` partners become `new`, those in
+    /// `locked` being locked now.
+    fn reload(
+        gone: &mut Vec<(config::Partner, Refusal)>,
+        old: &Config,
+        locked: &[&str],
+        new: &Config,
+    ) -> Vec<String> {
+        let refusal = Refusal::WrongTable {
+            found: "X".to_owned(),
+        };
+        let ended = old.partners.iter().map(|partner| {
+            let is = locked.contains(&partner.name.as_str());
+            (partner.clone(), is.then(|| refusal.clone()))
+        });
+        let ended = Ended(ended.collect());
+        let set_up: HashSet<String> = new.partners.iter().map(|p| p.name.clone()).collect();
+        locks(gone, &ended, new, &set_up).into_keys().collect()
+    }
+
+    #[test]
+    fn a_partner_at_the_address_of_a_locked_one_is_not_locked_with_it() {
+        let both = partners(&[("north", 1), ("south", 1)]);
+        let mut gone = Vec::new();
+        assert_eq!(reload(&mut gone, &both, &["south"], &both), ["south"]);
+    }
+
+    #[test]
+    fn a_locked_partner_stays_locked_when_renamed_or_taken_out_for_a_while() {
+        let north = partners(&[("north", 1)]);
+        let renamed = partners(&[("upper", 1)]);
+        let other = partners(&[("south", 2)]);
+        let mut gone = Vec::new();
+        assert_eq!(reload(&mut gone, &north, &["north"], &renamed), ["upper"]);
+        assert!(reload(&mut gone, &north, &["north"], &other).is_empty());
+        // Nothing of it is ended when it comes back.
+        let nothing = partners(&[("south", 2)]);
+        assert_eq!(reload(&mut gone, &nothing, &[], &north), ["north"]);
+        assert!(gone.is_empty());
+    }
 
     #[test]
     fn what_stays_wrong_is_said_once_and_what_comes_back_again() {

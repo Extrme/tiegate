@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use gw_core::config::Config;
 use gw_core::exchange::Files;
+use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{info, warn};
 
@@ -69,22 +70,35 @@ pub(crate) async fn run(start: Start) -> Result<(), String> {
         warn!("the gateway's own clock is not checked: there is no [clock] in the configuration");
     }
     // Listened for from here on: a signal nobody listens for ends the process.
-    let _signals = (release_requests(), Requests::new());
+    let mut release = release_requests();
+    let _captures = Requests::new();
+    // Also while a reload runs, which then ends the sooner.
+    let (stop, mut stopping) = watch::channel(false);
+    tokio::spawn(async move {
+        asked_to_end().await;
+        let _ = stop.send(true);
+        // Asked a second time, it does not wait for anybody.
+        asked_to_end().await;
+        warn!("asked again: ending at once");
+        std::process::exit(1);
+    });
     let reloads = Arc::new(Reloads::default());
-    let mut gateway = Gateway::start(start.config, Arc::clone(&reloads)).await?;
-    let mut desk = start
-        .exchange
-        .map(|folder| Desk::open(&folder, &start.path, &start.files, reloads));
+    let mut gateway = Gateway::start(start.config, Arc::clone(&reloads), stopping.clone()).await?;
+    let mut desk = start.exchange.map(|folder| {
+        let stopping = stopping.clone();
+        Desk::open(&folder, &start.path, &start.files, reloads, stopping)
+    });
 
-    let asked = asked_to_end();
-    tokio::pin!(asked);
     let mut look = interval(LOOK);
     look.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut requests = interval(REQUESTS);
     requests.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let failed = loop {
         tokio::select! {
-            () = &mut asked => break None,
+            // The end first: sessions that were told to end are not failures.
+            biased;
+            _ = stopping.wait_for(|&stop| stop) => break None,
+            () = release.next() => gateway.released(),
             _ = look.tick() => {
                 if let Some(reason) = gateway.failed() {
                     break Some(reason);
@@ -104,12 +118,6 @@ pub(crate) async fn run(start: Start) -> Result<(), String> {
         desk.close().await;
     }
     gateway.stop_watching().await;
-    // Asked a second time, it does not wait for anybody.
-    tokio::spawn(async {
-        asked_to_end().await;
-        warn!("asked again: ending at once");
-        std::process::exit(1);
-    });
     gateway.stop().await;
     failed.map_or(Ok(()), Err)
 }

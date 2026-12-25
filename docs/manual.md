@@ -335,7 +335,7 @@ files as they are.
 | Changed | What happens |
 |---|---|
 | Points of a partner added or removed, or the type of one | That partner is disconnected and connects again: its values read as not connected until it has synchronised, and what changes there meanwhile is seen only as the latest value |
-| A partner added or removed | Only this session starts or ends |
+| A partner added or removed | Only this session starts or ends. What waited for the broker of a removed partner is dropped, and the log says how much |
 | Settings of a partner | Only this partner connects again |
 | `opcua`, `mqtt`, `opcua_name`, `mqtt_topic` of points | Nodes and topics follow; nothing connects again. What the broker retains on a topic no longer used is cleared |
 | `[mqtt]`, but for `buffer` and `buffer_limit_mb` | Only the connection to the broker is made anew; the buffer stays |
@@ -455,7 +455,9 @@ they are about to end: watch the metric.
 |---|---|---|
 | `the configuration was not taken; nothing was changed` | The files have problems, named in the lines before it | Put them right and reload |
 | `the files were changed in between; nothing was taken over` | Somebody else wrote the files while they were being applied | Look at the files and apply again |
-| `the configuration could not be applied; the old one runs on` | It passed the check, but for example a port is taken. Partners whose settings changed may have connected again | Put the reason right and reload. `tiegate_reload_failed` is 1 until a reload succeeds |
+| `the configuration could not be applied; the old one runs on` | It passed the check, but for example a port is taken. Partners whose settings changed may have connected again. Where the reason says `it could not be started again`, the OPC UA server or the metrics are off until a reload succeeds: a file the old configuration names is gone, say | Put the reason right and reload. `tiegate_reload_failed` is 1 until a reload succeeds or finds nothing to change |
+| `the partner is gone: what waited for the broker is dropped` | A partner was taken out while the broker had not taken all of it; `records` says how much | Nothing, if it was meant |
+| `the broker refuses to have a topic cleared` | Its access rules no longer cover a topic of a partner that is gone | Allow it until the log is quiet, or remove the retained message at the broker |
 | `the configuration could not be applied` | Neither the new nor the old configuration could be set up | The service ends and starts again with the files as they are. Check them |
 | `the exchange folder cannot be written`, `requests cannot be read from`, `a request was not answered`, `what runs is not noted in the exchange folder` | Rights or disk | `ls -ld /var/lib/tiegate-exchange`: `root tiegate-config`, mode 2770 |
 | `what is retained for old partners is not cleared`, `clearing what the broker retains has failed` | The buffer cannot be read | Outputs, below. Old retained messages may stay at the broker |
@@ -489,7 +491,8 @@ This is on purpose: the table ID says which agreement applies.
 2. Find out with the partner which is right.
 3. If ours is wrong, correct `gateway.toml`, check it and restart:
    `sudo -u tiegate gatewayd check --config /etc/tiegate/gateway.toml && sudo systemctl restart tiegate`.
-   A reload is not enough: it keeps the partner locked, also under another name.
+   A reload is not enough: it keeps the partner locked, also under another name at
+   the same address, and when it was taken out and is put back.
 4. If theirs was wrong and is corrected now, release without a restart:
    `sudo systemctl kill -s HUP tiegate`
 

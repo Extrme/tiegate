@@ -325,7 +325,9 @@ async fn answers(
                 let kept = std::mem::take(&mut set_aside);
                 let mut clean = std::mem::take(&mut cleared);
                 // One that has come into use again since stays noted.
-                if let Some(used) = routes.borrow().topics() {
+                if !clean.is_empty()
+                    && let Some(used) = routes.borrow().topics()
+                {
                     let used: HashSet<String> = used.map(|(_, topic)| topic).collect();
                     clean.retain(|topic| !used.contains(topic));
                 }
@@ -362,25 +364,34 @@ fn cleared(topic: &str) -> Message {
     }
 }
 
+/// The longest wait before clearing is tried again.
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
 /// Clears what the broker retains of a partner that is no longer configured:
 /// the status and the topics noted of it, but for those that others of
-/// `routes` use now. Goes on until the broker has confirmed all of it, also
-/// over further connections, and then takes leave. Ends without that when
-/// `stopped` says so, or when nobody holds that any more.
+/// `routes`, as they are at the time, use now. Goes on until the broker has
+/// confirmed all of it, also over further connections, and then takes leave.
+/// Ends without that when `stopped` says so, or when nobody holds that any
+/// more.
 pub async fn retire(
     partner: String,
     link: impl Link,
     buffer: Arc<Buffer>,
-    routes: Arc<Routes>,
+    mut routes: watch::Receiver<Arc<Routes>>,
     mut stopped: watch::Receiver<bool>,
 ) {
-    let used: HashSet<String> = routes
-        .topics()
-        .map(|topics| topics.map(|(_, topic)| topic).collect())
-        .unwrap_or_default();
+    let in_use = |routes: &Routes| -> HashSet<String> {
+        let topics = routes.topics();
+        topics
+            .map(|topics| topics.map(|(_, topic)| topic).collect())
+            .unwrap_or_default()
+    };
     let status = topic::status(&partner);
     let mut connection = link.connection();
     let clearing = async {
+        let mut used = in_use(&routes.borrow_and_update());
+        let mut pause = RETRY;
+        let mut complained = false;
         loop {
             if connection.borrow_and_update().is_none() {
                 if connection.changed().await.is_err() {
@@ -398,6 +409,9 @@ pub async fn retire(
             let mut done = Vec::new();
             let mut all = true;
             for topic in noted {
+                if routes.has_changed().unwrap_or(false) {
+                    used = in_use(&routes.borrow_and_update());
+                }
                 if used.contains(&topic) {
                     done.push(topic);
                     continue;
@@ -408,6 +422,17 @@ pub async fn retire(
                 };
                 match answer {
                     Ok(Delivery::Confirmed) => done.push(topic),
+                    // The others are cleared whatever becomes of this one.
+                    Ok(Delivery::Refused(why)) => {
+                        all = false;
+                        if !std::mem::replace(&mut complained, true) {
+                            error!(
+                                partner = partner.as_str(),
+                                why, "the broker refuses to have a topic cleared"
+                            );
+                        }
+                    }
+                    // Nothing more is to be had from this connection.
                     _ => {
                         all = false;
                         break;
@@ -419,7 +444,8 @@ pub async fn retire(
             if gone.await.is_ok() && all {
                 return true;
             }
-            sleep(RETRY).await;
+            sleep(pause).await;
+            pause = (pause * 2).min(LONGEST_PAUSE);
         }
     };
     let cleared = tokio::select! {
@@ -590,6 +616,9 @@ impl Worker {
                     None => continue,
                 }
             } else if let Some((number, state)) = position.lost.pop_front() {
+                if !self.current.publishes(&state.point) {
+                    continue;
+                }
                 Next::Snapshot(number, state)
             } else if position.live.from < watermark {
                 let from = position.live.from;

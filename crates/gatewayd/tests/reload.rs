@@ -41,6 +41,10 @@ fn free() -> SocketAddr {
 
 struct Setup {
     folder: PathBuf,
+    /// Lines of the partner north in place of where it is called.
+    north_is: Option<String>,
+    /// The certificate of the OPC UA user.
+    user: &'static str,
     north: SocketAddr,
     south: SocketAddr,
     opcua: SocketAddr,
@@ -61,8 +65,8 @@ impl Setup {
              listen = \"{}\"\n\
              host = \"127.0.0.1\"\n\
              pki = \"server\"\n\
-             users = [\"operator.der\"]\n",
-            self.opcua
+             users = [\"{}\"]\n",
+            self.opcua, self.user
         );
         for (name, address) in [("north", self.north), ("south", self.south)] {
             text.push_str(&format!(
@@ -71,10 +75,14 @@ impl Setup {
                  tase2_version = \"2000-08\"\n\
                  bilateral_table_id = \"TABLE_1\"\n\
                  domain = \"{DOMAIN}\"\n\
-                 connect = \"{address}\"\n\
+                 {}\n\
                  insecure_without_tls = true\n\
                  [partner.reports]\n\
-                 buffer_time_s = 0\n"
+                 buffer_time_s = 0\n",
+                match &self.north_is {
+                    Some(lines) if name == "north" => lines.clone(),
+                    _ => format!("connect = \"{address}\""),
+                }
             ));
         }
         std::fs::write(self.folder.join("gateway.toml"), text).unwrap();
@@ -103,16 +111,33 @@ impl Setup {
     }
 }
 
-fn prepared() -> Setup {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("reload");
+fn prepared(test: &str) -> Setup {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(folder.join("exchange")).unwrap();
     Setup {
         folder,
+        north_is: None,
+        user: "operator.der",
         north: free(),
         south: free(),
         opcua: free(),
     }
+}
+
+fn start(setup: &Setup) -> Gateway {
+    let log = std::fs::File::create(setup.folder.join("gateway.log")).unwrap();
+    Gateway(
+        Command::new(env!("CARGO_BIN_EXE_gatewayd"))
+            .args(["run", "--log-format", "json", "--config"])
+            .arg(setup.folder.join("gateway.toml"))
+            .arg("--exchange")
+            .arg(setup.folder.join("exchange"))
+            .env_remove("STATE_DIRECTORY")
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    )
 }
 
 fn point(name: &str) -> ObjectName {
@@ -198,7 +223,7 @@ async fn until(what: &str, holds: impl Fn() -> bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_what_changed_is_set_up_anew() {
-    let setup = prepared();
+    let setup = prepared("reload");
     let operator = common::operator(&setup.folder);
     // The partners have all the points there will be.
     setup.write(&[
@@ -216,18 +241,7 @@ async fn only_what_changed_is_set_up_anew() {
     assert!(south.set(&point("d"), Number::State(2)));
 
     setup.write(&[("north", "a"), ("south", "b")]);
-    let log = std::fs::File::create(setup.folder.join("gateway.log")).unwrap();
-    let _gateway = Gateway(
-        Command::new(env!("CARGO_BIN_EXE_gatewayd"))
-            .args(["run", "--log-format", "json", "--config"])
-            .arg(setup.folder.join("gateway.toml"))
-            .arg("--exchange")
-            .arg(setup.folder.join("exchange"))
-            .env_remove("STATE_DIRECTORY")
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    );
+    let _gateway = start(&setup);
     let url = format!("opc.tcp://127.0.0.1:{}/", setup.opcua.port());
     let (_client, session) = common::session(&setup.folder, &url, &operator).await;
     let (told, mut south_told) = mpsc::unbounded_channel();
@@ -304,4 +318,94 @@ async fn only_what_changed_is_set_up_anew() {
     assert!(said.contains("partner south stays locked"), "{said}");
     sleep(Duration::from_secs(3)).await;
     assert_eq!(south.connections(), connections, "{}", setup.log());
+}
+
+/// A port is taken and a file of the old configuration is gone: the partners
+/// go on as before all the same, and the next reload puts the rest right.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cannot_be_applied_leaves_the_partners_as_they_were() {
+    let mut setup = prepared("reload-back");
+    let operator = common::operator(&setup.folder);
+    setup.write(&[("north", "a"), ("south", "b")]);
+    let (north, south) = (setup.simulator("north"), setup.simulator("south"));
+    north.listen(&setup.north.to_string()).await.unwrap();
+    south.listen(&setup.south.to_string()).await.unwrap();
+    assert!(north.set(&point("a"), Number::State(1)));
+    assert!(south.set(&point("b"), Number::State(1)));
+    let mut gateway = start(&setup);
+    let beat = setup.folder.join("exchange/alive.json");
+    until("requests are taken", || beat.exists()).await;
+    until("both are read", || {
+        north.sending() > 0 && south.sending() > 0
+    })
+    .await;
+
+    // A port that another program holds is found out before anything that
+    // runs is touched.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap();
+    setup.north_is = Some(format!("listen = \"{port}\""));
+    setup.write(&[("north", "a"), ("south", "b")]);
+    let answer = setup.reload().await;
+    let said = String::from_utf8(answer.stdout).unwrap();
+    assert!(!answer.status.success(), "{said}");
+    assert!(said.contains("cannot listen at"), "{said}");
+    assert_eq!((north.connections(), south.connections()), (1, 1));
+
+    // Where it shows only after something was taken down, the gateway goes
+    // back: here the OPC UA server and north are to listen at one port, and
+    // the user's certificate of the old configuration is gone.
+    let user = setup.folder.join("operator.der");
+    let other = setup.folder.join("other.der");
+    std::fs::rename(&user, &other).unwrap();
+    setup.user = "other.der";
+    setup.north_is = Some(format!("listen = \"{}\"", setup.opcua));
+    setup.write(&[("north", "a"), ("south", "b")]);
+    let answer = setup.reload().await;
+    let said = String::from_utf8(answer.stdout).unwrap();
+    assert!(!answer.status.success(), "{said}");
+    assert!(said.contains("OPC UA: cannot listen"), "{said}");
+    assert!(said.contains("could not be started again"), "{said}");
+    until("north is back", || north.connections() == 2).await;
+    assert_eq!(south.connections(), 1, "{}", setup.log());
+    assert!(gateway.0.try_wait().unwrap().is_none(), "{}", setup.log());
+
+    // With the files put right, the server is started again.
+    std::fs::rename(&other, &user).unwrap();
+    setup.user = "operator.der";
+    setup.north_is = None;
+    setup.write(&[("north", "a"), ("south", "b")]);
+    let answer = setup.reload().await;
+    let said = String::from_utf8(answer.stdout).unwrap();
+    assert!(said.contains("the OPC UA server is started"), "{said}");
+    let url = format!("opc.tcp://127.0.0.1:{}/", setup.opcua.port());
+    let (_client, session) = common::session(&setup.folder, &url, &operator).await;
+    let (told, mut values) = mpsc::unbounded_channel();
+    subscribe(&session, &[("south", "b")], told).await;
+    assert_eq!(next(&mut values, "b").await, 1);
+
+    // A partner that is taken out and put back leaves the other alone.
+    let north_only = [("north", "a")];
+    setup.write(&[("north", "a"), ("south", "b")]);
+    let both = std::fs::read_to_string(setup.folder.join("gateway.toml")).unwrap();
+    let one = &both[..both.rfind("[[partner]]").unwrap()];
+    std::fs::write(setup.folder.join("gateway.toml"), one).unwrap();
+    std::fs::write(
+        setup.folder.join("points.csv"),
+        format!(
+            "partner,domain,name,type\n{},{DOMAIN},{},state\n",
+            north_only[0].0, north_only[0].1
+        ),
+    )
+    .unwrap();
+    let before = north.connections();
+    let answer = setup.reload().await;
+    let said = String::from_utf8(answer.stdout).unwrap();
+    assert!(said.contains("partner south is disconnected"), "{said}");
+    setup.write(&[("north", "a"), ("south", "b")]);
+    let answer = setup.reload().await;
+    let said = String::from_utf8(answer.stdout).unwrap();
+    assert!(said.contains("partner south is connected to"), "{said}");
+    until("south is back", || south.connections() == 2).await;
+    assert_eq!(north.connections(), before, "{}", setup.log());
 }

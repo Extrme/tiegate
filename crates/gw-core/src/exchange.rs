@@ -6,7 +6,7 @@
 //! Every file is written whole under another name and then renamed, so that
 //! nobody reads half of one.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -168,7 +168,19 @@ impl Exchange {
             return None;
         }
         let mut content = Vec::new();
-        let file = File::open(&path).ok()?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // Also when it has been swapped for a link or a pipe since: neither is
+        // followed or waited for.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        );
+        let file = options.open(&path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
         file.take(LARGEST).read_to_end(&mut content).ok()?;
         serde_json::from_slice(&content).ok()
     }

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use gw_core::config::{self, Plan, Problem};
 use gw_core::exchange::{BEAT, Exchange, Files, Id, Outcome, Reply, Request};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{error, info, warn};
@@ -46,11 +47,19 @@ pub(crate) struct Desk {
     reloads: Arc<Reloads>,
     beat: JoinHandle<()>,
     said: Said,
+    /// Set once the process is asked to end.
+    stopping: watch::Receiver<bool>,
 }
 
 impl Desk {
     /// Says that the gateway is there and runs `files`.
-    pub(crate) fn open(folder: &Path, path: &Path, files: &Files, reloads: Arc<Reloads>) -> Self {
+    pub(crate) fn open(
+        folder: &Path,
+        path: &Path,
+        files: &Files,
+        reloads: Arc<Reloads>,
+        stopping: watch::Receiver<bool>,
+    ) -> Self {
         let exchange = Exchange::new(folder);
         // Who asked before this start is not to think the answer is to now.
         for (id, _) in exchange.take_requests().unwrap_or_default() {
@@ -78,6 +87,7 @@ impl Desk {
             reloads,
             beat,
             said: Said::default(),
+            stopping,
         }
     }
 
@@ -96,6 +106,11 @@ impl Desk {
             }
         };
         for (id, request) in requests {
+            if *self.stopping.borrow() {
+                let ending = reply(Outcome::Failed, "the gateway is ending");
+                answer(&self.exchange, &id, &ending);
+                continue;
+            }
             let (answered, broken) = match request {
                 Some(Request::Reload { expected }) => self.reload(gateway, expected).await,
                 Some(Request::Check { files }) => (self.check(gateway, files), None),
@@ -171,6 +186,7 @@ impl Desk {
                 }
                 let outcome = if applied.plan.is_empty() {
                     info!("nothing differs from what runs");
+                    self.reloads.settled();
                     Outcome::Unchanged
                 } else {
                     info!("the configuration was taken over");

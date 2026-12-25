@@ -826,7 +826,7 @@ async fn what_is_retained_of_a_partner_that_is_gone_is_cleared() {
         closed: Arc::new(AtomicBool::new(false)),
     };
     let (_stop, stopped) = watch::channel(false);
-    let routes = Arc::new(Routes::new(&[]));
+    let (_routes, routes) = watch::channel(Arc::new(Routes::new(&[])));
     let buffer = Arc::clone(&setup.buffer);
     let clearing = gw_mqtt::retire("centre".to_owned(), link, buffer, routes, stopped);
     timeout(Duration::from_secs(5), clearing)

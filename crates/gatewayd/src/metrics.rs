@@ -87,6 +87,12 @@ impl Reloads {
         self.failing.store(false, Ordering::Relaxed);
     }
 
+    /// Nothing differs from what runs: whatever failed is not asked for any
+    /// more.
+    pub(crate) fn settled(&self) {
+        self.failing.store(false, Ordering::Relaxed);
+    }
+
     pub(crate) fn refused(&self) {
         self.refused.fetch_add(1, Ordering::Relaxed);
     }

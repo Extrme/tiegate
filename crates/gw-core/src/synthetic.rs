@@ -46,7 +46,7 @@ pub fn points(partner: &str, count: usize) -> Vec<Point> {
                 _ => PointKind::State,
             };
             let id = PointId::new(partner, "SYNTHETIC", &format!("point{number:05}"));
-            Point { id, kind }
+            Point::new(id, kind)
         })
         .collect()
 }

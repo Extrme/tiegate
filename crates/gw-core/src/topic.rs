@@ -2,7 +2,7 @@
 //! `tase2/v1/<partner>/$status` for the connection. The number is the version
 //! of the format.
 
-use gw_core::point::PointId;
+use crate::point::PointId;
 
 const ROOT: &str = "tase2/v1";
 

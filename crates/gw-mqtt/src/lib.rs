@@ -8,9 +8,12 @@ mod link;
 mod publisher;
 mod record;
 mod recorder;
-pub mod topic;
+mod routes;
+
+pub use gw_core::topic;
 
 pub use buffer::{Buffer, BufferError, Discarded, Kind, Record, Stored};
 pub use encoding::{Encoding, Json, Message};
 pub use link::{Closed, Delivery, Error, Link, Receipt, Rumqtt, Settings};
 pub use publisher::{Options, Publisher};
+pub use routes::Routes;

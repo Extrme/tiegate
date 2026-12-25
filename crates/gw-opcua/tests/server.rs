@@ -15,8 +15,8 @@ use opcua::client::{Client, Session};
 use opcua::crypto::SecurityPolicy;
 use opcua::types::{
     AttributeId, BrowseDescription, BrowseDirection, DataTypeId, DataValue, Identifier,
-    LocalizedText, MessageSecurityMode, NodeClass, NodeId, ReadValueId, ReferenceTypeId,
-    StatusCode, TimestampsToReturn, Variant, WriteValue,
+    LocalizedText, MessageSecurityMode, NodeClass, NodeId, QualifiedName, ReadValueId,
+    ReferenceTypeId, StatusCode, TimestampsToReturn, Variant, WriteValue,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -25,10 +25,7 @@ use tokio::time::timeout;
 use common::*;
 
 fn point(partner: &str, domain: &str, name: &str, kind: PointKind) -> Point {
-    Point {
-        id: PointId::new(partner, domain, name),
-        kind,
-    }
+    Point::new(PointId::new(partner, domain, name), kind)
 }
 
 fn points() -> Vec<Point> {
@@ -192,6 +189,36 @@ async fn partners_domains_and_points_form_the_address_space() {
         let empty = matches!(value.value, None | Some(Variant::Empty));
         assert!(empty && value.source_timestamp.is_none(), "{id}: {value:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_point_list_says_which_points_appear_and_under_which_name() {
+    let folder = folder("mapped");
+    certificate(&folder, "operator");
+    let mut points = points();
+    points[0].mapping.opcua_name = Some("Grid frequency".to_owned());
+    // The only point of its partner: its folder is not made either.
+    points[3].mapping.opcua = false;
+    let server = start(&folder, "127.0.0.1:0", &points).await;
+    let (_client, session) = session(&folder, &server, 0).await;
+    let index = index(&session).await;
+
+    let found = children(&session, NodeId::objects_folder_id()).await;
+    assert_eq!(found, [("north".to_owned(), NodeClass::Object)]);
+    // The NodeId and the name it is browsed by stay.
+    let node = NodeId::new(index, "north/D1/frequency");
+    let shown = read(&session, &node, AttributeId::DisplayName).await;
+    let shown_as = LocalizedText::from("Grid frequency");
+    assert_eq!(
+        shown.value,
+        Some(Variant::LocalizedText(Box::new(shown_as)))
+    );
+    let browsed = read(&session, &node, AttributeId::BrowseName).await;
+    let browsed_as = QualifiedName::new(index, "frequency");
+    assert_eq!(
+        browsed.value,
+        Some(Variant::QualifiedName(Box::new(browsed_as)))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

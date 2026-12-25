@@ -45,8 +45,13 @@ fn quality_node(index: u16, identifier: &str) -> NodeId {
 
 /// A variable a client can read only. It has no value yet.
 pub(crate) fn variable(node: &NodeId, name: &str, data_type: DataTypeId) -> Variable {
+    named_variable(node, name, name, data_type)
+}
+
+/// As [`variable`], shown under another name than it is browsed by.
+fn named_variable(node: &NodeId, name: &str, shown: &str, data_type: DataTypeId) -> Variable {
     let browse_name = QualifiedName::new(node.namespace, name);
-    let mut variable = VariableBuilder::new(node, browse_name, name)
+    let mut variable = VariableBuilder::new(node, browse_name, shown)
         .data_type(data_type)
         .access_level(AccessLevel::CURRENT_READ)
         .user_access_level(AccessLevel::CURRENT_READ)
@@ -76,7 +81,7 @@ pub(crate) fn add(space: &mut AddressSpace, index: u16, points: &[Point]) {
         node
     };
 
-    for point in points {
+    for point in points.iter().filter(|point| point.mapping.opcua) {
         let id = &point.id;
         let partner = escape(id.partner());
         let objects = NodeId::objects_folder_id();
@@ -93,7 +98,8 @@ pub(crate) fn add(space: &mut AddressSpace, index: u16, points: &[Point]) {
             PointKind::Discrete => DataTypeId::Int32,
             PointKind::State => DataTypeId::Byte,
         };
-        space.add_variables(vec![variable(&node, id.name(), data_type)], &parent);
+        let shown = named_variable(&node, id.name(), point.display_name(), data_type);
+        space.add_variables(vec![shown], &parent);
 
         let quality = quality_node(index, &identifier(id));
         let property_type = NodeId::from(VariableTypeId::PropertyType);

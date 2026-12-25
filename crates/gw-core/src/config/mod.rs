@@ -40,6 +40,8 @@ pub struct Config {
     pub capture: Option<Capture>,
     /// What the gateway's own clock is held against, if it is.
     pub clock: Option<Clock>,
+    /// What is allowed in the point list and is likely not meant.
+    pub remarks: Vec<Problem>,
 }
 
 /// The NTP server the gateway's clock is held against.
@@ -195,6 +197,57 @@ impl Default for PartnerLimits {
 pub struct Point {
     pub id: PointId,
     pub kind: PointKind,
+    pub mapping: Mapping,
+}
+
+/// How a point appears in the outputs. It selects and renames; the value and
+/// its quality are the same everywhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapping {
+    /// Whether the point appears in OPC UA.
+    pub opcua: bool,
+    /// Whether the point is published over MQTT.
+    pub mqtt: bool,
+    /// The name shown in OPC UA in place of the point's own. The NodeId does
+    /// not change with it.
+    pub opcua_name: Option<String>,
+    /// The topic in place of the one made from the names of the point.
+    pub mqtt_topic: Option<String>,
+}
+
+impl Default for Mapping {
+    fn default() -> Self {
+        Self {
+            opcua: true,
+            mqtt: true,
+            opcua_name: None,
+            mqtt_topic: None,
+        }
+    }
+}
+
+impl Point {
+    /// A point that appears in both outputs under its own name.
+    pub fn new(id: PointId, kind: PointKind) -> Self {
+        Self {
+            id,
+            kind,
+            mapping: Mapping::default(),
+        }
+    }
+
+    /// The name shown in OPC UA.
+    pub fn display_name(&self) -> &str {
+        self.mapping.opcua_name.as_deref().unwrap_or(self.id.name())
+    }
+
+    /// The topic of the point over MQTT, whether or not it is published.
+    pub fn topic(&self) -> String {
+        match &self.mapping.mqtt_topic {
+            Some(topic) => topic.clone(),
+            None => crate::topic::value(&self.id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +261,14 @@ impl Config {
     /// What is allowed but should be said at every start.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
+        // Counted only: the log of the running gateway is not to hold the
+        // point list. The lines are in `remarks`.
+        if !self.remarks.is_empty() {
+            warnings.push(format!(
+                "{} point(s) are switched off for OPC UA and for MQTT; gatewayd check names them",
+                self.remarks.len()
+            ));
+        }
         for partner in &self.partners {
             if partner.security == Security::Plain {
                 warnings.push(format!(
@@ -332,12 +393,16 @@ fn read(path: &Path, state: Option<&Path>, points_needed: bool) -> Result<Config
     let mut found = problems.found;
 
     let mut points = Vec::new();
+    let mut remarks = Vec::new();
     if let Some(list) = &file.point_list {
         let path = folder.join(list);
         let mut problems = Problems::new(&path);
+        let mut notes = Problems::new(&path);
         let partners = file.all_named.then_some(file.partner_names.as_slice());
-        points = points::read(&path, partners, &mut problems);
+        let names = &file.partner_names;
+        points = points::read(&path, partners, names, &mut problems, &mut notes);
         found.append(&mut problems.found);
+        remarks = notes.found;
     }
 
     if found.is_empty() {
@@ -350,6 +415,7 @@ fn read(path: &Path, state: Option<&Path>, points_needed: bool) -> Result<Config
             metrics: file.metrics,
             capture: file.capture,
             clock: file.clock,
+            remarks,
         })
     } else {
         Err(found)

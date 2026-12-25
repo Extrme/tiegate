@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gw_core::config::{self, Endpoint, PointKind, Problem, Security, Tase2Version};
+use gw_core::config::{self, Endpoint, Mapping, PointKind, Problem, Security, Tase2Version};
 use gw_core::point::PointId;
 
 /// A folder of its own for one test, with the files given.
@@ -732,4 +732,111 @@ fn two_partners_that_would_remove_each_others_data_sets_are_refused() {
     let found = problems("shared", &both, points);
     assert_eq!(found.len(), 1, "{found:#?}");
     assert!(found[0].2.contains("partner north reaches"), "{found:#?}");
+}
+
+const ONE_PARTNER: &str = r#"points = "points.csv"
+
+[[partner]]
+name = "north"
+tase2_version = "2000-08"
+bilateral_table_id = "T1"
+domain = "D"
+connect = "north.invalid:102"
+insecure_without_tls = true
+"#;
+
+#[test]
+fn a_point_list_without_the_mapping_columns_maps_every_point_as_before() {
+    let folder = folder(
+        "unmapped",
+        &[
+            ("gateway.toml", ONE_PARTNER),
+            ("points.csv", "partner,domain,name,type\nnorth,D,a,real\n"),
+        ],
+    );
+    let config = config::load(&folder.join("gateway.toml")).unwrap();
+    let point = &config.points[0];
+    assert_eq!(point.mapping, Mapping::default());
+    assert_eq!(point.display_name(), "a");
+    assert_eq!(point.topic(), "tase2/v1/north/D/a");
+    assert!(config.remarks.is_empty());
+}
+
+#[test]
+fn each_point_can_be_switched_off_renamed_and_moved() {
+    let points = "partner,domain,name,type,opcua,mqtt,opcua_name,mqtt_topic\n\
+                  north,D,a,real,no,yes,,plant/a\n\
+                  north,D,b,state,yes,no,Breaker 1,\n\
+                  north,D,c,real,,,,\n\
+                  north,D,d,real,no,no,,\n";
+    let folder = folder(
+        "mapped",
+        &[("gateway.toml", ONE_PARTNER), ("points.csv", points)],
+    );
+    let config = config::load(&folder.join("gateway.toml")).unwrap();
+    let [a, b, c, d] = &config.points[..] else {
+        panic!("four points");
+    };
+    assert!(!a.mapping.opcua && a.mapping.mqtt);
+    assert_eq!(a.topic(), "plant/a");
+    assert!(b.mapping.opcua && !b.mapping.mqtt);
+    assert_eq!(b.display_name(), "Breaker 1");
+    assert_eq!(b.id, PointId::new("north", "D", "b"));
+    assert_eq!(c.mapping, Mapping::default());
+    assert!(!d.mapping.opcua && !d.mapping.mqtt);
+    // Allowed, and said, with file and line.
+    let [remark] = &config.remarks[..] else {
+        panic!("{:?}", config.remarks);
+    };
+    assert_eq!(remark.line, Some(5));
+    assert!(remark.file.ends_with("points.csv"));
+    assert!(remark.message.contains("point north/D/d is switched off"));
+    // The log of the running gateway gets their number only.
+    let warnings = config.warnings().join("\n");
+    assert!(
+        warnings.contains("1 point(s) are switched off"),
+        "{warnings}"
+    );
+    assert!(!warnings.contains("north/D/d"), "{warnings}");
+}
+
+#[test]
+fn every_edge_case_of_the_mapping_is_named_with_its_line() {
+    let points = "partner,domain,name,type,opcua,mqtt,opcua_name,mqtt_topic\n\
+                  north,D,a,real,maybe,,,\n\
+                  north,D,b,real,,,,plant/+\n\
+                  north,D,c,real,,,,plant/#\n\
+                  north,D,d,real,,,,plant//d\n\
+                  north,D,e,real,,,,/plant\n\
+                  north,D,f,real,,,,$SYS/f\n\
+                  north,D,g,real,,,,same\n\
+                  north,D,h,real,,,,same\n\
+                  north,D,i,real,,,,tase2/v1/north/$status\n\
+                  north,D,j,real,,,,tase2/v1/north/D/k\n\
+                  north,D,k,real,,,,\n\
+                  north,D,l,real,,no,,same\n";
+    let found = problems("mapping_edges", ONE_PARTNER, points);
+    let lines: Vec<_> = found
+        .iter()
+        .map(|(file, line, message)| {
+            assert_eq!(file, "points.csv");
+            (line.unwrap(), message.as_str())
+        })
+        .collect();
+    let expected = [
+        (2, "opcua is yes or no"),
+        (3, "wildcards"),
+        (4, "wildcards"),
+        (5, "empty level"),
+        (6, "empty level"),
+        (7, "begin with $"),
+        (9, "which point north/D/g has on line 8"),
+        (10, "state of a connection"),
+        (12, "which point north/D/j has on line 11"),
+    ];
+    assert_eq!(lines.len(), expected.len(), "{lines:#?}");
+    for ((line, message), (at, part)) in lines.iter().zip(expected) {
+        assert_eq!(*line, at, "{message}");
+        assert!(message.contains(part), "{message}");
+    }
 }

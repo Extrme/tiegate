@@ -57,7 +57,7 @@ enum LogFormat {
 /// The one way to a configuration, for checking and for starting alike: what
 /// is rejected here is never run. What there is to say is plain text, or goes
 /// into the log where that is to be read by programs.
-fn configuration(path: &Path, format: LogFormat) -> Option<Config> {
+fn configuration(path: &Path, format: LogFormat, checking: bool) -> Option<Config> {
     let warning = |text: &str| match format {
         LogFormat::Text => eprintln!("warning: {text}"),
         LogFormat::Json => warn!("{text}"),
@@ -75,6 +75,11 @@ fn configuration(path: &Path, format: LogFormat) -> Option<Config> {
         Ok(config) => {
             for text in config.warnings() {
                 warning(&text);
+            }
+            if checking {
+                for remark in &config.remarks {
+                    warning(&remark.to_string());
+                }
             }
             // Whether the certificate files of a partner can be used.
             let mut unusable = Vec::new();
@@ -130,7 +135,7 @@ fn log(format: LogFormat) {
 fn main() -> ExitCode {
     match Arguments::parse().command {
         Command::Check { config: path } => {
-            let Some(config) = configuration(&path, LogFormat::Text) else {
+            let Some(config) = configuration(&path, LogFormat::Text, true) else {
                 return ExitCode::FAILURE;
             };
             println!(
@@ -145,7 +150,7 @@ fn main() -> ExitCode {
             log_format,
         } => {
             log(log_format);
-            let Some(config) = configuration(&path, log_format) else {
+            let Some(config) = configuration(&path, log_format, false) else {
                 return ExitCode::from(BAD_CONFIGURATION);
             };
             let done = tokio::runtime::Runtime::new()

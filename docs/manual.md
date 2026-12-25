@@ -200,6 +200,30 @@ does not appear, empty `rejected`. Clients must not ask for a sampling interval 
 [opcua.md](opcua.md)); to get every change of a state point, a client asks for 0
 and a queue.
 
+### 2.6 What a point is called in the outputs
+
+The point list has the columns `partner`, `domain`, `name` and `type`. Four more
+may be added, each on its own; an empty field is as if the column were missing.
+
+| Column | Meaning | If empty |
+|---|---|---|
+| `opcua` | The point appears in OPC UA, `yes` or `no` | `yes` |
+| `mqtt` | The point is published over MQTT, `yes` or `no` | `yes` |
+| `opcua_name` | Display name in OPC UA; the NodeId does not change | Name of the point |
+| `mqtt_topic` | Topic in place of `tase2/v1/<partner>/<domain>/<point>` | That topic |
+
+```csv
+partner,domain,name,type,mqtt,opcua_name,mqtt_topic
+north,EXAMPLE,busbar1_voltage,real,yes,Busbar 1 voltage,plant/busbar1/voltage
+north,EXAMPLE,breaker1_position,state,no,,
+```
+
+An own topic outside of `tase2/v1/` needs the right to write it at the broker.
+`gatewayd check` rejects a topic that two points share or that is that of a
+`$status`, one that holds `+` or `#`, has an empty level or begins with `$`, and
+it warns about a point that is switched off for both outputs. A changed topic is a new topic to who
+subscribes, and the last message stays retained on the old one.
+
 ## 3. A test partner to practise on
 
 `tase2-sim` plays a partner from the gateway's own configuration. It is not part
@@ -380,7 +404,8 @@ they are about to end: watch the metric.
 | Log message | Cause | What to do |
 |---|---|---|
 | `no connection to the broker` | Broker down, network, certificates | Check the broker. Changes wait in the buffer until it is back |
-| `the broker refuses messages` | The broker does not allow the topic or the message | Check the broker's access rules for `tase2/v1/#` |
+| `the broker refuses messages` | The broker does not allow the topic or the message | Check the broker's access rules for `tase2/v1/#` and for every `mqtt_topic` outside of it |
+| `records of points that are no longer published are dropped` | A point was switched off for MQTT or removed while changes of it waited for the broker | Nothing |
 | `the buffer is full: the oldest records are being discarded` | The broker was away longer than `buffer_limit_mb` holds | Bring the broker back; raise the limit. What was discarded is gone and counted |
 | `changes cannot be stored for the broker`, `the buffer cannot be read`, `the buffer cannot be emptied`, `a record in the buffer cannot be read and is dropped` | The disk is full or failing | `df /var/lib/tiegate`; see the system log for disk errors |
 | `too much waits for this output: state changes are being lost` | An output did not keep up, `state_changes` was reached | Check the named output. Subscribers should read the current states anew |
@@ -401,6 +426,7 @@ they are about to end: watch the metric.
 | `capture: cannot make`, `... cannot be read` | A folder or file the service may not reach | Owner and rights (section 1) |
 | `listen without remote.ap_title` | Whoever calls with a valid certificate is taken for the partner | Set `ap_title` in `[partner.remote]` |
 | `metrics are served to other hosts` | `[metrics] listen` is not local | Make sure only who may can reach it |
+| `N point(s) are switched off for OPC UA and for MQTT`, `point ... is switched off ...` | `opcua` and `mqtt` are both `no` | `gatewayd check` names them; switch on or remove |
 | `no points`, `there are no points` | A partner without points, or an empty list | Check the point list |
 | `buffer_time_s is longer than time_limit_s`, `interval_s is shorter than buffer_time_s` | The report times do not fit each other | Correct `[partner.reports]` |
 | `without TLS` | `insecure_without_tls` is set | Only for a test bench |

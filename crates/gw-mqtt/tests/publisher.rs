@@ -10,10 +10,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use gw_core::config::{Point, PointKind};
 use gw_core::image::ProcessImage;
 use gw_core::point::PointId;
 use gw_core::status::{ConnectionState, PartnerStatus};
-use gw_mqtt::{Buffer, Closed, Delivery, Json, Link, Message, Options, Publisher, Receipt};
+use gw_mqtt::{Buffer, Closed, Delivery, Json, Link, Message, Options, Publisher, Receipt, Routes};
 use serde_json::Value as JsonValue;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, timeout};
@@ -651,4 +652,86 @@ async fn a_broker_that_is_not_there_does_not_hold_up_the_end() {
     timeout(Duration::from_secs(1), setup.publisher.stop())
         .await
         .expect("stops at once");
+}
+
+#[tokio::test]
+async fn the_point_list_says_which_points_are_published_and_where() {
+    let mut off = Point::new(point("a"), PointKind::Real);
+    off.mapping.mqtt = false;
+    let mut moved = Point::new(point("b"), PointKind::Real);
+    moved.mapping.mqtt_topic = Some("plant/b".to_owned());
+    let options = Options {
+        routes: Arc::new(Routes::new(&[off, moved])),
+        ..Options::default()
+    };
+    let path = file("routes");
+    let mut setup = setup_replaying(&path, 1_000_000, Broker::default(), options).await;
+    setup.image.apply([update("a", 1.0), update("b", 2.0)]);
+    settle().await;
+    setup.connection.send_replace(Some(1));
+    let status = setup.sent.recv().await.unwrap();
+    assert!(status.topic.ends_with("$status"));
+    // The latest, then what was stored before the connection: of b only.
+    let mut topics = Vec::new();
+    while let Ok(Some(message)) = timeout(Duration::from_secs(1), setup.sent.recv()).await {
+        topics.push(message.topic);
+    }
+    assert!(!topics.is_empty());
+    assert!(topics.iter().all(|topic| topic == "plant/b"), "{topics:?}");
+    setup.publisher.stop().await;
+}
+
+/// Records `a` and `b` without a broker, then starts again with `off` switched
+/// off and connects: what is sent, and what stays in the buffer.
+async fn restarted_without(test: &str, off: &[&str]) -> (Vec<String>, u64) {
+    let path = file(test);
+    let first = setup_with(&path, 1_000_000, Broker::default()).await;
+    first.image.apply([update("a", 1.0), update("b", 2.0)]);
+    settle().await;
+    first.publisher.stop().await;
+    drop(first.buffer);
+    drop(first.sent);
+
+    let points: Vec<_> = off
+        .iter()
+        .map(|name| {
+            let mut off = Point::new(point(name), PointKind::Real);
+            off.mapping.mqtt = false;
+            off
+        })
+        .collect();
+    let options = Options {
+        routes: Arc::new(Routes::new(&points)),
+        ..Options::default()
+    };
+    let mut setup = setup_replaying(&path, 1_000_000, Broker::default(), options).await;
+    setup.connection.send_replace(Some(1));
+    let mut topics = Vec::new();
+    while let Ok(Some(message)) = timeout(Duration::from_secs(1), setup.sent.recv()).await {
+        topics.push(message.topic);
+    }
+    let held = setup.buffer.used("centre").unwrap();
+    setup.publisher.stop().await;
+    (topics, held)
+}
+
+#[tokio::test]
+async fn what_waits_of_a_point_that_was_switched_off_is_dropped() {
+    let (topics, held) = restarted_without("dropped-one", &["a"]).await;
+    assert!(
+        topics.iter().any(|topic| topic.ends_with("/b")),
+        "{topics:?}"
+    );
+    assert!(
+        !topics.iter().any(|topic| topic.ends_with("/a")),
+        "{topics:?}"
+    );
+    assert_eq!(held, 0);
+}
+
+#[tokio::test]
+async fn with_every_point_switched_off_the_status_still_goes_out_and_the_buffer_empties() {
+    let (topics, held) = restarted_without("dropped-all", &["a", "b"]).await;
+    assert_eq!(topics, ["tase2/v1/centre/$status"]);
+    assert_eq!(held, 0);
 }

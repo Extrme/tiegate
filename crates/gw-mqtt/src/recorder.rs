@@ -153,8 +153,11 @@ impl Recorder {
         let mut losses = Losses::default();
         // What a subscription holds at first is every point.
         let mut states = self.waiting();
+        // Also with nothing to record: the sender waits to hear where the
+        // buffer stands, for the status and for what is in it from before.
+        let mut first = true;
         loop {
-            if !states.is_empty() {
+            if std::mem::take(&mut first) || !states.is_empty() {
                 losses.add(self.record(states).await);
             }
             losses.tell(&self.partner, false);
@@ -231,6 +234,9 @@ impl Recorder {
         let mut reserved_numbers = first_reserved.unwrap_or_default()..;
         let mut record_numbers = stored.first..;
         let mut picture = self.latest.lock();
+        // Without a state to record, what the buffer holds is still older than
+        // what comes.
+        picture.next = picture.next.max(stored.first);
         for state in states {
             let numbers = match waiting(&state) {
                 true => &mut reserved_numbers,

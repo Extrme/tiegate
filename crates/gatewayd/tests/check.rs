@@ -128,3 +128,14 @@ fn what_check_rejects_is_not_run() {
     let errors = String::from_utf8_lossy(&check.stderr);
     assert!(errors.contains("gateway.toml:6:"), "{errors}");
 }
+
+#[test]
+fn check_names_a_point_that_reaches_no_output_with_file_and_line() {
+    let points = "partner,domain,name,type,opcua,mqtt\nnorth,D,voltage,real,no,no\n";
+    let folder = folder("nowhere", &[("gateway.toml", GOOD), ("points.csv", points)]);
+    let check = gatewayd("check", &folder);
+    let errors = String::from_utf8_lossy(&check.stderr);
+    assert!(check.status.success(), "{errors}");
+    let named = "points.csv:2: point north/D/voltage is switched off for OPC UA and for MQTT";
+    assert!(errors.contains(named), "{errors}");
+}

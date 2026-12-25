@@ -10,3 +10,4 @@ pub mod image;
 pub mod point;
 pub mod status;
 pub mod synthetic;
+pub mod topic;

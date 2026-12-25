@@ -5,6 +5,7 @@
 //! website or from a viewer. A new page or action is behind them without
 //! doing anything for it.
 
+mod apply;
 mod points;
 
 use std::collections::HashMap;
@@ -42,6 +43,7 @@ use crate::screens;
 use crate::sessions::{Sessions, Throttle, caller};
 use crate::settings::Settings;
 use crate::users::{self, Role, Users};
+use crate::versions::Versions;
 
 /// The `__Host-` prefix has the browser keep it to this host, over HTTPS.
 const COOKIE: &str = "__Host-tiegate";
@@ -72,6 +74,9 @@ pub struct App {
     /// this takes as long.
     nobody: String,
     drafts: Drafts,
+    /// The configurations that were replaced, and one apply at a time.
+    versions: Versions,
+    applying: tokio::sync::Mutex<()>,
 }
 
 /// The HTTPS of the pages, from the certificate and key of the settings.
@@ -97,7 +102,10 @@ impl App {
     pub fn new(settings: Settings) -> Result<Arc<Self>, String> {
         let idle = Duration::from_secs(settings.session_idle_min.saturating_mul(60));
         let nobody = users::hash(&crate::random::token())?;
+        let versions = Versions::new(settings.state.join("versions"));
         Ok(Arc::new(Self {
+            versions,
+            applying: tokio::sync::Mutex::default(),
             settings,
             sessions: Sessions::new(idle),
             throttle: Throttle::default(),
@@ -228,7 +236,7 @@ fn guarded(mut answer: Answer) -> Answer {
     answer
 }
 
-pub async fn answer(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer {
+pub async fn answer(app: &Arc<App>, peer: IpAddr, request: Request<Incoming>) -> Answer {
     guarded(route(app, peer, request).await)
 }
 
@@ -253,6 +261,7 @@ fn token(headers: &HeaderMap) -> Option<&str> {
 
 /// Who a request is from: the session and, as the users file now has it, the
 /// user.
+#[derive(Clone)]
 struct SignedIn {
     token: String,
     name: String,
@@ -308,7 +317,7 @@ fn refused(status: StatusCode, viewer: Option<&Viewer>, why: &str) -> Answer {
     html(status, pages::message("Refused", viewer, why))
 }
 
-async fn route(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer {
+async fn route(app: &Arc<App>, peer: IpAddr, request: Request<Incoming>) -> Answer {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let query = request.uri().query().unwrap_or_default().to_owned();
@@ -365,6 +374,9 @@ async fn route(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer {
                 Some(screens::outputs(document, version, viewer))
             }),
             ["points", rest @ ..] => points::get(app, &user, rest, &query),
+            // It has the gateway check, which only an editor may ask for.
+            ["apply"] if user.role == Role::Editor => apply::show(app, &user).await,
+            ["versions", rest @ ..] => apply::versions(app, &user, rest),
             ["clients"] => clients(app, &user),
             _ => not_found(&user),
         };
@@ -400,9 +412,12 @@ async fn route(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer {
     }
     match segments(&path).as_slice() {
         ["points", rest @ ..] => points::post(app, &user, &path, rest, &fields),
-        ["reload"] => reload(app, &user).await,
+        ["apply"] => {
+            let version = fields.get("version").cloned().unwrap_or_default();
+            apply::post(app, &user, version).await
+        }
+        ["versions", id, "restore"] => apply::restore(app, &user, id),
         ["clients", "approve"] => approve(app, &user, &fields).await,
-        ["draft", "write"] => write_draft(app, &user),
         ["draft", "discard"] => {
             app.drafts.discard(&user.name);
             redirect("/")
@@ -536,19 +551,6 @@ fn change(
     }
 }
 
-fn write_draft(app: &App, user: &SignedIn) -> Answer {
-    match app.drafts.write(&user.name, &app.settings.config) {
-        Ok(()) => {
-            info!(user = user.name, "wrote the configuration files");
-            redirect("/")
-        }
-        Err(error) => {
-            warn!(user = user.name, %error, "the configuration was not written");
-            not_done(user, StatusCode::CONFLICT, &[error])
-        }
-    }
-}
-
 fn clients(app: &App, user: &SignedIn) -> Answer {
     let exchange = Exchange::new(&app.settings.exchange);
     let viewer = user.viewer();
@@ -677,11 +679,7 @@ fn overview(app: &App, user: &SignedIn) -> Answer {
                 );
             }
             if viewer.edits() {
-                content.push_str(&format!(
-                    "<form method=\"post\" action=\"/reload\" data-busy=\"Waiting for the \
-                     gateway…\">{}<button>Have the gateway take over the files</button></form>\n",
-                    viewer.csrf_field()
-                ));
+                content.push_str("<p><a href=\"/apply\">Check and apply</a></p>\n");
             }
             content.push_str(&format!(
                 "<h2>Configuration</h2>\n<pre>{}</pre>\n<h2>Point list</h2>\n<pre>{}</pre>\n",
@@ -698,46 +696,6 @@ fn overview(app: &App, user: &SignedIn) -> Answer {
         StatusCode::OK,
         pages::page("Overview", Some(&viewer), &content),
     )
-}
-
-/// Has the gateway take over the files as they are.
-async fn reload(app: &App, user: &SignedIn) -> Answer {
-    let exchange = Exchange::new(&app.settings.exchange);
-    let viewer = user.viewer();
-    let say =
-        |status, title: &str, text: &str| html(status, pages::message(title, Some(&viewer), text));
-    if !exchange.alive() {
-        let text = "The gateway does not run: nothing was asked of it.";
-        return say(StatusCode::SERVICE_UNAVAILABLE, "Not applied", text);
-    }
-    info!(user = user.name, "asked the gateway to take over the files");
-    let request = Ask::Reload { expected: None };
-    let reply = match exchange.request(&request, PATIENCE).await {
-        Ok(Some(reply)) => reply,
-        Ok(None) => {
-            let text = "The gateway has not answered; see its log.";
-            return say(StatusCode::GATEWAY_TIMEOUT, "No answer", text);
-        }
-        Err(error) => {
-            warn!(%error, "the request cannot be written");
-            let text = "The request cannot be written to the exchange folder.";
-            return say(StatusCode::INTERNAL_SERVER_ERROR, "Not applied", text);
-        }
-    };
-    let title = match reply.outcome {
-        Outcome::Applied => "Taken over",
-        Outcome::Unchanged => "Nothing differs",
-        Outcome::Passed => "In order",
-        Outcome::Refused => "Not taken over: the files have problems",
-        Outcome::Failed => "Not taken over",
-    };
-    let problems: Vec<_> = reply.problems.iter().map(ToString::to_string).collect();
-    let content = format!(
-        "{}{}<p><a href=\"/\">Back</a></p>",
-        pages::list("error", &problems),
-        pages::list("messages", &reply.messages)
-    );
-    html(StatusCode::OK, pages::page(title, Some(&viewer), &content))
 }
 
 #[cfg(test)]

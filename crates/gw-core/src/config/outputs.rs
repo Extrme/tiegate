@@ -33,7 +33,10 @@ fn users(document: &mut Document<'_, '_>, table: &mut Table<'_, '_>) -> Vec<Path
         return Vec::new();
     };
     for path in &paths {
-        if !path.is_file() {
+        let hidden = document.unprivileged
+            && std::fs::metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+        if !path.is_file() && !hidden {
             let message = format!("users: {} is not a file", path.display());
             document.wrong(table, value, &message);
         }

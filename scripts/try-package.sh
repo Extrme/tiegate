@@ -107,25 +107,31 @@ for _ in $(seq 30); do
     fi
     sleep 1
 done
-# Nothing without a sign-in; signed in, the files and a reload through them.
+# Nothing without a sign-in; signed in, the files and a check by the gateway.
 [ "$(ui -o /dev/null -w '%{http_code}' "$site/")" = 303 ]
 ui -o /dev/null -H "Origin: $site" --data name=tester \
     --data-urlencode "password=$password" "$site/login"
 ui "$site/" > /tmp/overview
 grep 'The gateway runs' /tmp/overview
 csrf=$(sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' /tmp/overview | head -n 1)
-ui -H "Origin: $site" --data-urlencode "csrf=$csrf" "$site/reload" | grep 'Nothing differs'
+ui "$site/apply" | grep 'Nothing differs'
 
-# A change saved on a page reaches the file behind its link, and the gateway.
+# A change saved on a page and applied reaches the file behind its link, and
+# the gateway.
 ui "$site/partners/0" > /tmp/partner
 version=$(sed -n 's/.*name="version" value="\([^"]*\)".*/\1/p' /tmp/partner | head -n 1)
 ui -H "Origin: $site" --data-urlencode "csrf=$csrf" --data-urlencode "version=$version" \
     --data-urlencode f.bilateral_table_id=TABLE_2 "$site/partners/0"
-ui -H "Origin: $site" --data-urlencode "csrf=$csrf" "$site/draft/write"
+ui "$site/apply" > /tmp/apply
+version=$(sed -n 's/.*name="version" value="\([^"]*\)".*/\1/p' /tmp/apply | head -n 1)
+ui -H "Origin: $site" --data-urlencode "csrf=$csrf" --data-urlencode "version=$version" \
+    "$site/apply" | grep 'has taken the configuration over'
 grep TABLE_2 ui/gateway.toml
 [ "$(stat -c '%U:%G %a' ui/gateway.toml)" = 'tiegate-ui:tiegate-config 640' ]
 [ -L gateway.toml ]
-ui -H "Origin: $site" --data-urlencode "csrf=$csrf" "$site/reload" | grep 'Taken over'
+# What was replaced is kept, for the UI alone, and the log says who did it.
+[ "$(stat -c '%U %a' /var/lib/tiegate-ui/versions)" = 'tiegate-ui 700' ]
+journalctl -u tiegate-ui --no-pager | grep 'applied a configuration'
 
 # It reads no private key of the gateway, and the gateway still reads its files.
 if runuser -u tiegate-ui -- cat broker-client.key > /dev/null; then

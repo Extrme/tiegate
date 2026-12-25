@@ -34,6 +34,7 @@ is not started unless you set it up.
 | `/var/lib/tiegate/` | MQTT buffer, captures, OPC UA certificates | The gateway |
 | `/var/lib/tiegate-exchange/` | Requests to take over the configuration, and the answers | The gateway, `gatewayd reload` and the UI |
 | `/etc/tiegate-ui/` | Settings, certificate and users of the UI | You and `tiegate-ui user` |
+| `/var/lib/tiegate-ui/` | Earlier versions of the configuration | The UI |
 | `/usr/share/tiegate/` | Example configuration and point list, SBOMs | The package |
 
 Start from the examples. Every key is explained in the example configuration.
@@ -584,6 +585,8 @@ Every client has to trust the new certificate.
 - `/etc/tiegate` – configuration, point list, certificates and keys
 - `/etc/tiegate-ui`, if you use the UI – its settings, certificate, key and users
 - `/var/lib/tiegate/pki` – the OPC UA identity and the trusted clients
+- `/var/lib/tiegate-ui`, if you want the earlier versions of the configuration
+  kept; they hold point lists
 - `/etc/systemd/system/tiegate.service.d/`, if it exists – the right for low
   ports, the longer stop
 
@@ -627,9 +630,10 @@ Partners are connected again by themselves. To go back, install the older packag
 with `sudo apt install --allow-downgrades ./tiegate_<old>_<arch>.deb`.
 
 **Remove:** `sudo apt remove tiegate`, or `apt purge`, keeps `/etc/tiegate`,
-`/etc/tiegate-ui`, `/var/lib/tiegate`, `/var/lib/tiegate-exchange` and the users.
-Captures there hold partner data and are no longer removed by age. To take a host
-out of use, remove the four folders by hand.
+`/etc/tiegate-ui`, `/var/lib/tiegate`, `/var/lib/tiegate-ui`,
+`/var/lib/tiegate-exchange` and the users. Captures and earlier versions there
+hold partner data and are no longer removed by age. To take a host out of use,
+remove the five folders by hand.
 
 ## 9. Configuration UI
 
@@ -639,8 +643,8 @@ it, and stopping it changes nothing.
 
 | Role | May |
 |---|---|
-| `viewer` | See the partners, points, outputs, refused client certificates, the two files and whether the gateway runs |
-| `editor` | Also change partners, points and outputs, write the files, trust a client certificate and have the gateway take the files over (as `sudo gatewayd reload`) |
+| `viewer` | See the partners, points, outputs, refused client certificates, the two files, their earlier versions and whether the gateway runs |
+| `editor` | Also change partners, points and outputs, check and apply them, roll back to an earlier version, and trust a client certificate |
 
 ### Set it up
 
@@ -713,12 +717,59 @@ nobody gives it another value. Certificates and keys are entered as paths; the U
 neither shows nor takes what a key holds. Comments, and whatever the forms do not
 cover, stay in `gateway.toml` as they are.
 
-"Save" keeps a change aside, for your user only, until you write it. "Write them"
-puts your changes into the files; it is refused if somebody else has changed them
-since you began, and then you discard yours and make them again. Writing does not
-touch the running gateway: that is the button on the overview, which checks the
-files and says what is wrong with them. Changes not yet written are lost when the
-service restarts.
+"Save" keeps a change aside, for your user only, until you apply it. Changes not
+yet applied are lost when the service restarts.
+
+### Check and apply
+
+**Check and apply**, on the overview, shows what your changes would do before
+anything is touched:
+
+- what is wrong, all at once and as `gatewayd check` says it; a message that can
+  be traced to a form or a point leads there,
+- which connections would be set up anew (the table in section 4),
+- the lines of the two files that change, compared with what the gateway runs.
+
+The same page applies what you have edited by hand and not yet reloaded. A
+configuration with errors cannot be applied.
+
+**Apply** keeps a copy of the old files, replaces both and has the gateway take
+them over, as `sudo gatewayd reload` does. The page says how it went:
+
+| The page says | What has happened |
+|---|---|
+| Applied | The gateway runs the new files |
+| Saved, not applied | The gateway does not run. It takes the files when it starts |
+| Not applied | The gateway could not take them and runs as before. The old files are back and your changes are still there. Where a file was changed by somebody else in that moment, it is left as it is and the page names it; where you applied an edit made by hand, nothing was written and the edit is still in the file |
+| No answer yet | The files are written and left so; the gateway has not said what it made of them. Look at the overview and `journalctl -u tiegate` |
+
+Where somebody else, by hand or in the UI, has changed the files since you began,
+your changes are not written over theirs: you are shown what they changed, and
+you discard yours and make them again. Nor is a point list written over that
+`gateway.toml` does not name yet, unless it holds the same: the page names it.
+While the gateway does not run, the UI cannot check the certificates and keys it
+may not read.
+
+### Roll back
+
+**Versions** lists the two files as they were before each apply: the last 20,
+with when they were replaced and by whom. Older ones are deleted. "Show" lists
+what rolling back would change; "Roll back to this" takes that version as your
+change, which you check and apply like any other. Both files are restored as
+they were, byte for byte. A version holds the two files only, not the
+certificates and keys they name.
+
+Every apply and rollback goes into the log with the user, the time and the lines
+that changed: of `gateway.toml` at most 100, of the point list at most 20, and
+never all of the list. What follows `key =`, and any line that speaks of a
+password, secret or token, is not logged.
+
+```sh
+journalctl -u tiegate-ui | grep -E 'applied a configuration|rolled back|changed'
+```
+
+The versions are in `/var/lib/tiegate-ui/versions`, which only the UI and root
+can read (`state` in `ui.toml`).
 
 **OPC UA clients** lists the certificates the server has refused. Compare the
 thumbprint with the one the client's operator reads out, then "Trust": the gateway
@@ -747,10 +798,10 @@ Points are added one at a time, or:
   from the file. Nothing is removed. The file is UTF-8; of a point that is in it
   twice the first row counts.
 - **From the names of a partner**, which the gateway reads each time it connects.
-  The UI opens no connection of its own. For a new partner, set it up, write,
-  have the gateway take the files over, and add the points once it is connected.
+  The UI opens no connection of its own. For a new partner, set it up, apply,
+  and add the points once it is connected.
   The type is not told by the name list: choose it when you add them.
 
 A point of the list that the partner does not list is marked "the partner does not
 have it" and stays in the list. As everywhere, "Save" keeps a change aside until
-you write it.
+you apply it.

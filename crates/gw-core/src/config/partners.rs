@@ -4,6 +4,7 @@
 //! Values are not repeated in messages: someone may have written a secret
 //! where it does not belong.
 
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -48,6 +49,8 @@ pub(super) struct Document<'t, 'p> {
     pub(super) folder: &'t Path,
     /// What the gateway writes is relative to this.
     pub(super) written: &'t Path,
+    /// A file that may not be read is taken to be as it should be.
+    pub(super) unprivileged: bool,
     problems: &'p mut Problems,
 }
 
@@ -182,6 +185,7 @@ pub(super) fn read(
     text: &str,
     folder: &Path,
     written: &Path,
+    unprivileged: bool,
     points_needed: bool,
     problems: &mut Problems,
 ) -> File {
@@ -190,6 +194,7 @@ pub(super) fn read(
         text,
         folder,
         written,
+        unprivileged,
         problems,
     };
     let mut file = File::default();
@@ -572,6 +577,9 @@ pub(super) fn pem(
             } else {
                 return Some(path);
             }
+        }
+        Err(error) if document.unprivileged && error.kind() == ErrorKind::PermissionDenied => {
+            return Some(path);
         }
         Err(error) => format!("cannot be read: {error}"),
     };

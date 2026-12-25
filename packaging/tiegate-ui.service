@@ -20,6 +20,9 @@ RestartSec=5
 # gateway keeps for itself is out of its sight. The private keys in /etc/tiegate
 # belong to the group tiegate, which it is not in.
 UMask=0077
+# /var/lib/tiegate-ui, where the replaced configurations are kept.
+StateDirectory=tiegate-ui
+StateDirectoryMode=0700
 ProtectSystem=strict
 ReadWritePaths=-/etc/tiegate/ui -/var/lib/tiegate-exchange
 InaccessiblePaths=-/var/lib/tiegate

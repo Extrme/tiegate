@@ -23,6 +23,8 @@ pub struct Settings {
     pub config: PathBuf,
     /// The folder the gateway takes requests through.
     pub exchange: PathBuf,
+    /// The folder the earlier versions of the two files are kept in.
+    pub state: PathBuf,
     /// A session ends after this many minutes without a request.
     pub session_idle_min: u64,
 }
@@ -36,6 +38,7 @@ impl Default for Settings {
             users: "users.toml".into(),
             config: "/etc/tiegate/gateway.toml".into(),
             exchange: FOLDER.into(),
+            state: "/var/lib/tiegate-ui".into(),
             session_idle_min: 30,
         }
     }
@@ -55,6 +58,7 @@ impl Settings {
             &mut settings.users,
             &mut settings.config,
             &mut settings.exchange,
+            &mut settings.state,
         ] {
             *each = folder.join(&each);
         }

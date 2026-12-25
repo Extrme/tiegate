@@ -119,3 +119,15 @@ textarea {
 .busy {
   color: var(--muted);
 }
+.diff .gone {
+  color: var(--bad);
+}
+.diff .new {
+  color: var(--good);
+}
+.diff .same {
+  color: var(--muted);
+}
+:target {
+  outline: 2px solid var(--warn);
+}

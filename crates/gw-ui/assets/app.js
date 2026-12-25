@@ -21,6 +21,13 @@ document.addEventListener("change", (event) => {
   }
 });
 
+// A field a link leads to may be in a folded group.
+const target = document.getElementById(location.hash.slice(1));
+for (let folded = target; folded; folded = folded.parentElement) {
+  if (folded.tagName === "DETAILS") folded.open = true;
+}
+if (target) target.scrollIntoView({ block: "center" });
+
 // A form that takes a while says so, and is not sent twice.
 document.addEventListener("submit", (event) => {
   const form = event.target;

@@ -52,7 +52,8 @@ pub fn page(title: &str, viewer: Option<&Viewer>, content: &str) -> String {
             head,
             "<nav><a href=\"/\">Overview</a><a href=\"/partners\">Partners</a>\
              <a href=\"/points\">Points</a>\
-             <a href=\"/outputs\">Outputs</a><a href=\"/clients\">OPC UA clients</a></nav>\
+             <a href=\"/outputs\">Outputs</a><a href=\"/clients\">OPC UA clients</a>\
+             <a href=\"/versions\">Versions</a></nav>\
              <form method=\"post\" action=\"/logout\">{csrf}\
              <span>{name} ({role})</span> <button>Sign out</button></form>"
         );

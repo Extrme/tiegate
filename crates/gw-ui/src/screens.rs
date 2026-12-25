@@ -11,6 +11,7 @@ use crate::edit::{self, PREFIX};
 use crate::pages::{Viewer, escape};
 use crate::schema::{Field, Group, Kind, MQTT, OPCUA, PARTNER};
 
+pub mod apply;
 pub mod points;
 
 const WITHOUT_TLS: &str = "Without TLS: nothing is encrypted and nobody is authenticated.";
@@ -28,26 +29,23 @@ pub fn digest(of: &(impl Hash + ?Sized)) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// What an editor has not yet written, and what to do with it.
+/// What an editor has not yet applied, and what to do with it.
 pub fn draft_note(stale: bool, viewer: &Viewer) -> String {
     let csrf = viewer.csrf_field();
-    let (class, said, write) = match stale {
+    let (class, said, next) = match stale {
         true => (
             "error",
-            "The files were changed since you began: your changes cannot be written.",
-            String::new(),
+            "The files were changed since you began: your changes cannot be applied.",
+            "Show what changed",
         ),
         false => (
             "warning",
-            "You have changes that are not written to the files yet.",
-            format!(
-                "<form method=\"post\" action=\"/draft/write\">{csrf}\
-                 <button>Write them</button></form>"
-            ),
+            "You have changes that are not applied yet.",
+            "Check and apply",
         ),
     };
     format!(
-        "<div class=\"draft\"><p class=\"{class}\">{said}</p>{write}\
+        "<div class=\"draft\"><p class=\"{class}\">{said}</p><a href=\"/apply\">{next}</a>\
          <form method=\"post\" action=\"/draft/discard\">{csrf}\
          <button data-confirm=\"Discard your changes?\">Discard them</button></form></div>\n"
     )
@@ -60,7 +58,7 @@ fn choice(out: &mut String, name: &str, value: &str, default: &str, options: &[&
     };
     let _ = write!(
         out,
-        "<select name=\"{name}\"><option value=\"\">{none}</option>"
+        "<select id=\"{name}\" name=\"{name}\"><option value=\"\">{none}</option>"
     );
     // What the file holds and is none of them stays as it is.
     let other = Some(value).filter(|value| !value.is_empty() && !options.contains(value));
@@ -87,14 +85,14 @@ fn control(out: &mut String, field: &Field, value: &str, name: &str) {
             let value = escape(value);
             let _ = write!(
                 out,
-                "<textarea name=\"{name}\" rows=\"3\">\n{value}</textarea>"
+                "<textarea id=\"{name}\" name=\"{name}\" rows=\"3\">\n{value}</textarea>"
             );
         }
         _ => {
             let value = escape(value);
             let _ = write!(
                 out,
-                "<input name=\"{name}\" value=\"{value}\" placeholder=\"{default}\">"
+                "<input id=\"{name}\" name=\"{name}\" value=\"{value}\" placeholder=\"{default}\">"
             );
         }
     }

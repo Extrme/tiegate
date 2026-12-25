@@ -3,6 +3,7 @@
 
 mod captures;
 mod check;
+mod clients;
 mod gateway;
 mod metrics;
 mod reload;

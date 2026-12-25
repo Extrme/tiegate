@@ -3,9 +3,13 @@
 //! files of the configuration and the exchange folder.
 #![forbid(unsafe_code)]
 
+pub mod draft;
+pub mod edit;
 pub mod form;
 pub mod pages;
 pub mod random;
+pub mod schema;
+pub mod screens;
 pub mod server;
 pub mod sessions;
 pub mod settings;

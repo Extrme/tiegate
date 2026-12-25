@@ -7,19 +7,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gw_core::config::{self, Plan, Problem};
-use gw_core::exchange::{BEAT, Exchange, Files, Id, Outcome, Reply, Request};
+use gw_core::exchange::{BEAT, Exchange, Files, Id, Outcome, RejectedList, Reply, Request};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::time::{Instant, MissedTickBehavior, interval};
 use tracing::{error, info, warn};
 
 use crate::check;
+use crate::clients;
 use crate::gateway::{Failure, Gateway, Said};
 use crate::metrics::Reloads;
 
 /// How long `gatewayd reload` waits: a partner that is set up anew may take
 /// some of its setup_timeout_s to say goodbye.
 const PATIENCE: Duration = Duration::from_secs(180);
+/// How often the refused client certificates are looked at.
+const LIST_EVERY: Duration = Duration::from_secs(5);
 /// How many problems of a refused configuration go into the log.
 const LOGGED: usize = 20;
 
@@ -49,6 +52,10 @@ pub(crate) struct Desk {
     said: Said,
     /// Set once the process is asked to end.
     stopping: watch::Receiver<bool>,
+    /// The refused client certificates as last written to the folder, and when
+    /// they were last looked at.
+    rejected: Option<RejectedList>,
+    looked: Option<Instant>,
 }
 
 impl Desk {
@@ -88,12 +95,44 @@ impl Desk {
             beat,
             said: Said::default(),
             stopping,
+            rejected: None,
+            looked: None,
+        }
+    }
+
+    /// Writes the refused client certificates to the folder when they are
+    /// others than before.
+    fn list_rejected(&mut self, gateway: &Gateway) {
+        self.looked = Some(Instant::now());
+        let opcua = gateway.config().opcua.as_ref();
+        let found = opcua.map_or_else(RejectedList::default, |opcua| clients::rejected(&opcua.pki));
+        if self.rejected.as_ref() != Some(&found) && self.exchange.set_rejected(&found).is_ok() {
+            self.rejected = Some(found);
+        }
+    }
+
+    fn approve(&self, gateway: &Gateway, file: &str, thumbprint: &str) -> Reply {
+        let Some(opcua) = &gateway.config().opcua else {
+            return reply(Outcome::Refused, "there is no OPC UA server");
+        };
+        match clients::approve(&opcua.pki, file, thumbprint) {
+            Ok(subject) => {
+                info!(
+                    subject,
+                    thumbprint, "an OPC UA client certificate is trusted"
+                );
+                reply(Outcome::Applied, "the client's certificate is trusted now")
+            }
+            Err(reason) => reply(Outcome::Refused, reason),
         }
     }
 
     /// Takes the requests that wait, one after another. An error means that the
     /// gateway cannot go on.
     pub(crate) async fn serve(&mut self, gateway: &mut Gateway) -> Result<(), String> {
+        if self.looked.is_none_or(|at| at.elapsed() >= LIST_EVERY) {
+            self.list_rejected(gateway);
+        }
         let requests = match self.exchange.take_requests() {
             Ok(requests) => requests,
             Err(error) => {
@@ -114,6 +153,13 @@ impl Desk {
             let (answered, broken) = match request {
                 Some(Request::Reload { expected }) => self.reload(gateway, expected).await,
                 Some(Request::Check { files }) => (self.check(gateway, files), None),
+                Some(Request::Approve { file, thumbprint }) => {
+                    let approved = self.approve(gateway, &file, &thumbprint);
+                    // Before the answer, so that the list is right once it is
+                    // there.
+                    self.list_rejected(gateway);
+                    (approved, None)
+                }
                 None => (reply(Outcome::Failed, "the request cannot be read"), None),
             };
             answer(&self.exchange, &id, &answered);

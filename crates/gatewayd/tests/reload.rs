@@ -9,6 +9,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 use gw_core::config;
+use gw_core::exchange::{Exchange, Outcome, Request};
 use gw_core::point::PointId;
 use opcua::client::{DataChangeCallback, Session};
 use opcua::types::{
@@ -140,6 +141,32 @@ fn start(setup: &Setup) -> Gateway {
     )
 }
 
+/// The configuration UI has a certificate trusted that the server has refused:
+/// here one that was put there.
+async fn trusted_on_request(setup: &Setup) {
+    let exchange = Exchange::new(setup.folder.join("exchange"));
+    let made = rcgen::generate_simple_self_signed(["scada.example".to_owned()]).unwrap();
+    let pki = setup.folder.join("server");
+    std::fs::write(pki.join("rejected/scada.der"), made.cert.der()).unwrap();
+    until("it is listed", || {
+        exchange
+            .rejected()
+            .certificates
+            .iter()
+            .any(|c| c.file == "scada.der")
+    })
+    .await;
+    let listed = exchange.rejected().certificates;
+    let request = Request::Approve {
+        file: "scada.der".to_owned(),
+        thumbprint: listed[0].thumbprint.clone(),
+    };
+    let reply = exchange.request(&request, LIMIT).await.unwrap().unwrap();
+    assert_eq!(reply.outcome, Outcome::Applied, "{}", setup.log());
+    assert!(pki.join("trusted/scada.der").is_file());
+    assert!(exchange.rejected().certificates.is_empty());
+}
+
 fn point(name: &str) -> ObjectName {
     ObjectName::domain(DOMAIN, name)
 }
@@ -244,6 +271,7 @@ async fn only_what_changed_is_set_up_anew() {
     let _gateway = start(&setup);
     let url = format!("opc.tcp://127.0.0.1:{}/", setup.opcua.port());
     let (_client, session) = common::session(&setup.folder, &url, &operator).await;
+    trusted_on_request(&setup).await;
     let (told, mut south_told) = mpsc::unbounded_channel();
     subscribe(&session, &[("south", "b")], told).await;
     assert_eq!(next(&mut south_told, "b").await, 1);

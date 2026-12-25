@@ -45,6 +45,44 @@ button {
   font: inherit;
   padding: 0.3rem 0.5rem;
 }
+table {
+  border-collapse: collapse;
+}
+th,
+td {
+  text-align: left;
+  padding: 0.3rem 1rem 0.3rem 0;
+  border-bottom: 1px solid var(--line);
+}
+.settings {
+  max-width: 34rem;
+}
+.settings .all {
+  border: 0;
+  padding: 0;
+}
+.settings fieldset fieldset,
+.settings details {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  margin: 0.75rem 0;
+  padding: 0.25rem 0.75rem;
+}
+.settings input,
+.settings textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+}
+.draft {
+  display: flex;
+  gap: 1rem;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0 0.75rem;
+}
 .login {
   max-width: 20rem;
 }

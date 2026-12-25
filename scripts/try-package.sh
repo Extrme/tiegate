@@ -116,6 +116,17 @@ grep 'The gateway runs' /tmp/overview
 csrf=$(sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' /tmp/overview | head -n 1)
 ui -H "Origin: $site" --data-urlencode "csrf=$csrf" "$site/reload" | grep 'Nothing differs'
 
+# A change saved on a page reaches the file behind its link, and the gateway.
+ui "$site/partners/0" > /tmp/partner
+version=$(sed -n 's/.*name="version" value="\([^"]*\)".*/\1/p' /tmp/partner | head -n 1)
+ui -H "Origin: $site" --data-urlencode "csrf=$csrf" --data-urlencode "version=$version" \
+    --data-urlencode f.bilateral_table_id=TABLE_2 "$site/partners/0"
+ui -H "Origin: $site" --data-urlencode "csrf=$csrf" "$site/draft/write"
+grep TABLE_2 ui/gateway.toml
+[ "$(stat -c '%U:%G %a' ui/gateway.toml)" = 'tiegate-ui:tiegate-config 640' ]
+[ -L gateway.toml ]
+ui -H "Origin: $site" --data-urlencode "csrf=$csrf" "$site/reload" | grep 'Taken over'
+
 # It reads no private key of the gateway, and the gateway still reads its files.
 if runuser -u tiegate-ui -- cat broker-client.key > /dev/null; then
     exit 1
@@ -141,7 +152,7 @@ running
 systemd-analyze security --no-pager --threshold=11 tiegate.service
 
 # A configuration that cannot be started is not tried again and again.
-sed -i --follow-symlinks 's/TABLE_1//' gateway.toml
+sed -i --follow-symlinks 's/TABLE_2//' gateway.toml
 systemctl restart tiegate || true
 sleep 8
 [ "$(systemctl show -p ExecMainStatus --value tiegate)" = 78 ]

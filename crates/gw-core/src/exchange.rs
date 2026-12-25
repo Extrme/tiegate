@@ -27,6 +27,7 @@ const SILENT: Duration = Duration::from_secs(10);
 /// Nothing longer is read.
 const LARGEST: u64 = 32 * 1024 * 1024;
 
+const REJECTED: &str = "rejected.json";
 const RUNNING: &str = "running.json";
 const ALIVE: &str = "alive.json";
 
@@ -40,6 +41,30 @@ pub enum Request {
     /// Say what is wrong with these texts, as a reload would, and change
     /// nothing.
     Check { files: Files },
+    /// Trust the certificate of an OPC UA client that was refused: the file
+    /// `file` of the rejected ones, if its thumbprint is still `thumbprint`.
+    Approve { file: String, thumbprint: String },
+}
+
+/// The certificate of an OPC UA client that the server has refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejected {
+    /// The name of its file in the folder of the rejected ones.
+    pub file: String,
+    /// Who it says it is; anybody can write anything there.
+    pub subject: String,
+    /// The SHA-1 of the certificate in hex, as OPC UA names it.
+    pub thumbprint: String,
+}
+
+/// The refused client certificates.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedList {
+    /// The newest first.
+    pub certificates: Vec<Rejected>,
+    /// The server keeps no more: a new client's certificate is not kept until
+    /// some are removed.
+    pub full: bool,
 }
 
 /// The texts of the two files of a configuration.
@@ -125,6 +150,27 @@ pub fn replace(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
         let _ = fs::remove_file(&new);
     }
     written
+}
+
+/// Like [`replace`], for a file that somebody has set up: what a link at `path`
+/// points to is replaced, there or not, and the new file keeps the mode of the
+/// old one. Its group is that of its folder, where the folder passes it on.
+pub fn replace_followed(path: &Path, content: &[u8]) -> io::Result<()> {
+    let mut path = path.to_owned();
+    // No more links than the system follows.
+    for _ in 0..40 {
+        let Ok(to) = fs::read_link(&path) else {
+            break;
+        };
+        path = path.parent().unwrap_or(Path::new("")).join(to);
+    }
+    #[cfg(unix)]
+    let mode = fs::metadata(&path).map_or(0o640, |found| {
+        std::os::unix::fs::MetadataExt::mode(&found) & 0o777
+    });
+    #[cfg(not(unix))]
+    let mode = 0o640;
+    replace(&path, content, mode)
 }
 
 fn write_new(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
@@ -295,6 +341,15 @@ impl Exchange {
         self.get(RUNNING)
     }
 
+    /// Says which client certificates the OPC UA server has refused.
+    pub fn set_rejected(&self, rejected: &RejectedList) -> io::Result<()> {
+        self.put(REJECTED, rejected)
+    }
+
+    pub fn rejected(&self) -> RejectedList {
+        self.get(REJECTED).unwrap_or_default()
+    }
+
     /// Says that the gateway is there.
     pub fn beat(&self) -> io::Result<()> {
         let at = since_1970(SystemTime::now()).as_secs();
@@ -378,5 +433,29 @@ mod tests {
         exchange.leave();
         assert!(!exchange.alive());
         fs::remove_dir_all(exchange.folder()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_is_replaced_where_it_is() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let folder = exchange("linked").folder().to_owned();
+        fs::create_dir(folder.join("ui")).unwrap();
+        let link = folder.join("gateway.toml");
+        symlink("ui/gateway.toml", &link).unwrap();
+        // Not there yet, and then with a mode of its own.
+        replace_followed(&link, b"one").unwrap();
+        let file = folder.join("ui/gateway.toml");
+        assert_eq!(fs::read(&file).unwrap(), b"one");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        replace_followed(&link, b"two").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"two");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        fs::remove_dir_all(&folder).unwrap();
     }
 }

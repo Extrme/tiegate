@@ -723,4 +723,5 @@ service restarts.
 **OPC UA clients** lists the certificates the server has refused. Compare the
 thumbprint with the one the client's operator reads out, then "Trust": the gateway
 moves the certificate into `pki/trusted`, and the client can connect without a
-restart.
+restart. Where the folder of the refused ones is full (200 files), the page says
+so: empty `pki/rejected` and have the client connect again.

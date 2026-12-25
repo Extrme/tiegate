@@ -4,7 +4,7 @@
 use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use gw_core::exchange::Rejected;
+use gw_core::exchange::RejectedList;
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::edit::{self, PREFIX};
@@ -75,7 +75,7 @@ fn control(out: &mut String, field: &Field, value: &str, name: &str) {
         Kind::Choice(options) => choice(out, &name, value, field.default, options),
         // The first newline of a textarea is not part of it.
         Kind::List | Kind::Text | Kind::Number
-            if field.kind == Kind::List || value.contains('\n') =>
+            if field.kind == Kind::List || value.contains(['\n', '\r']) =>
         {
             let value = escape(value);
             let _ = write!(
@@ -226,21 +226,30 @@ pub fn outputs(document: &DocumentMut, version: &str, viewer: &Viewer) -> String
 }
 
 /// The client certificates the OPC UA server has refused.
-pub fn clients(rejected: &[Rejected], alive: bool, viewer: &Viewer) -> String {
+pub fn clients(rejected: &RejectedList, alive: bool, viewer: &Viewer) -> String {
     if !alive {
         return "<p class=\"error\">The gateway does not run: what it has refused is not \
                 known.</p>\n"
             .to_owned();
     }
-    if rejected.is_empty() {
-        return "<p>No client certificate has been refused.</p>\n".to_owned();
+    let mut out = String::new();
+    if rejected.full {
+        out.push_str(
+            "<p class=\"warning\">The server keeps no more refused certificates: that of a new \
+             client does not appear here until <code>rejected</code> in the folder of the \
+             server's certificates has been emptied.</p>\n",
+        );
     }
-    let mut out = String::from(
+    if rejected.certificates.is_empty() {
+        out.push_str("<p>No client certificate has been refused.</p>\n");
+        return out;
+    }
+    out.push_str(
         "<p>Before you trust one, check its thumbprint with whoever runs the client: \
          anybody can write any name into a certificate.</p>\n\
          <table>\n<tr><th>Says it is</th><th>Thumbprint (SHA-1)</th><th></th></tr>\n",
     );
-    for each in rejected {
+    for each in &rejected.certificates {
         let button = match viewer.edits() {
             true => format!(
                 "<form method=\"post\" action=\"/clients/approve\">{}\

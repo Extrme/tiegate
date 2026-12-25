@@ -57,6 +57,16 @@ pub struct Rejected {
     pub thumbprint: String,
 }
 
+/// The refused client certificates.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedList {
+    /// The newest first.
+    pub certificates: Vec<Rejected>,
+    /// The server keeps no more: a new client's certificate is not kept until
+    /// some are removed.
+    pub full: bool,
+}
+
 /// The texts of the two files of a configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Files {
@@ -332,11 +342,11 @@ impl Exchange {
     }
 
     /// Says which client certificates the OPC UA server has refused.
-    pub fn set_rejected(&self, rejected: &[Rejected]) -> io::Result<()> {
-        self.put(REJECTED, &rejected)
+    pub fn set_rejected(&self, rejected: &RejectedList) -> io::Result<()> {
+        self.put(REJECTED, rejected)
     }
 
-    pub fn rejected(&self) -> Vec<Rejected> {
+    pub fn rejected(&self) -> RejectedList {
         self.get(REJECTED).unwrap_or_default()
     }
 

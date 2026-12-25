@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gw_core::config::{self, Plan, Problem};
-use gw_core::exchange::{BEAT, Exchange, Files, Id, Outcome, Rejected, Reply, Request};
+use gw_core::exchange::{BEAT, Exchange, Files, Id, Outcome, RejectedList, Reply, Request};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval};
@@ -54,7 +54,7 @@ pub(crate) struct Desk {
     stopping: watch::Receiver<bool>,
     /// The refused client certificates as last written to the folder, and when
     /// they were last looked at.
-    rejected: Option<Vec<Rejected>>,
+    rejected: Option<RejectedList>,
     looked: Option<Instant>,
 }
 
@@ -105,7 +105,7 @@ impl Desk {
     fn list_rejected(&mut self, gateway: &Gateway) {
         self.looked = Some(Instant::now());
         let opcua = gateway.config().opcua.as_ref();
-        let found = opcua.map_or_else(Vec::new, |opcua| clients::rejected(&opcua.pki));
+        let found = opcua.map_or_else(RejectedList::default, |opcua| clients::rejected(&opcua.pki));
         if self.rejected.as_ref() != Some(&found) && self.exchange.set_rejected(&found).is_ok() {
             self.rejected = Some(found);
         }

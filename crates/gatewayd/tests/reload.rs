@@ -149,10 +149,14 @@ async fn trusted_on_request(setup: &Setup) {
     let pki = setup.folder.join("server");
     std::fs::write(pki.join("rejected/scada.der"), made.cert.der()).unwrap();
     until("it is listed", || {
-        exchange.rejected().iter().any(|c| c.file == "scada.der")
+        exchange
+            .rejected()
+            .certificates
+            .iter()
+            .any(|c| c.file == "scada.der")
     })
     .await;
-    let listed = exchange.rejected();
+    let listed = exchange.rejected().certificates;
     let request = Request::Approve {
         file: "scada.der".to_owned(),
         thumbprint: listed[0].thumbprint.clone(),
@@ -160,7 +164,7 @@ async fn trusted_on_request(setup: &Setup) {
     let reply = exchange.request(&request, LIMIT).await.unwrap().unwrap();
     assert_eq!(reply.outcome, Outcome::Applied, "{}", setup.log());
     assert!(pki.join("trusted/scada.der").is_file());
-    assert!(exchange.rejected().is_empty());
+    assert!(exchange.rejected().certificates.is_empty());
 }
 
 fn point(name: &str) -> ObjectName {

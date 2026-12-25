@@ -456,7 +456,7 @@ fn current(app: &App, user: &SignedIn) -> Result<(Files, String), String> {
     let draft = app.drafts.get(&user.name);
     Ok(match draft.filter(|_| user.role == Role::Editor) {
         Some(draft) => {
-            let note = screens::draft_note(disk != draft.base, &user.viewer());
+            let note = screens::draft_note(draft.stale(&disk), &user.viewer());
             (draft.files, note)
         }
         None => (disk, String::new()),
@@ -500,19 +500,22 @@ fn change(
         Ok(disk) => disk,
         Err(error) => return not_done(user, StatusCode::INTERNAL_SERVER_ERROR, &[error]),
     };
-    let draft = app.drafts.get(&user.name);
-    let files = draft.map_or_else(|| disk.clone(), |draft| draft.files);
-    if shown_at.is_some() && fields.get("version") != Some(&screens::version(&files.config)) {
-        let why = "The page was out of date. Go back, reload it and try again.";
-        return not_done(user, StatusCode::CONFLICT, &[why.to_owned()]);
-    }
-    match edit(&files.config) {
-        Ok((config, on)) => {
-            let files = Files { config, ..files };
-            app.drafts.change(&user.name, disk, files);
-            redirect(&on)
+    let changed = app.drafts.update(&user.name, disk, |files| {
+        if shown_at.is_some() && fields.get("version") != Some(&screens::version(&files.config)) {
+            let why = "The page was out of date. Go back, reload it and try again.";
+            return Err((StatusCode::CONFLICT, vec![why.to_owned()]));
         }
-        Err(complaints) => not_done(user, StatusCode::UNPROCESSABLE_ENTITY, &complaints),
+        let (config, on) =
+            edit(&files.config).map_err(|why| (StatusCode::UNPROCESSABLE_ENTITY, why))?;
+        let files = Files {
+            config,
+            points: files.points.clone(),
+        };
+        Ok((files, on))
+    });
+    match changed {
+        Ok(on) => redirect(&on),
+        Err((status, complaints)) => not_done(user, status, &complaints),
     }
 }
 
@@ -637,7 +640,7 @@ fn overview(app: &App, user: &SignedIn) -> Answer {
     if viewer.edits()
         && let Some(draft) = app.drafts.get(&user.name)
     {
-        let stale = draft::on_disk(&app.settings.config).is_ok_and(|disk| disk != draft.base);
+        let stale = draft::on_disk(&app.settings.config).is_ok_and(|disk| draft.stale(&disk));
         content.push_str(&screens::draft_note(stale, &viewer));
     }
     match config::read_texts(&app.settings.config) {

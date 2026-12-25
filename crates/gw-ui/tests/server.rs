@@ -544,15 +544,19 @@ async fn a_refused_client_is_trusted_through_the_gateway() {
     let exchange = Exchange::new(ui.folder.join("exchange"));
     let gateway = gateway(&ui.folder);
     exchange
-        .set_rejected(&[gw_core::exchange::Rejected {
-            file: "scada [00ff].der".to_owned(),
-            subject: "CN=<scada>".to_owned(),
-            thumbprint: "00ff".to_owned(),
-        }])
+        .set_rejected(&gw_core::exchange::RejectedList {
+            full: true,
+            certificates: vec![gw_core::exchange::Rejected {
+                file: "scada [00ff].der".to_owned(),
+                subject: "CN=<scada>".to_owned(),
+                thumbprint: "00ff".to_owned(),
+            }],
+        })
         .unwrap();
     let (cookie, _) = ui.sign_in("emil").await;
     let page = ui.get("/clients", Some(&cookie)).await;
     assert!(page.body.contains("CN=&lt;scada&gt;"), "{}", page.body);
+    assert!(page.body.contains("keeps no more"), "{}", page.body);
     let trusted = ui.save(&cookie, "/clients", "/clients/approve", &[]).await;
     assert_eq!(trusted.status, 303, "{}", trusted.body);
     assert_eq!(gateway.await.unwrap(), 1);

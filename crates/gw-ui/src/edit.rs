@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, RawString, Table, TableLike, Value};
 
 use crate::schema::{Field, Group, Kind};
 
@@ -18,13 +18,50 @@ pub fn parse(text: &str) -> Result<DocumentMut, String> {
     })
 }
 
-/// The file as changed, with the ends of lines it had.
+/// How far ahead a line is looked for in what the file held.
+const AHEAD: usize = 50;
+
+/// The file as changed, with the ends of lines it had. Where it had both kinds,
+/// a line that is as it was keeps its own.
 pub fn written(document: &DocumentMut, before: &str) -> String {
-    let text = document.to_string();
-    match before.contains("\r\n") {
-        true => text.replace("\r\n", "\n").replace('\n', "\r\n"),
-        false => text,
+    let text = document.to_string().replace("\r\n", "\n");
+    let windows = before.matches("\r\n").count();
+    let lines = before.matches('\n').count();
+    if windows == 0 {
+        return text;
     }
+    if windows == lines {
+        return text.replace('\n', "\r\n");
+    }
+    let old: Vec<&str> = before.split_inclusive('\n').collect();
+    let usual = if windows * 2 > lines { "\r\n" } else { "\n" };
+    let end_of = |line: &str| {
+        if line.ends_with("\r\n") { "\r\n" } else { "\n" }
+    };
+    let mut at = 0;
+    let lines = text.split_inclusive('\n').map(|line| {
+        let Some(content) = line.strip_suffix('\n') else {
+            return line.to_owned();
+        };
+        let ahead = || old[at..].iter().take(AHEAD);
+        // The line as it was, or else the one that set the same.
+        let setting = content.split_once('=').map(|(key, _)| key);
+        let found = ahead()
+            .position(|old| old.trim_end_matches(['\r', '\n']) == content)
+            .or_else(|| {
+                let setting = setting?;
+                ahead().position(|old| old.split_once('=').is_some_and(|(key, _)| key == setting))
+            });
+        let end = match found {
+            Some(found) => {
+                at += found + 1;
+                end_of(old[at - 1])
+            }
+            None => usual,
+        };
+        format!("{content}{end}")
+    });
+    lines.collect()
 }
 
 fn item<'a>(table: &'a dyn TableLike, key: &str) -> Option<&'a Item> {
@@ -81,10 +118,94 @@ fn value(field: &Field, typed: &str) -> Result<Value, String> {
     }
 }
 
+fn text_of(raw: Option<&RawString>) -> &str {
+    raw.and_then(RawString::as_str).unwrap_or_default()
+}
+
+/// The comment lines in `raw`, each with the end of its line.
+fn comments(raw: Option<&RawString>) -> String {
+    let lines = text_of(raw).lines().map(str::trim);
+    let comments = lines.filter(|line| line.starts_with('#'));
+    comments.map(|line| format!("{line}\n")).collect()
+}
+
+/// The array `old` with the entries `lines`: an entry that stays keeps what is
+/// around it, and no comment is lost.
+fn list(old: &Array, lines: &[&str]) -> Array {
+    // What is above each entry that stays; of one that goes, the comments
+    // move on to the next.
+    let mut left = String::new();
+    let mut kept: Vec<(&str, Value)> = Vec::new();
+    for value in old {
+        let text = value.as_str().unwrap_or_default();
+        let prefix = text_of(value.decor().prefix());
+        if !lines.contains(&text) {
+            left.push_str(&comments(value.decor().prefix()));
+            left.push_str(&comments(value.decor().suffix()));
+            continue;
+        }
+        let mut value = value.clone();
+        if !left.is_empty() {
+            let prefix = format!("\n{left}{}", prefix.trim_start_matches(['\r', '\n']));
+            value.decor_mut().set_prefix(prefix);
+            left.clear();
+        }
+        kept.push((text, value));
+    }
+    let mut new = old.clone();
+    new.clear();
+    let mut trailing = text_of(Some(old.trailing())).to_owned();
+    // A comment behind the last entry stands before the bracket, or with the
+    // entry where no comma follows it.
+    if let Some(last) = old.iter().last() {
+        let behind = comments(last.decor().suffix());
+        if !behind.is_empty() && lines.contains(&last.as_str().unwrap_or_default()) {
+            trailing = format!(" {behind}{}", trailing.trim_start_matches(['\r', '\n']));
+            if let Some((_, value)) = kept.last_mut() {
+                value.decor_mut().set_suffix("");
+            }
+        }
+    }
+    trailing.push_str(&left);
+    // Written one entry a line, a new one gets a line of its own.
+    let first = old
+        .iter()
+        .next()
+        .map(|value| text_of(value.decor().prefix()));
+    let indent = first.filter(|prefix| prefix.contains('\n'));
+    let indent = indent.map(|prefix| prefix.rsplit('\n').next().unwrap_or_default());
+    for line in lines {
+        let at = kept.iter().position(|(text, _)| text == line);
+        if let Some(at) = at {
+            new.push_formatted(kept.remove(at).1);
+            continue;
+        }
+        let mut value = Value::from(*line);
+        let prefix = match indent {
+            // Comments at the end stay with the entry they are behind.
+            Some(indent) if trailing.contains('#') => {
+                let behind = std::mem::replace(&mut trailing, "\n".to_owned());
+                format!("{}\n{indent}", behind.trim_end())
+            }
+            Some(indent) => format!("\n{indent}"),
+            None if new.is_empty() => String::new(),
+            None => " ".to_owned(),
+        };
+        value.decor_mut().set_prefix(prefix);
+        new.push_formatted(value);
+    }
+    new.set_trailing(trailing);
+    new
+}
+
 /// Puts `new` at `key`, keeping what surrounds the old value, a comment among
 /// it.
 fn put(table: &mut dyn TableLike, key: &str, mut new: Value) {
     if let Some(old) = table.get_mut(key).and_then(Item::as_value_mut) {
+        if let (Value::Array(old), Value::Array(new)) = (&*old, &mut new) {
+            let lines: Vec<_> = new.iter().filter_map(Value::as_str).collect();
+            *new = list(old, &lines);
+        }
         *new.decor_mut() = old.decor().clone();
         *old = new;
         return;
@@ -92,12 +213,60 @@ fn put(table: &mut dyn TableLike, key: &str, mut new: Value) {
     table.insert(key, Item::Value(new));
 }
 
+/// Removes `key`. The comments above and behind it move above the next
+/// setting of `table`; if none follows, they are given back.
+fn take(table: &mut dyn TableLike, key: &str) -> Option<String> {
+    let (name, item) = table.get_key_value_mut(key)?;
+    let mut kept = comments(name.leaf_decor().prefix());
+    if let Some(value) = item.as_value() {
+        kept.push_str(&comments(value.decor().suffix()));
+    }
+    let after = table.iter().skip_while(|(name, _)| *name != key).skip(1);
+    let next = after
+        .filter(|(_, item)| item.is_value())
+        .map(|(name, _)| name);
+    let next = next.map(str::to_owned).next();
+    table.remove(key);
+    if let Some(mut name) = next.and_then(|next| table.key_mut(&next))
+        && !kept.is_empty()
+    {
+        let decor = name.leaf_decor_mut();
+        let prefix = format!("{kept}{}", text_of(decor.prefix()));
+        decor.set_prefix(prefix);
+        kept.clear();
+    }
+    Some(kept)
+}
+
+/// Puts `comments` above the header of `table`.
+fn above(table: &mut Table, comments: &str) {
+    if comments.is_empty() {
+        return;
+    }
+    let prefix = text_of(table.decor().prefix());
+    let prefix = match prefix.is_empty() {
+        true => format!("\n{comments}"),
+        false => format!("{prefix}{comments}"),
+    };
+    table.decor_mut().set_prefix(prefix);
+}
+
 /// Sets one field of `table` to what was typed. `false` if it is as it was.
-fn set(table: &mut dyn TableLike, field: &Field, typed: &str) -> Result<bool, String> {
-    let typed = typed.replace("\r\n", "\n");
-    if typed == shown(table, field.key) {
+/// Comments of a removed setting that found no other place are added to
+/// `left`.
+fn set(
+    table: &mut dyn TableLike,
+    field: &Field,
+    typed: &str,
+    left: &mut String,
+) -> Result<bool, String> {
+    let ends = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+    let held = shown(table, field.key);
+    // A browser drops the ends of lines from a field of one line.
+    if ends(typed) == ends(&held) || typed == held.replace(['\r', '\n'], "") {
         return Ok(false);
     }
+    let typed = typed.replace("\r\n", "\n");
     let typed = typed.trim();
     let (inner, key) = match field.key.split_once('.') {
         Some((inner, key)) => (Some(inner), key),
@@ -105,7 +274,9 @@ fn set(table: &mut dyn TableLike, field: &Field, typed: &str) -> Result<bool, St
     };
     let Some(inner) = inner else {
         if typed.is_empty() {
-            return Ok(table.remove(key).is_some());
+            let taken = take(table, key);
+            left.extend(taken.iter().map(String::as_str));
+            return Ok(taken.is_some());
         }
         put(table, key, value(field, typed)?);
         return Ok(true);
@@ -114,11 +285,24 @@ fn set(table: &mut dyn TableLike, field: &Field, typed: &str) -> Result<bool, St
         let Some(holding) = table.get_mut(inner).and_then(Item::as_table_like_mut) else {
             return Ok(false);
         };
-        let removed = holding.remove(key).is_some();
-        if removed && holding.is_empty() {
-            table.remove(inner);
+        let Some(kept) = take(holding, key) else {
+            return Ok(false);
+        };
+        let empty = holding.is_empty();
+        match table.get_mut(inner).and_then(Item::as_table_mut) {
+            // With nothing to say about it, an empty table goes.
+            Some(holding) => {
+                above(holding, &kept);
+                if empty && !text_of(holding.decor().prefix()).contains('#') {
+                    table.remove(inner);
+                }
+            }
+            None if empty => {
+                table.remove(inner);
+            }
+            None => left.push_str(&kept),
         }
-        return Ok(removed);
+        return Ok(true);
     }
     let new = value(field, typed)?;
     if !table.contains_key(inner) {
@@ -130,12 +314,67 @@ fn set(table: &mut dyn TableLike, field: &Field, typed: &str) -> Result<bool, St
     Ok(true)
 }
 
+/// Calls `visit` with every table of the file below `table`.
+fn each_table(table: &mut Table, visit: &mut dyn FnMut(&mut Table)) {
+    for (_, item) in table.iter_mut() {
+        match item {
+            Item::Table(table) => {
+                visit(table);
+                each_table(table, visit);
+            }
+            Item::ArrayOfTables(tables) => {
+                for table in tables.iter_mut() {
+                    visit(table);
+                    each_table(table, visit);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keeps `comments`, which were above the removed table that stood at
+/// `position`: above the table that follows, or else at the end of the file.
+fn keep_above(document: &mut DocumentMut, position: Option<isize>, comments: &str) {
+    if !comments.contains('#') {
+        return;
+    }
+    let mut next = None;
+    each_table(document.as_table_mut(), &mut |table| {
+        if let Some(at) = table.position()
+            && position.is_some_and(|position| at > position)
+        {
+            next = Some(next.map_or(at, |next: isize| next.min(at)));
+        }
+    });
+    let Some(next) = next else {
+        let trailing = text_of(Some(document.trailing()));
+        let trailing = format!("{comments}{trailing}");
+        document.set_trailing(trailing);
+        return;
+    };
+    each_table(document.as_table_mut(), &mut |table| {
+        if table.position() == Some(next) {
+            let prefix = format!("{comments}{}", text_of(table.decor().prefix()));
+            table.decor_mut().set_prefix(prefix);
+        }
+    });
+}
+
+/// The position of `table` and what is above its header.
+fn header(table: &Table) -> (Option<isize>, String) {
+    let prefix = text_of(table.decor().prefix());
+    (table.position(), prefix.to_owned())
+}
+
 /// Sets the fields of `groups` to what the form holds of them; a field the
-/// form does not hold stays. Every complaint is collected.
+/// form does not hold stays. Every complaint is collected. `left` gets the
+/// comments that belong above the table itself.
 fn apply(
     table: &mut dyn TableLike,
     groups: &[Group],
     form: &HashMap<String, String>,
+    left: &mut String,
 ) -> Result<bool, Vec<String>> {
     let mut changed = false;
     let mut complaints = Vec::new();
@@ -143,7 +382,7 @@ fn apply(
         let Some(typed) = form.get(&format!("{PREFIX}{}", field.key)) else {
             continue;
         };
-        match set(table, field, typed) {
+        match set(table, field, typed, left) {
             Ok(done) => changed |= done,
             Err(complaint) => complaints.push(complaint),
         }
@@ -178,7 +417,10 @@ pub fn partner(
         .and_then(Item::as_array_of_tables_mut)
         .and_then(|partners| partners.get_mut(index));
     let partner = partner.ok_or_else(|| vec!["there is no such partner".to_owned()])?;
-    match apply(partner, groups, form)? {
+    let mut left = String::new();
+    let changed = apply(partner, groups, form, &mut left)?;
+    above(partner, &left);
+    match changed {
         true => Ok(written(&document, text)),
         false => Ok(text.to_owned()),
     }
@@ -206,7 +448,9 @@ pub fn remove_partner(text: &str, index: usize) -> Result<String, String> {
         .and_then(Item::as_array_of_tables_mut)
         .filter(|partners| index < partners.len())
         .ok_or("there is no such partner")?;
+    let (position, above) = partners.get(index).map(header).unwrap_or_default();
     partners.remove(index);
+    keep_above(&mut document, position, &above);
     Ok(written(&document, text))
 }
 
@@ -220,11 +464,32 @@ pub fn output(
 ) -> Result<String, Vec<String>> {
     let mut document = parse(text).map_err(|error| vec![error])?;
     let wanted = form.get(&format!("{name}.present")).map(String::as_str) == Some("yes");
+    // The two outputs have keys of the same names.
+    let prefix = format!("{name}.{PREFIX}");
     if !wanted {
-        return Ok(match document.remove(name) {
-            Some(_) => written(&document, text),
-            None => text.to_owned(),
-        });
+        let filled = form
+            .iter()
+            .any(|(key, value)| key.starts_with(&prefix) && !value.trim().is_empty());
+        if filled && !document.contains_key(name) {
+            let why = "nothing was saved: it is filled in and off; switch it on";
+            return Err(vec![why.to_owned()]);
+        }
+        let Some(item) = document.get(name) else {
+            return Ok(text.to_owned());
+        };
+        match item.as_table().map(header) {
+            Some((position, above)) => {
+                document.remove(name);
+                keep_above(&mut document, position, &above);
+            }
+            None => {
+                let left = take(document.as_table_mut(), name).unwrap_or_default();
+                let trailing = text_of(Some(document.trailing()));
+                let trailing = format!("{left}{trailing}");
+                document.set_trailing(trailing);
+            }
+        }
+        return Ok(written(&document, text));
     }
     let new = !document.contains_key(name);
     if new {
@@ -232,8 +497,6 @@ pub fn output(
     }
     let table = document.get_mut(name).and_then(Item::as_table_like_mut);
     let table = table.ok_or_else(|| vec![format!("{name} is not a table in the file")])?;
-    // The two outputs have keys of the same names.
-    let prefix = format!("{name}.{PREFIX}");
     let form: HashMap<_, _> = form
         .iter()
         .filter_map(|(key, value)| {
@@ -241,7 +504,12 @@ pub fn output(
             Some((format!("{PREFIX}{key}"), value.clone()))
         })
         .collect();
-    match apply(table, groups, &form)? || new {
+    let mut left = String::new();
+    let changed = apply(table, groups, &form, &mut left)?;
+    if let Some(table) = document.get_mut(name).and_then(Item::as_table_mut) {
+        above(table, &left);
+    }
+    match changed || new {
         true => Ok(written(&document, text)),
         false => Ok(text.to_owned()),
     }
@@ -260,7 +528,7 @@ pub fn with_point_list(text: &str, name: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{MQTT, PARTNER};
+    use crate::schema::{MQTT, OPCUA, PARTNER};
 
     const FILE: &str = "\
 # The gateway of the test.
@@ -381,6 +649,85 @@ domain = \"SOUTH\"
         let gone = output(&text, "mqtt", MQTT, &form(&[])).unwrap();
         assert!(!gone.contains("[mqtt]"), "{gone}");
         assert_eq!(output(FILE, "mqtt", MQTT, &form(&[])).unwrap(), FILE);
+    }
+
+    fn users(text: &str, typed: &str) -> String {
+        let form = form(&[("opcua.present", "yes"), ("opcua.f.users", typed)]);
+        output(text, "opcua", OPCUA, &form).unwrap()
+    }
+
+    #[test]
+    fn comments_in_a_list_stay() {
+        let file = "[opcua]\nusers = [\n  \"alice.pem\", # Alice, control room\n  \
+                    # leaves in May\n  \"bob.pem\",  # night shift\n]\n";
+        assert_eq!(users(file, "alice.pem\r\nbob.pem"), file);
+        let added = users(file, "alice.pem\nbob.pem\ncarol.pem");
+        assert_eq!(
+            added,
+            file.replace("# night shift\n]", "# night shift\n  \"carol.pem\",\n]")
+        );
+        let removed = users(file, "bob.pem");
+        for comment in ["Alice, control room", "leaves in May", "night shift"] {
+            assert!(removed.contains(comment), "{removed}");
+        }
+        assert!(!removed.contains("alice.pem"), "{removed}");
+        parse(&removed).unwrap();
+        // Without a comma behind the last.
+        let file = "[opcua]\nusers = [\n  \"bob.pem\" # night shift\n]\n";
+        let added = users(file, "bob.pem\ncarol.pem");
+        assert!(added.contains("\"bob.pem\", # night shift\n"), "{added}");
+        parse(&added).unwrap();
+        let one = "[opcua]\nusers = [\"bob.pem\"]\n";
+        assert!(users(one, "bob.pem\ncarol.pem").contains("[\"bob.pem\", \"carol.pem\"]"));
+    }
+
+    #[test]
+    fn comments_above_what_is_removed_stay() {
+        let file = "# TieGate of site X\n\n[mqtt]\nhost = \"a\"\n\n[opcua]\nhost = \"b\"\n";
+        let gone = output(file, "mqtt", MQTT, &form(&[])).unwrap();
+        assert!(gone.starts_with("# TieGate of site X\n"), "{gone}");
+        assert!(!gone.contains("[mqtt]"), "{gone}");
+        let last = output(&gone, "opcua", OPCUA, &form(&[])).unwrap();
+        assert!(last.contains("# TieGate of site X"), "{last}");
+
+        let file = "# TieGate of site X\n[[partner]]\nname = \"north\"\n[[partner]]\n\
+                    name = \"south\"\n";
+        let gone = remove_partner(file, 0).unwrap();
+        assert!(gone.starts_with("# TieGate of site X\n"), "{gone}");
+
+        // A setting gives way to another, and the last of a table goes.
+        let file = "[[partner]]\nname = \"north\"\n# agreed with them on 3 May\n\
+                    connect = \"192.0.2.1:102\"  # fw rule 7\ndomain = \"D\"\n\
+                    [partner.limits]\n# asked for by them\nkeepalive_s = 30\n";
+        let mut changed = as_shown(file, 0);
+        changed.insert("f.connect".into(), "".into());
+        changed.insert("f.listen".into(), "0.0.0.0:102".into());
+        changed.insert("f.limits.keepalive_s".into(), "".into());
+        let saved = partner(file, 0, PARTNER, &changed).unwrap();
+        for comment in ["agreed with them", "fw rule 7", "asked for by them"] {
+            assert!(saved.contains(comment), "{saved}");
+        }
+        parse(&saved).unwrap();
+    }
+
+    #[test]
+    fn an_output_that_is_filled_in_but_off_is_not_taken_for_saved() {
+        let filled = form(&[("mqtt.present", "no"), ("mqtt.f.host", "broker.example")]);
+        let complaints = output(FILE, "mqtt", MQTT, &filled).unwrap_err();
+        assert!(complaints[0].contains("switch it on"), "{complaints:?}");
+    }
+
+    #[test]
+    fn odd_ends_of_lines_are_left_alone() {
+        let file = "[[partner]]\nname = \"a\\r\\nb\"\ndomain = \"c\\rd\"\n";
+        // As a browser sends a field of several lines, and one of one line.
+        let sent = form(&[("f.name", "a\r\nb"), ("f.domain", "cd")]);
+        assert_eq!(partner(file, 0, PARTNER, &sent).unwrap(), file);
+
+        let mixed = "# one\r\n# two\n[mqtt]\nhost = \"a\"\r\nport = 1\n";
+        let changed = form(&[("mqtt.present", "yes"), ("mqtt.f.host", "b")]);
+        let saved = output(mixed, "mqtt", MQTT, &changed).unwrap();
+        assert_eq!(saved, mixed.replace("\"a\"", "\"b\""));
     }
 
     #[test]

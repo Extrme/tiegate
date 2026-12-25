@@ -25,6 +25,16 @@ pub struct Draft {
     pub files: Files,
 }
 
+impl Draft {
+    /// Whether writing it would overwrite what somebody else has written since
+    /// it was begun: `disk` is what the files hold now. A list it does not
+    /// change is not written.
+    pub fn stale(&self, disk: &Files) -> bool {
+        let list_changed = self.files.points != self.base.points;
+        disk.config != self.base.config || (list_changed && disk.points != self.base.points)
+    }
+}
+
 #[derive(Default)]
 pub struct Drafts {
     open: Mutex<HashMap<String, Draft>>,
@@ -61,14 +71,23 @@ impl Drafts {
         lock(&self.open).get(user).cloned()
     }
 
-    /// Notes that `user` wants the files to be `files`; `disk` is what they
-    /// hold. A draft that asks for no change is none.
-    pub fn change(&self, user: &str, disk: Files, files: Files) {
+    /// Has `edit` make of the files as `user` has them what they are to be;
+    /// `disk` is what they hold. Read and noted in one step, so that of two
+    /// requests at once neither undoes the other. A draft that asks for no
+    /// change is none.
+    pub fn update<T, E>(
+        &self,
+        user: &str,
+        disk: Files,
+        edit: impl FnOnce(&Files) -> Result<(Files, T), E>,
+    ) -> Result<T, E> {
         let mut open = lock(&self.open);
+        let (files, more) = edit(open.get(user).map_or(&disk, |draft| &draft.files))?;
         let base = open.remove(user).map_or(disk, |draft| draft.base);
         if files != base {
             open.insert(user.to_owned(), Draft { base, files });
         }
+        Ok(more)
     }
 
     pub fn discard(&self, user: &str) {
@@ -82,7 +101,7 @@ impl Drafts {
         let draft = self.get(user).ok_or("there is nothing to write")?;
         let disk = on_disk(path)?;
         let list_changed = draft.files.points != draft.base.points;
-        if disk.config != draft.base.config || (list_changed && disk.points != draft.base.points) {
+        if draft.stale(&disk) {
             return Err(
                 "the files were changed since you began; discard your changes and make them again"
                     .to_owned(),
@@ -105,7 +124,16 @@ impl Drafts {
         if config != disk.config {
             replace(path, &config)?;
         }
-        self.discard(user);
+        // What was saved while this was written stays, on top of what is in
+        // the files now.
+        let now = on_disk(path)?;
+        let mut open = lock(&self.open);
+        match open.get_mut(user) {
+            Some(open) if open.files != draft.files => open.base = now,
+            _ => {
+                open.remove(user);
+            }
+        }
         Ok(())
     }
 }
@@ -113,6 +141,30 @@ impl Drafts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn change(drafts: &Drafts, disk: Files, files: Files) {
+        let changed = drafts.update("anna", disk, |_| Ok::<_, ()>((files, ())));
+        changed.unwrap();
+    }
+
+    #[test]
+    fn a_change_of_the_list_by_hand_does_not_block_what_does_not_touch_it() {
+        let file = |config: &str, points: &str| Files {
+            config: config.to_owned(),
+            points: points.to_owned(),
+        };
+        let draft = Draft {
+            base: file("a", "1"),
+            files: file("b", "1"),
+        };
+        assert!(!draft.stale(&file("a", "2")));
+        assert!(draft.stale(&file("c", "1")));
+        let draft = Draft {
+            base: file("a", "1"),
+            files: file("a", "3"),
+        };
+        assert!(draft.stale(&file("a", "2")));
+    }
 
     #[test]
     fn a_draft_is_written_unless_the_files_were_changed_since() {
@@ -129,7 +181,7 @@ mod tests {
             config: "[[partner]]\nname = \"north\"\n".to_owned(),
             points: disk.points.clone(),
         };
-        drafts.change("anna", disk, files);
+        change(&drafts, disk, files);
         drafts.write("anna", &path).unwrap();
         let written = on_disk(&path).unwrap();
         assert!(written.config.starts_with("points = \"points.csv\"\n"));
@@ -139,14 +191,14 @@ mod tests {
         // Somebody else writes in between.
         let mut files = written.clone();
         files.config.push_str("domain = \"NORTH\"\n");
-        drafts.change("anna", written.clone(), files.clone());
+        change(&drafts, written.clone(), files.clone());
         std::fs::write(&path, "# by hand\n").unwrap();
         let refused = drafts.write("anna", &path).unwrap_err();
         assert!(refused.contains("changed since"), "{refused}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# by hand\n");
 
         // Back to what it was begun with, there is no draft.
-        drafts.change("anna", on_disk(&path).unwrap(), written);
+        change(&drafts, on_disk(&path).unwrap(), written);
         assert!(drafts.get("anna").is_none());
         std::fs::remove_dir_all(&folder).unwrap();
     }

@@ -205,12 +205,13 @@ fn wrong(path: &Path, config: &str, points: &str) -> Vec<(Option<Key>, String)> 
         return Vec::new();
     };
     let list = List::parse(points).ok();
+    let lines = list::row_lines(points);
     let of_list = problems.into_iter().filter(|problem| problem.file != path);
     of_list
         .map(|problem| {
-            // The header is line 1.
-            let row = problem.line.and_then(|line| line.checked_sub(2));
-            let row = row.and_then(|row| usize::try_from(row).ok());
+            let row = problem
+                .line
+                .and_then(|line| lines.binary_search(&line).ok());
             let list = list.as_ref();
             let key = row.and_then(|row| list.filter(|l| row < l.len()).map(|l| l.key(row)));
             // Which other line it is about moves with every change.

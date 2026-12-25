@@ -10,6 +10,29 @@ pub const REQUIRED: [&str; 4] = ["partner", "domain", "name", "type"];
 pub const MAPPING: [&str; 4] = ["opcua", "mqtt", "opcua_name", "mqtt_topic"];
 pub const TYPES: [&str; 3] = ["real", "discrete", "state"];
 
+/// The line of `text` each row begins on, the header being the first: where
+/// problems of the list are told. Blank lines count.
+pub fn row_lines(text: &str) -> Vec<u64> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes();
+    let mut reader = csv::ReaderBuilder::new()
+        .trim(csv::Trim::All)
+        .from_reader(text);
+    let (mut from, mut line) = (0, 1);
+    let starts = reader.records().filter_map(|record| {
+        let byte = record.ok()?.position()?.byte();
+        // What the reader found begins after the ends of lines it skips.
+        let mut start = usize::try_from(byte).ok()?;
+        while matches!(text.get(start), Some(b'\r' | b'\n')) {
+            start += 1;
+        }
+        let more = text.get(from..start)?;
+        line += more.iter().filter(|&&byte| byte == b'\n').count() as u64;
+        from = start;
+        Some(line)
+    });
+    starts.collect()
+}
+
 /// A point as the partner knows it: partner, domain and name.
 pub type Key = (String, String, String);
 
@@ -380,6 +403,13 @@ north,D,voltage,real,
 north,D,current,real,no
 south,,breaker,state,
 ";
+
+    #[test]
+    fn rows_are_found_by_their_line() {
+        let text =
+            "partner,domain,name,type\r\n\r\nn,D,a,real\r\n\n\nn,D,\"b\nc\",real\nn,D,d,real\n";
+        assert_eq!(row_lines(text), [3, 6, 8]);
+    }
 
     #[test]
     fn a_list_is_read_and_written_as_it_was() {

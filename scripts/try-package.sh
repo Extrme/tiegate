@@ -82,10 +82,14 @@ if journalctl -u tiegate --no-pager | grep -iE 'read-only file system|permission
 fi
 
 # The configuration UI, set up as the manual says: a service of its own.
-chgrp tiegate-config /etc/tiegate
-chmod 1770 /etc/tiegate
-chown tiegate-ui:tiegate-config gateway.toml points.csv
-chmod 640 gateway.toml points.csv
+chgrp tiegate-config .
+install -d -o root -g tiegate-config -m 2770 ui
+mv gateway.toml points.csv ui/
+ln -s ui/gateway.toml ui/points.csv .
+chgrp tiegate-config ui/gateway.toml ui/points.csv
+chmod 640 ui/gateway.toml ui/points.csv
+# Root still writes them in place, as an editor does.
+: >> gateway.toml
 cp /usr/share/tiegate/ui.example.toml /etc/tiegate-ui/ui.toml
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
     -subj /CN=localhost -addext 'subjectAltName=IP:127.0.0.1' \
@@ -137,7 +141,7 @@ running
 systemd-analyze security --no-pager --threshold=11 tiegate.service
 
 # A configuration that cannot be started is not tried again and again.
-sed -i 's/TABLE_1//' gateway.toml
+sed -i --follow-symlinks 's/TABLE_1//' gateway.toml
 systemctl restart tiegate || true
 sleep 8
 [ "$(systemctl show -p ExecMainStatus --value tiegate)" = 78 ]

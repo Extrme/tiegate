@@ -5,9 +5,10 @@
 //! website or from a viewer. A new page or action is behind them without
 //! doing anything for it.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use gw_core::config;
@@ -31,14 +32,16 @@ use tracing::{info, warn};
 
 use crate::form;
 use crate::pages::{self, Viewer};
-use crate::sessions::{Sessions, Throttle};
+use crate::sessions::{Sessions, Throttle, caller};
 use crate::settings::Settings;
 use crate::users::{self, Role, Users};
 
 /// The `__Host-` prefix has the browser keep it to this host, over HTTPS.
 const COOKIE: &str = "__Host-tiegate";
-/// How many connections are served at once.
+/// How many connections are served at once, and how many of them to one
+/// address: one that holds its connections open does not keep the others out.
 const CALLERS: usize = 64;
+const PER_CALLER: usize = 16;
 /// How many passwords are looked at at once: each takes memory and time.
 const VERIFYING: usize = 2;
 /// The most a request may hold.
@@ -94,13 +97,56 @@ impl App {
     }
 }
 
+/// How many connections each caller has.
+#[derive(Clone, Default)]
+struct Callers(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+/// One of the connections of a caller, until dropped.
+struct Share {
+    callers: Callers,
+    caller: IpAddr,
+}
+
+impl Callers {
+    /// `None` if `caller` has as many as one may.
+    fn enter(&self, caller: IpAddr) -> Option<Share> {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = held.entry(caller).or_default();
+        if *number >= PER_CALLER {
+            return None;
+        }
+        *number += 1;
+        Some(Share {
+            callers: self.clone(),
+            caller,
+        })
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let held = self.callers.0.lock();
+        let mut held = held.unwrap_or_else(PoisonError::into_inner);
+        if let Some(number) = held.get_mut(&self.caller) {
+            *number -= 1;
+            if *number == 0 {
+                held.remove(&self.caller);
+            }
+        }
+    }
+}
+
 /// Serves whoever connects, until dropped.
 pub async fn serve(listener: TcpListener, acceptor: TlsAcceptor, app: Arc<App>) {
     let room = Arc::new(Semaphore::new(CALLERS));
+    let callers = Callers::default();
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             // Out of file handles, say: not to be tried without a pause.
             sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let Some(share) = callers.enter(caller(peer.ip())) else {
             continue;
         };
         let Ok(place) = Arc::clone(&room).try_acquire_owned() else {
@@ -108,7 +154,7 @@ pub async fn serve(listener: TcpListener, acceptor: TlsAcceptor, app: Arc<App>) 
         };
         let (acceptor, app) = (acceptor.clone(), Arc::clone(&app));
         tokio::spawn(async move {
-            let _place = place;
+            let _held = (place, share);
             // Plain HTTP and whatever else is no TLS ends here.
             let Ok(Ok(stream)) = timeout(HANDSHAKE, acceptor.accept(stream)).await else {
                 return;
@@ -121,6 +167,8 @@ pub async fn serve(listener: TcpListener, acceptor: TlsAcceptor, app: Arc<App>) 
                 .timer(TokioTimer::new())
                 .header_read_timeout(HANDSHAKE)
                 .max_buf_size(64 * 1024)
+                // One request for each connection, so that none is held open.
+                .keep_alive(false)
                 .serve_connection(TokioIo::new(stream), service);
             // What goes wrong with a caller is the caller's concern.
             let _ = timeout(CONNECTION, connection).await;
@@ -161,7 +209,6 @@ fn guarded(mut answer: Answer) -> Answer {
         (header::X_FRAME_OPTIONS, "DENY"),
         (header::REFERRER_POLICY, "same-origin"),
         (header::CACHE_CONTROL, "no-store"),
-        (header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
     }
@@ -379,6 +426,15 @@ async fn sign_in(app: &App, peer: IpAddr, request: Request<Incoming>) -> Answer 
     }
 }
 
+/// A key belongs in a file of its own. A file with one in it, by mistake or
+/// because it is the key's, is shown to nobody.
+fn shown(text: &str) -> &str {
+    match text.contains("PRIVATE KEY") {
+        true => "Not shown: a private key is written into this file.",
+        false => text,
+    }
+}
+
 /// The gateway's state and its files.
 fn overview(app: &App, user: &SignedIn) -> Answer {
     let exchange = Exchange::new(&app.settings.exchange);
@@ -408,16 +464,10 @@ fn overview(app: &App, user: &SignedIn) -> Answer {
                     viewer.csrf_field()
                 ));
             }
-            // A key belongs in a file of its own. One written into the
-            // configuration by mistake is shown to nobody.
-            let config = match texts.config.contains("PRIVATE KEY") {
-                true => "Not shown: a private key is written into this file.",
-                false => &texts.config,
-            };
             content.push_str(&format!(
                 "<h2>Configuration</h2>\n<pre>{}</pre>\n<h2>Point list</h2>\n<pre>{}</pre>\n",
-                pages::escape(config),
-                pages::escape(&points)
+                pages::escape(shown(&texts.config)),
+                pages::escape(shown(&points))
             ));
         }
         Err(problems) => {

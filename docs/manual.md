@@ -603,9 +603,14 @@ sudo chown -R tiegate:tiegate /var/lib/tiegate
 sudo systemctl start tiegate
 ```
 
-With the UI, copy `/etc/tiegate-ui` back too, give it to its group
-(`sudo chown -R root:tiegate-ui /etc/tiegate-ui`) and repeat the steps of section
-9 that give the UI the two files.
+With the UI, copy `/etc/tiegate-ui` back too, and give both folders to their
+groups again:
+
+```sh
+sudo chown -R root:tiegate-ui /etc/tiegate-ui
+sudo chgrp -R tiegate-config /etc/tiegate/ui && sudo chmod 2770 /etc/tiegate/ui
+sudo chgrp tiegate-config /etc/tiegate
+```
 
 **Update:** read what changed, check the configuration with the new version, then
 install; the service is restarted.
@@ -642,13 +647,24 @@ Let the UI write the configuration and the point list, and nothing else. It runs
 as the user `tiegate-ui`, which is not in the group `tiegate` and so reads no
 private key of the gateway. Keep the keys as section 1 says, `root:tiegate`.
 
+The two files move into a folder of their own, which the group `tiegate-config`
+may write; links keep them at their old places. With `gateway.toml` and
+`points.csv` in `/etc/tiegate`:
+
 ```sh
-sudo chgrp tiegate-config /etc/tiegate
-sudo chmod 1770 /etc/tiegate          # nobody removes another's files there
-sudo chown tiegate-ui:tiegate-config /etc/tiegate/gateway.toml /etc/tiegate/points.csv
-sudo chmod 640 /etc/tiegate/gateway.toml /etc/tiegate/points.csv
+cd /etc/tiegate
+sudo chgrp tiegate-config .            # the UI may look in, not write
+sudo install -d -o root -g tiegate-config -m 2770 ui
+sudo mv gateway.toml points.csv ui/
+sudo ln -s ui/gateway.toml ui/points.csv .
+sudo chgrp tiegate-config ui/gateway.toml ui/points.csv
+sudo chmod 640 ui/gateway.toml ui/points.csv
 sudo -u tiegate gatewayd check --config /etc/tiegate/gateway.toml   # still readable
 ```
+
+From now on edit `/etc/tiegate/ui/gateway.toml` and `ui/points.csv`: `sudoedit`
+does not follow the links. Paths in the configuration stay relative to
+`/etc/tiegate`.
 
 Then its settings and certificate. Every setting is explained in the example.
 The certificate has to name the host in the address the browser is given.

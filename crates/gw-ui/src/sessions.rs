@@ -2,7 +2,7 @@
 //! are kept in memory: a restart signs everybody out.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -108,6 +108,18 @@ fn wait(failed: u32) -> Duration {
     }
 }
 
+/// Who an address belongs to, as far as it can be told: an IPv6 host has
+/// a whole /64 to choose its addresses from.
+pub fn caller(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(address) => {
+            let network = u128::from(address) & !u128::from(u64::MAX);
+            IpAddr::V6(Ipv6Addr::from(network))
+        }
+        address => address,
+    }
+}
+
 /// Slows down whoever tries one password after another, by address.
 #[derive(Default)]
 pub struct Throttle(Mutex<HashMap<IpAddr, Tries>>);
@@ -119,9 +131,14 @@ impl Throttle {
     pub fn attempt(&self, address: IpAddr) -> Result<(), Duration> {
         let mut tries = lock(&self.0);
         tries.retain(|_, each| each.last.elapsed() < FORGOTTEN);
+        let address = caller(address);
+        // So many at once: the one heard of longest ago is forgotten, so that
+        // nobody can fill the table and keep everybody new out.
         if tries.len() >= ADDRESSES && !tries.contains_key(&address) {
-            // So many at once: everybody new waits.
-            return Err(LONGEST_WAIT);
+            let oldest = tries.iter().min_by_key(|(_, each)| each.last);
+            if let Some(oldest) = oldest.map(|(address, _)| *address) {
+                tries.remove(&oldest);
+            }
         }
         let now = Instant::now();
         let each = tries.entry(address).or_insert(Tries {
@@ -140,7 +157,7 @@ impl Throttle {
     /// The attempt was wrong. The wait for the next one counts from now,
     /// however long it took to tell.
     pub fn failed(&self, address: IpAddr) {
-        if let Some(each) = lock(&self.0).get_mut(&address) {
+        if let Some(each) = lock(&self.0).get_mut(&caller(address)) {
             each.last = Instant::now();
         }
     }
@@ -148,7 +165,7 @@ impl Throttle {
     /// The attempt was right. What failed before stays counted: who knows one
     /// password could else try others without end.
     pub fn succeeded(&self, address: IpAddr) {
-        if let Some(each) = lock(&self.0).get_mut(&address) {
+        if let Some(each) = lock(&self.0).get_mut(&caller(address)) {
             each.failed = each.failed.saturating_sub(1);
         }
     }
@@ -189,6 +206,21 @@ mod tests {
         }
         assert!(throttle.attempt(address).is_err());
         assert!(throttle.attempt(other).is_ok());
+    }
+
+    #[test]
+    fn an_ipv6_network_is_one_caller_and_a_full_table_lets_others_in() {
+        let throttle = Throttle::default();
+        for host in 1..=3 {
+            let address = format!("2001:db8::{host}").parse().unwrap();
+            throttle.attempt(address).unwrap();
+        }
+        assert!(throttle.attempt("2001:db8::4".parse().unwrap()).is_err());
+        assert!(throttle.attempt("2001:db8:0:1::4".parse().unwrap()).is_ok());
+        for n in 0..10_001_u32 {
+            let address = IpAddr::V4(n.into());
+            assert!(throttle.attempt(address).is_ok(), "{address}");
+        }
     }
 
     #[test]

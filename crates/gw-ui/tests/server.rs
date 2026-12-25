@@ -202,6 +202,25 @@ async fn nobody_gets_in_without_signing_in() {
 }
 
 #[tokio::test]
+async fn one_address_cannot_take_all_connections() {
+    let ui = ui("held").await;
+    let mut held = Vec::new();
+    for _ in 0..16 {
+        held.push(TcpStream::connect(ui.address).await.unwrap());
+    }
+    // One too many is closed without a word.
+    let mut more = TcpStream::connect(ui.address).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = timeout(Duration::from_secs(5), more.read_to_end(&mut answer))
+        .await
+        .expect("the connection ends");
+    assert!(answer.is_empty());
+    drop(held);
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(ui.get("/login", None).await.status, 200);
+}
+
+#[tokio::test]
 async fn nothing_is_said_without_tls() {
     let ui = ui("plain").await;
     let mut stream = TcpStream::connect(ui.address).await.unwrap();

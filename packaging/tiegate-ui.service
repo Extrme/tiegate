@@ -15,12 +15,13 @@ Group=tiegate-ui
 Restart=on-failure
 RestartSec=5
 
-# It may write the configuration and ask the running gateway to take it over.
-# What the gateway keeps for itself is out of its sight. The private keys in
-# /etc/tiegate belong to the group tiegate, which it is not in.
+# It may write the configuration and ask the running gateway to take it over,
+# and nothing else: /etc/tiegate/ui holds the two files (see the manual). What the
+# gateway keeps for itself is out of its sight. The private keys in /etc/tiegate
+# belong to the group tiegate, which it is not in.
 UMask=0077
 ProtectSystem=strict
-ReadWritePaths=-/etc/tiegate -/var/lib/tiegate-exchange
+ReadWritePaths=-/etc/tiegate/ui -/var/lib/tiegate-exchange
 InaccessiblePaths=-/var/lib/tiegate
 ProtectHome=yes
 PrivateTmp=yes
